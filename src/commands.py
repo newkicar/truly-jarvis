@@ -6,6 +6,7 @@
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1566,7 +1567,61 @@ def _goal_edit_objective(raw_command: str) -> str:
     rest = raw_command[len("/goal"):].strip()
     return "" if rest.lower() == "edit" else rest[4:].strip()
 
-def goal_command_text(thread_id: str, raw_command: str, goals_path: Path | None = None) -> str:  # noqa: C901
+class GoalChangeConfirm:
+    """#34: 非终态目标（active/paused；#27 未来 blocked 经动态 TERMINAL_STATUSES 自动覆盖）
+    /goal <新 objective> 的确认面接口：确认 → 路由 #29 /goal edit 同 seam 原地变更；
+    取消 / 无确认面（未注入回调 / 回调崩溃）→ fail-closed 保留旧目标 + 指路文案（#33 基线）。
+
+    - ``ask`` 回调可选：``(old_objective, new_objective) -> bool``；异常 → False（fail-safe=保留）。
+    - 缓存键 = (thread_id, new_objective.strip())；同一确认面对同一新目标只问一次（幂等）。
+    - kick 层不持只读状态——按 dispatch 文案前缀判别 kick 种类（见 goal_kick_prompt）。
+    """
+
+    def __init__(self, ask: Callable[[str, str], bool] | None = None) -> None:
+        self._ask = ask
+        self._cache: dict[tuple[str, str], bool] = {}
+
+    def ask(self, thread_id: str, old_objective: str, new_objective: str) -> bool:
+        key = (thread_id, new_objective.strip())
+        if key in self._cache:
+            return self._cache[key]
+        result = False
+        if self._ask is not None:
+            try:
+                result = bool(self._ask(old_objective, new_objective))
+            except Exception:
+                result = False
+        self._cache[key] = result
+        return result
+
+
+def _goal_edit_run(goals_path: Path | None, thread_id: str, objective: str) -> str:
+    """#29 /goal edit 同 seam 执行（/goal edit 子命令与 #34 确认变更后共用，不字符串重解析）：
+    在途目标 objective 原地变更（版本+1、状态/turns 保留）；无目标 → 指路新建；
+    终态 → 指路 clear；存储层其余错误 → 原样文案。"""
+    from src import goals as g
+
+    try:
+        edited = g.goal_edit(path=goals_path, thread_id=thread_id, objective=objective)
+    except g.NoGoalError:
+        return "本会话无目标，无需变更；新建 /goal <objective>"
+    except g.TerminalGoalError:
+        return _goal_terminal_hint(thread_id, goals_path, "edit")
+    except g.GoalError as exc:
+        return str(exc)
+    label = g.GOAL_STATUS_CN.get(edited.status, edited.status)
+    return (
+        f"目标已变更：'{edited.objective}'（版本 {edited.goal_id}，状态'{label}'、"
+        f"{edited.turns_used}/{edited.max_turns} 回合保留；/goal status 查看）"
+    )
+
+
+def goal_command_text(  # noqa: C901
+    thread_id: str,
+    raw_command: str,
+    goals_path: Path | None = None,
+    goal_confirm: GoalChangeConfirm | None = None,
+) -> str:
     """#goal 03: /goal <objective>|status|pause|resume|clear|edit <objective>——线程级持久目标（goals.json 跨重启持久）。
 
     四态幂等文案（yolo 先例）：子命令按状态回短文案；pause/resume 在终态显式报错指路 clear；
@@ -1576,7 +1631,10 @@ def goal_command_text(thread_id: str, raw_command: str, goals_path: Path | None 
     #29: /goal edit <objective> = 在途目标 objective 原地变更（版本+1、状态保留）；
     终态拒绝指路 clear 重建，无目标/裸 edit 不写盘。
     #33: create 遇终态（complete/budget_limited）自动关旧建新（int 墓碑保留 goal_id 序列）并 kick 新目标；
-    在途（active/paused）维持拒绝并指路 /goal edit（弹窗属 #34）。
+    在途（active/paused）维持拒绝并指路 /goal edit（#33 基线）。
+    #34: 非终态（动态 TERMINAL_STATUSES）/goal <新> 走 goal_confirm 确认面——
+    确认 → _goal_edit_run 同 seam 原地变更；取消 / 无确认面 / 同 objective 短路
+    → 保留旧目标 + 指路文案（fail-closed，#33 基线文案不变）。
     """
     from src import goals as g
 
@@ -1593,19 +1651,7 @@ def goal_command_text(thread_id: str, raw_command: str, goals_path: Path | None 
         new_objective = _goal_edit_objective(raw_command)
         if not new_objective:
             return "用法: /goal <objective> | status | pause | resume | clear | edit <objective>"
-        try:
-            edited = g.goal_edit(path=goals_path, thread_id=thread_id, objective=new_objective)
-        except g.NoGoalError:
-            return "本会话无目标，无需变更；新建 /goal <objective>"
-        except g.TerminalGoalError:
-            return _goal_terminal_hint(thread_id, goals_path, "edit")
-        except g.GoalError as exc:
-            return str(exc)
-        label = g.GOAL_STATUS_CN.get(edited.status, edited.status)
-        return (
-            f"目标已变更：'{edited.objective}'（版本 {edited.goal_id}，状态'{label}'、"
-            f"{edited.turns_used}/{edited.max_turns} 回合保留；/goal status 查看）"
-        )
+        return _goal_edit_run(goals_path, thread_id, new_objective)
     if sub == "pause":
         try:
             paused = g.goal_pause(path=goals_path, thread_id=thread_id)
@@ -1657,7 +1703,17 @@ def goal_command_text(thread_id: str, raw_command: str, goals_path: Path | None 
         )
     except g.GoalExistsError:
         cur = g.goal_status(path=goals_path, thread_id=thread_id)
+        if cur is None:
+            # fail-closed：记录不可用（并发变更/墓碑）不新建，指路 clear
+            return "旧目标记录不可用（并发变更或墓碑）；请先 /goal clear 再 /goal <objective>"
         label = g.GOAL_STATUS_CN.get(cur.status, cur.status)
+        # 同 objective 短路：无实质变更 → 不弹确认、不写盘（幂等）
+        if cur.objective == objective:
+            return f"目标已存在（{label}：'{cur.objective}'）；/goal edit 变更目标，/goal clear 替换"
+        if goal_confirm is not None and goal_confirm.ask(thread_id, cur.objective, objective):
+            # 确认 → #29 /goal edit 同 seam（状态/turns/预算全保留）
+            return _goal_edit_run(goals_path, thread_id, objective)
+        # 取消 / 无确认面 → 保留旧目标 + 指路文案（#33 基线文案不变）
         return f"目标已存在（{label}：'{cur.objective}'）；/goal edit 变更目标，/goal clear 替换"
     except g.TerminalGoalError:
         # #33: 终态 = 自动关旧建新（int 墓碑保留 goal_id 序列，无需手动 clear）；
@@ -1689,13 +1745,30 @@ def goal_command_text(thread_id: str, raw_command: str, goals_path: Path | None 
     return f"目标已创建：'{goal.objective}'（最多 {goal.max_turns} 回合自动续跑，/goal status 查看）"
 
 
-def goal_kick_prompt(thread_id: str, raw_command: str, goals_path: Path | None = None) -> str | None:
+def goal_kick_prompt(  # noqa: C901
+    thread_id: str,
+    raw_command: str,
+    goals_path: Path | None = None,
+    goal_confirm: GoalChangeConfirm | None = None,
+    dispatch_text: str | None = None,
+) -> str | None:
     """#goal diagnosing-bugs 修复：/goal create & resume 的链重启手柄（纯只读，调用方在
     dispatch 已写盘后调用——paused→active 已生效可读；#33 起终态 create 已自动建新目标，
-    重读盘必命中新 active 目标；在途 create 被拒仍 kick 旧 active 目标为已知边界（弹窗属 #34），
-    见 ADR）。status/pause/clear/裸 /goal/无目标/非 active/预算耗尽 → None。
+    重读盘必命中新 active 目标；#34 起在途 create 被拒不再 kick 旧目标（确认面路径），
+    无确认面（goal_confirm=None）且同 objective 仍 kick 旧目标（见 ADR））。
+    status/pause/clear/裸 /goal/无目标/非 active/预算耗尽 → None。
     #29: /goal edit <objective> 亦产 [目标变更] 注入行（读盘时 objective 已是新值；
-    终态/预算耗尽/无目标/裸 edit → None）。"""
+    终态/预算耗尽/无目标/裸 edit → None）。
+    #34: goal_confirm 在 → 门槛 = 非终态（动态 TERMINAL_STATUSES，#27 blocked 零返工）+ 预算未耗尽；
+    resume → 续跑 kick；create 且目标 objective 已等于新 objective（确认已变更/重入）→ [目标变更] kick；
+    create 且目标仍为旧 objective（取消/未确认）→ None（在途 create 被拒不 kick 旧目标，#33 边界消除）；
+    goal_confirm=None（无确认面，GUI 等路径）同样 fail-closed：严格 GOAL_ACTIVE 门槛，异 objective 不 kick 旧目标（#33 基线实为“在途拒绝仍 kick 旧 active”已知边界，现行为与取消路径一致，边界消除）。
+    #34 回归修复：确认面 resume 严格 GOAL_ACTIVE（SP-a，与 goal_resume 接受集对齐——
+    paused 经 dispatch 写成 active 仍命中；blocked/终态 resume 被 dispatch 拒绝，不注入续跑轮）；
+    create 面 dispatch 后目标落盘态无法区分「新建」与「确认变更」→ 按 dispatch_text 前缀判别 kick 种类：
+    「目标已创建：」/「已关闭旧目标（…）并新建：」→ 续跑 kick；「目标已变更：」→ [目标变更] kick；
+    「目标已存在：」同 objective → 幂等重入续跑 kick，异 objective → fail-closed None；其余前缀 → None；
+    dispatch_text=None 回落状态判定（直调面契约不变）。"""
     from src import goals as g
 
     parts = raw_command.split()
@@ -1716,11 +1789,56 @@ def goal_kick_prompt(thread_id: str, raw_command: str, goals_path: Path | None =
         if goal is None or goal.status in g.TERMINAL_STATUSES or goal.turns_used >= goal.max_turns:
             return None
         return g.goal_change_prompt(goal)
-    # create / resume 门槛（严格 GOAL_ACTIVE）：paused 需先 /goal resume；终态 / 预算耗尽 / 无目标不 kick。
     goal = g.goal_status(path=goals_path, thread_id=thread_id)
-    if goal is None or goal.status != g.GOAL_ACTIVE or goal.turns_used >= goal.max_turns:
+    if goal is None:
+        return None
+    new_objective = raw_command[len("/goal"):].strip()
+    is_resume = len(parts) == 2 and parts[1].lower() == "resume"
+    if goal_confirm is not None:
+        # 有确认面：门槛 = 非终态（动态 TERMINAL_STATUSES，#27 blocked 零返工）+ 预算未耗尽
+        if goal.status in g.TERMINAL_STATUSES or goal.turns_used >= goal.max_turns:
+            return None
+        if is_resume:
+            # SP-a：严格 GOAL_ACTIVE（与 goal_resume 接受集对齐）——paused 经 dispatch
+            # 已写成 active 仍命中；blocked/终态 resume 被拒不注入续跑轮
+            if goal.status != g.GOAL_ACTIVE:
+                return None
+            return g.continuation_prompt(goal, goal.turns_used + 1)
+        # create：dispatch 后目标状态无法区分「新建」与「确认变更」，命令面按 dispatch_text 前缀
+        # 判别 kick 种类；直调面（dispatch_text=None）回落状态判定
+        if dispatch_text:
+            if dispatch_text.startswith("目标已创建") or dispatch_text.startswith("已关闭旧目标"):
+                return g.continuation_prompt(goal, goal.turns_used + 1)
+            if dispatch_text.startswith("目标已变更"):
+                return g.goal_change_prompt(goal)
+            if dispatch_text.startswith("目标已存在"):
+                # 同 objective 短路（幂等重入）→ 续跑 kick；在途取消（异 objective）→ fail-closed None
+                if goal.objective == new_objective:
+                    return g.continuation_prompt(goal, goal.turns_used + 1)
+                return None
+            # 其他前缀（含 "命令失败:" 异常路径）→ None
+            return None
+        # 直调面（goal_confirm 在但未传 dispatch_text）：同 objective → [目标变更] kick；异 → None
+        if goal.objective == new_objective:
+            return g.goal_change_prompt(goal)
+        return None
+    # 无确认面基线（#33）：严格 GOAL_ACTIVE；异 objective（在途 create 被拒）不 kick 旧目标
+    if goal.status != g.GOAL_ACTIVE or goal.turns_used >= goal.max_turns:
+        return None
+    if not is_resume and goal.objective != new_objective:
         return None
     return g.continuation_prompt(goal, goal.turns_used + 1)
+
+
+def is_goal_command(text: str) -> bool:
+    """#34: 是否 /goal 族命令（TUI/CLI 据此决定确认面 GoalChangeConfirm 是否随 dispatch 附带）。"""
+    return text == "/goal" or text.startswith("/goal ")
+
+def goal_confirm_if_goal(
+    text: str, ask: Callable[[str, str], bool]
+) -> GoalChangeConfirm | None:
+    """#34: 仅 /goal 族命令附确认面（随 dispatch 注入）；其余命令 None（main.py/tui.py 共用）。"""
+    return GoalChangeConfirm(ask=ask) if is_goal_command(text) else None
 
 
 def init_project() -> str:
@@ -1738,6 +1856,7 @@ def dispatch_command(  # noqa: C901
     vault_path: Path | None = None,
     *,
     permission_state: dict | None = None,
+    goal_confirm: GoalChangeConfirm | None = None,
 ):
     """处理会话命令，返回 (结果文本, 新 thread_id, replay_checkpoint_id)。
 
@@ -1826,7 +1945,7 @@ def dispatch_command(  # noqa: C901
     if cmd == "/proxy":
         return proxy_command_text(permission_state, thread_id, command), None, None
     if cmd == "/goal":
-        return goal_command_text(thread_id, command), None, None
+        return goal_command_text(thread_id, command, goal_confirm=goal_confirm), None, None
     if cmd == "/side":
         if permission_state is None:
             return "side 会话不可用（权限层未初始化）", None, None

@@ -14,6 +14,7 @@ from src.commands import ToolInvocation
 from src.tui import (
     CopyPickerModal,
     EditParamsModal,
+    GoalChangeModal,
     ModalTextArea,
     PermissionModal,
     PrefixModal,
@@ -438,3 +439,118 @@ async def test_permission_modal_default_label_stays_approve() -> None:
         assert str(btn.label) == "放行", f"默认文案不应变：{btn.label!r}"
 
     await _mount_and_check(PermissionModal(_inv()), check)
+
+
+# ---------------------------------------------------------------------------
+# #34: 非终态 /goal 变更确认弹窗（GoalChangeModal）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_default_focus_keep() -> None:
+    """#34 验收：默认焦点 = 保留当前目标（AUTO_FOCUS 契约 + fail-safe，对标 tui-ux8）。"""
+
+    async def check(host, pilot) -> None:
+        assert pilot.app.focused is host.screen.query_one("#btn_keep", Button)
+
+    await _mount_and_check(GoalChangeModal("旧目标", "新目标"), check)
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_single_enter_keeps() -> None:
+    """#34 验收：默认焦点下单次 Enter 完成审批 → dismiss(False)（保留）。"""
+    results: list[object] = []
+    host = _ModalHost()
+    async with host.run_test(size=(80, 24)) as pilot:
+        host.push_screen(GoalChangeModal("旧目标", "新目标"), lambda r: results.append(r))
+        await pilot.pause()
+        assert isinstance(host.screen, GoalChangeModal)
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.pause()
+    assert results == [False]
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_c_confirms_change() -> None:
+    """#34 验收：c（或「变更目标」按钮）→ dismiss(True)（变更，路由 /goal edit seam）。"""
+    results: list[object] = []
+    host = _ModalHost()
+    async with host.run_test(size=(80, 24)) as pilot:
+        host.push_screen(GoalChangeModal("旧目标", "新目标"), lambda r: results.append(r))
+        await pilot.pause()
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.pause()
+    assert results == [True]
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_escape_keeps() -> None:
+    """#34 验收：Esc = 保留（fail-safe，同默认焦点语义）→ dismiss(False)。"""
+    results: list[object] = []
+    host = _ModalHost()
+    async with host.run_test(size=(80, 24)) as pilot:
+        host.push_screen(GoalChangeModal("旧目标", "新目标"), lambda r: results.append(r))
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.pause()
+    assert results == [False]
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_short_screen_12_buttons_on_screen() -> None:
+    """#34 验收（tui-ux10 布局规约）：12 行短屏下双按钮完整可见。"""
+
+    async def check(host, pilot) -> None:
+        _buttons_within(host, ("btn_keep", "btn_change"), 12)
+
+    await _mount_and_check(GoalChangeModal("旧目标", "新目标"), check, size=(80, 12))
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_markup_safe_with_unsafe_objectives() -> None:
+    """#34：objective 是用户输入（不可信文本，含 [ ' = 字符）：Label markup=False
+    按纯文本渲染，原文完整保留（不崩布局、不静默截断）。"""
+    old = UNSAFE_CMD
+    new = UNSAFE_CMD + " [b]bold[/b]"
+
+    async def check(host, pilot) -> None:
+        lbl_old = host.screen.query_one("#goal_old", Label)
+        lbl_new = host.screen.query_one("#goal_new", Label)
+        assert str(lbl_old.render()) == f"当前目标: {old}"
+        assert str(lbl_new.render()) == f"新目标: {new}"
+
+    await _mount_and_check(GoalChangeModal(old, new), check)
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_on_lost_fires_when_destroyed_without_dismiss() -> None:
+    """#34 + issue-10：异常销毁（pop 丢弃 result callback）时 on_unmount 兜底
+    恰好触发一次 on_lost（等待方以 False 认领 → 保留 fail-safe）。"""
+    fired: list[object] = []
+    host = _ModalHost()
+    async with host.run_test() as pilot:
+        host.push_screen(GoalChangeModal("旧目标", "新目标", on_lost=lambda: fired.append(False)))
+        await pilot.pause()
+        assert isinstance(host.screen, GoalChangeModal)
+        host.pop_screen()
+        await pilot.pause()
+        await pilot.pause()
+    assert fired == [False]
+
+
+@pytest.mark.asyncio
+async def test_goal_change_modal_on_lost_not_fired_on_normal_dismiss() -> None:
+    """#34 + issue-10：正常 dismiss 先置 _settled → 卸载时兜底不二次触发（exactly-once）。"""
+    fired: list[object] = []
+    host = _ModalHost()
+    async with host.run_test() as pilot:
+        host.push_screen(GoalChangeModal("旧目标", "新目标", on_lost=lambda: fired.append(False)))
+        await pilot.pause()
+        assert isinstance(host.screen, GoalChangeModal)
+        host.screen.dismiss(False)
+        await pilot.pause()
+        await pilot.pause()
+    assert fired == []

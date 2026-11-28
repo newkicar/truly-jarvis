@@ -4,6 +4,7 @@ App 启动方式沿用 tests/test_tui.py；不用 tmp_path/tempfile；纯内存�
 """
 import pytest
 from textual.containers import Container
+from textual.messages import InvokeLater
 from textual.widgets import Button, Static
 
 from src.tui import JarvisApp, JarvisTextArea
@@ -24,6 +25,26 @@ async def _fill(pilot, log: CopyableRichLog, lines: int = 40) -> None:
 
 def _hint(pilot) -> Button:
     return pilot.app.query_one("#jump_hint", Button)
+
+
+async def _drain(pilot, log: CopyableRichLog, cap: int = 20) -> None:
+    """Drain deferred scroll callbacks (InvokeLater -> screen._callbacks) left by _fill.
+
+    Each write at the bottom schedules one deferred stick-to-bottom call; on slow
+    runners (CI ubuntu offscreen) the callback can fire after we scroll up, yanking
+    the log back to the bottom and breaking the no-yank assertions. After draining,
+    the log sits in a stable stuck-to-bottom state. Private attrs: test use only.
+    """
+    for _ in range(cap):
+        await pilot.pause()
+        pending = [
+            m
+            for m in log._message_queue.values  # noqa: SLF001
+            if isinstance(m, InvokeLater)
+        ]
+        if not pending and not pilot.app.screen._callbacks:  # noqa: SLF001
+            await pilot.pause()
+            return
 
 
 @pytest.mark.asyncio
@@ -67,6 +88,7 @@ async def test_scrolled_up_write_no_jump_counts_pending():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("msg1")
@@ -85,6 +107,7 @@ async def test_pending_accumulates_label_updates():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         for i in range(3):
@@ -101,6 +124,7 @@ async def test_blank_write_not_counted():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("")
@@ -115,6 +139,7 @@ async def test_click_hint_jumps_and_resumes_follow():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("m0")
@@ -141,6 +166,7 @@ async def test_real_mouse_click_hint_jumps_to_bottom():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("m0")
@@ -161,6 +187,7 @@ async def test_manual_scroll_to_bottom_clears_hint():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("m0")
@@ -180,6 +207,7 @@ async def test_clear_resets_pending_and_hint():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("m0")
@@ -199,6 +227,7 @@ async def test_scrolled_up_shrink_no_yank():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         stream = pilot.app.query_one("#ai_stream", Static)
@@ -228,6 +257,7 @@ async def test_hint_docked_at_log_bottom():
         box = pilot.app.query_one("#messages_box", Container)
         hint = _hint(pilot)
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("m")
@@ -284,6 +314,7 @@ async def test_pagedown_pages_after_focus():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log, 40)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         await pilot.click(log, offset=(40, 5))
@@ -300,6 +331,7 @@ async def test_end_key_jumps_to_bottom_clears_pending():
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
         await _fill(pilot, log, 40)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("x")
@@ -394,6 +426,7 @@ async def test_band_click_outside_pill_does_not_jump():
         log = pilot.app.query_one("#messages", CopyableRichLog)
         box = pilot.app.query_one("#messages_box", Container)
         await _fill(pilot, log, 40)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write_tool_entry("tool line c", "expanded detail e")
@@ -513,6 +546,7 @@ async def test_jump_up_button_always_visible_in_both_states():
         assert log_region.y + log_region.height <= up_region.y
         # 上翻态：hint 显示，↑ 仍显示
         await _fill(pilot, log)
+        await _drain(pilot, log)
         log.scroll_y = 0
         await pilot.pause()
         log.write("m")
@@ -540,6 +574,7 @@ async def test_jump_up_lands_on_nearest_user_message_strictly_above():
         a = next(it for it in log._items if it.get("user_anchor") and it["source"] == "user-A")
         b = next(it for it in log._items if it.get("user_anchor") and it["source"] == "user-B")
         assert b["start"] > a["end"]
+        await _drain(pilot, log)
         log.scroll_y = a["end"]  # A 完全在视口顶上方，B 远在下方
         await pilot.pause()
         ok = await pilot.click(_up(pilot))
@@ -556,6 +591,7 @@ async def test_jump_up_no_target_is_noop():
         log = pilot.app.query_one("#messages", CopyableRichLog)
         log.write("user-only", user_anchor=True)
         await _fill(pilot, log, 40)
+        await _drain(pilot, log)
         await pilot.pause()
         log.scroll_y = 0
         await pilot.pause()
@@ -581,6 +617,7 @@ async def test_jump_up_landing_survives_reflow():
         a_new = next(it for it in log._items if it.get("user_anchor") and it["source"] == "user-A")
         assert a_new["start"] != start_old  # 证明 reflow 确实挪动了坐标（非空洞断言）
         assert a_new["end"] != end_old
+        await _drain(pilot, log)
         log.scroll_y = a_new["end"]
         await pilot.pause()
         assert log.jump_up() is True
