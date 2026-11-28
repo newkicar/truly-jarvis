@@ -38,6 +38,16 @@ def _cli_tool_line(name, args, err, output, depth=0, state=None, tid=""):
             print("  " * depth + f"⚡ proxy-review 放行 {str(rec.get('rationale') or '')[:60]}".strip())
 
 
+def _cli_goal_ask(old_objective: str, new_objective: str) -> bool:
+    """#34 CLI 确认面：/goal 变更非终态在途目标时控制台询问（回车=保留、y=变更；EOF/中断 → 保留 fail-safe）。"""
+    try:
+        answer = input(f"变更在途目标“{old_objective}”为“{new_objective}”？[回车=保留, y=变更] ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def _run_session(agent, thread_id: str, sched=None, permission_state: dict | None = None, config=None):  # noqa: C901
     """交互循环。agent 已装配，thread_id 即会话标识。sched 为定时调度器。"""
     print("JARVIS 就绪。输入 /help 查看命令，/exit 退出。")
@@ -67,9 +77,12 @@ def _run_session(agent, thread_id: str, sched=None, permission_state: dict | Non
             continue
 
         if user_input.startswith("/"):
+            goal_confirm = commands.goal_confirm_if_goal(user_input, _cli_goal_ask)
+            is_goal_cmd = goal_confirm is not None  # helper: 非 /goal 命令返回 None
             text, new_thread, replay_cid = commands.dispatch_command(
                 agent, thread_id, user_input, sched,
                 permission_state=permission_state,
+                goal_confirm=goal_confirm,
             )
             if replay_cid:
                 _stream_replay(agent, thread_id, replay_cid, permission_state, config)
@@ -78,10 +91,13 @@ def _run_session(agent, thread_id: str, sched=None, permission_state: dict | Non
             if new_thread:
                 thread_id = new_thread
                 print(f"已切换到会话 {thread_id}")
-            if user_input.startswith("/goal"):
+            if is_goal_cmd:
                 # diagnosing-bugs /goal 修复：create/resume 后若自动续跑链断裂（如零工具轮），
                 # 以续跑 prompt 立即重开一轮（不打印 prompt 原文——回合内 _cli_goal_step 会打印目标行）
-                kick = commands.goal_kick_prompt(thread_id, user_input)
+                kick = commands.goal_kick_prompt(
+                    thread_id, user_input, goal_confirm=goal_confirm,
+                    dispatch_text=text,
+                )
                 if kick is not None:
                     _stream_turn(agent, thread_id, kick, permission_state, config)
             continue

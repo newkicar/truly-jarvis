@@ -233,7 +233,8 @@ def goal_set(
 ) -> Goal:
     """为该线程创建/新建目标（在途目标不可覆盖，一会话一目标）。
 
-    - 已有记录 status ∈ (active, paused) → GoalExistsError
+    - 已有记录 status 非终态（动态引用 TERMINAL_STATUSES，active/paused；#27 未来 blocked
+      等状态自动落入拒绝分支，#34）→ GoalExistsError
     - 已有记录 status ∈ 终态 → TerminalGoalError（须 /goal clear 后重建）
     - goal_id = 旧记录 goal_id + 1（无记录 = 1；clear 后 int 墓碑保持序列，下一次 = 最后 goal_id + 1）；
       expected_goal_id 为"调用方所知现存记录 goal_id"（认为无记录传 0），
@@ -260,9 +261,11 @@ def goal_set(
     else:
         status = str(prev.get("status", GOAL_ACTIVE))
         _check_version(prev, expected_goal_id)
-        if status in (GOAL_ACTIVE, GOAL_PAUSED):
+        if status not in TERMINAL_STATUSES:
+            # #34: 非终态动态引用（含 #27 未来 blocked、未知状态护栏）→ 拒覆盖，
+            # 交 commands.goal_command_text 弹窗确认路由 /goal edit 同 seam（#29）
             raise GoalExistsError(
-                "该会话已有在途目标（status=" + status + "），一会话一目标；先 /goal pause 或 /goal clear，再 /goal <objective>"
+                "该会话已有在途目标（status=" + status + "），一会话一目标；/goal edit 变更目标，或先 /goal clear 再新建"
             )
         if status in TERMINAL_STATUSES:
             raise TerminalGoalError(

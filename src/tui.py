@@ -504,6 +504,100 @@ class PermissionModal(ModalScreen):
         self.app.push_screen(PrefixModal(default), got)
 
 
+class GoalChangeModal(ModalScreen):
+    """#34: /goal 变更非终态在途目标的确认弹窗：保留当前目标（默认焦点，fail-safe）/ 变更目标。
+
+    dismiss 结果: True = 变更（路由 #29 /goal edit seam 原地变更）；False = 保留（旧目标不动）。
+    布局遵循 Modal 规约（tui-ux10）；默认焦点 = 保留（tui-ux8 焦点契约 + fail-safe）。
+    """
+
+    AUTO_FOCUS: ClassVar[str] = "#btn_keep"
+
+    BINDINGS = [
+        Binding("k", "choose_keep", "保留目标", show=False),
+        Binding("c", "choose_change", "变更目标", show=False),
+        Binding("escape", "choose_keep", "保留", show=False),
+    ]
+
+    CSS = """
+    GoalChangeModal {
+        align: center middle;
+        background: $surface;
+    }
+    #goal_box {
+        width: 80%;
+        height: auto;
+        max-height: 70%;
+        overflow-y: auto;
+        border: thick $accent;
+        background: $panel;
+        padding: 1 2;
+    }
+    #goal_title {
+        color: $accent;
+        text-style: bold;
+    }
+    #goal_buttons {
+        height: auto;
+        width: 80%;
+        margin-top: 1;
+        align-horizontal: center;
+    }
+    """
+
+    def __init__(
+        self,
+        old_objective: str,
+        new_objective: str,
+        *,
+        on_lost: Callable[[], None] | None = None,
+    ):
+        super().__init__()
+        self.old_objective = old_objective
+        self.new_objective = new_objective
+        # issue-10：弹窗经异常路径销毁（Textual 丢弃 result callback）时的兜底回调
+        self._on_lost = on_lost
+        self._settled = False
+
+    def dismiss(self, result: object | None = None):
+        """任何正常 dismiss 先置 _settled；on_unmount 兜底凭此恰好触发一次。"""
+        self._settled = True
+        return super().dismiss(result)
+
+    def on_unmount(self, event: events.Unmount) -> None:
+        """issue-10：弹窗销毁兜底，on_lost 恰好触发一次（正常路径不二次触发）。"""
+        if not self._settled and self._on_lost is not None:
+            self._settled = True
+            self._on_lost()
+
+    def compose(self) -> ComposeResult:
+        # objective 是用户输入（不可信文本）：Label markup=False 避免 [ ' = 被 Rich 解析
+        with VerticalScroll(id="goal_box", can_focus=False):
+            yield Label("变更在途目标？", id="goal_title", markup=False)
+            yield Label(f"当前目标: {self.old_objective}", id="goal_old", markup=False)
+            yield Label(f"新目标: {self.new_objective}", id="goal_new", markup=False)
+            yield Label(
+                "变更 = /goal edit 原地变更（状态与剩余回合保留）；保留 = 继续当前目标",
+                id="goal_hint",
+                markup=False,
+            )
+        with Horizontal(id="goal_buttons"):
+            yield Button("保留当前目标", id="btn_keep", variant="primary")
+            yield Button("变更目标", id="btn_change", variant="default")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn_change":
+            self.action_choose_change()
+        else:
+            self.action_choose_keep()
+
+    def action_choose_keep(self) -> None:
+        self.dismiss(False)
+
+    def action_choose_change(self) -> None:
+        self.dismiss(True)
+
+
 class PrefixModal(ModalScreen):
     """execute 永久放行前缀确认（工单 04）：预填提取出的命令前缀，可编辑。
 
@@ -1735,6 +1829,37 @@ class JarvisApp(App):
         """goal 修复：/goal create/resume 后自动重入一条续跑轮（经 tui-ux7 门控队列）。"""
         self._handle_user_message(kick)
 
+    def _goal_change_ask(self, old_objective: str, new_objective: str) -> bool:
+        """#34: worker 线程侧确认面：UI 侧推 GoalChangeModal 并等其裁决（超时 120s → 保留 fail-safe）。"""
+        holder: dict[str, object] = {}
+        event = threading.Event()
+
+        def resolve(value: bool) -> None:
+            holder["value"] = value
+            event.set()
+
+        self.call_from_thread(
+            self._push_goal_confirm_modal, old_objective, new_objective, resolve
+        )
+        if not event.wait(timeout=120):
+            return False  # 超时 → 保留（fail-safe）
+        return holder.get("value") is True
+
+    def _push_goal_confirm_modal(self, old_objective, new_objective, on_resolved) -> None:
+        """UI 线程侧：推 GoalChangeModal；结果归一为 bool；on_lost（issue-10）按 False 认领。"""
+
+        def got(result) -> None:
+            on_resolved(isinstance(result, bool) and result)
+
+        self.push_screen(
+            GoalChangeModal(
+                old_objective,
+                new_objective,
+                on_lost=partial(on_resolved, False),
+            ),
+            got,
+        )
+
     def _schedule_queue_refresh(self) -> None:
         """tui-ux14 #04: registry on_change 回调（worker 线程经 call_from_thread 刷 UI；UI 线程直刷——Textual 8.2.8 call_from_thread 同线程抛 RuntimeError；_thread_id 未设=app 未跑 → no-op）。"""
         try:
@@ -2003,10 +2128,13 @@ class JarvisApp(App):
 
     def _run_command_worker(self, text: str) -> None:
         """后台线程执行可能阻塞的命令（/history、/fork 等）。"""
+        goal_confirm = commands.goal_confirm_if_goal(text, self._goal_change_ask)
+        is_goal_cmd = goal_confirm is not None  # helper: 非 /goal 命令返回 None
         try:
             result, new_thread, _replay_cid = commands.dispatch_command(
                 self.agent, self.thread_id, text, self.sched,
                 permission_state=self.permission_state,
+                goal_confirm=goal_confirm,
             )
         except Exception as exc:
             result, new_thread = f"命令失败: {exc}", None
@@ -2016,10 +2144,10 @@ class JarvisApp(App):
         # #goal 05: /goal 族命令（create/status/pause/resume/clear）刷新 sub_title 目标徽章
         # （call_from_thread FIFO 保序：徽章晚于日志行；/goal 不返回 new_thread，
         # 与 _adopt_thread 自带刷新无竞态）
-        if text.startswith("/goal ") or text == "/goal":
+        if is_goal_cmd:
             self.call_from_thread(self._update_sub_title)
         # goal 修复：/goal create/resume 后自动重入一条续跑轮（经 tui-ux7 门控队列）
-        kick = commands.goal_kick_prompt(self.thread_id, text)
+        kick = commands.goal_kick_prompt(self.thread_id, text, goal_confirm=goal_confirm, dispatch_text=result)
         if kick:
             self.call_from_thread(self._goal_kick, kick)
 
