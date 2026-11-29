@@ -151,7 +151,6 @@ def test_continuation_queued_when_active_with_tools(monkeypatch, goal_store):
     "prepare,outcome,mode,tid,setup",
     [
         ("no_goal", "complete", "act", "t-nog", lambda: None),
-        ("zero_tools", "complete", "act", "t-zt", lambda: None),
         ("cancel", "cancel", "act", "t-cx", lambda: None),
         ("abandon", "abandon", "act", "t-ab", lambda: None),
         ("plan", "complete", "plan", "t-pl", lambda: None),
@@ -161,7 +160,7 @@ def test_continuation_queued_when_active_with_tools(monkeypatch, goal_store):
         ("sched", "complete", "act", "sched-x", lambda: None),
     ],
     ids=[
-        "no_goal", "zero_tools", "cancel", "abandon",
+        "no_goal", "cancel", "abandon",
         "plan", "pending", "complete", "paused", "sched",
     ],
 )
@@ -173,7 +172,7 @@ def test_no_continuation_matrix(monkeypatch, goal_store, prepare, outcome, mode,
         goals.goal_complete(thread_id=tid, audit_evidence="e")
     if prepare == "paused":
         goals.goal_pause(thread_id=tid)
-    tools = 0 if prepare == "zero_tools" else 1
+    tools = 1
     app = _StubApp(mode=mode, tid=tid)
     if prepare == "pending":
         # pending 分支不走 _run_turn：手动构造同一 presenter 实例并驱动 run()
@@ -192,6 +191,30 @@ def test_no_continuation_matrix(monkeypatch, goal_store, prepare, outcome, mode,
     g = goals.goal_status(thread_id=tid)
     if g is not None:
         assert g.turns_used == 0
+
+
+def test_zero_tools_three_empty_turns_stop(monkeypatch, goal_store):
+    """#25: 3 连空回合才停——前 2 轮续跑入队，第 3 轮断链留痕。"""
+    tid = "t-zt"
+    goals.goal_set(thread_id=tid, objective="o", max_turns=5)
+    app = _StubApp(tid=tid)
+    _run_turn(monkeypatch, app, "任务", _turn(tools=0))
+    q = app._queue.items.get(tid, [])
+    assert len(q) == 1
+    assert q[0].startswith("[目标续跑 1/5]")
+    assert "1/3 连空回合" in q[0]
+    assert goals.goal_status(thread_id=tid).turns_used == 1
+    _run_turn(monkeypatch, app, q.pop(0), _turn(tools=0))
+    q = app._queue.items.get(tid, [])
+    assert len(q) == 1
+    assert q[0].startswith("[目标续跑 2/5]")
+    assert "2/3 连空回合" in q[0]
+    assert goals.goal_status(thread_id=tid).turns_used == 2
+    _run_turn(monkeypatch, app, q.pop(0), _turn(tools=0))
+    assert app._queue.items.get(tid, []) == []
+    g = goals.goal_status(thread_id=tid)
+    assert g.turns_used == 2 and g.status == goals.GOAL_ACTIVE
+    assert g.last_stop_reason == "3 连空回合（零工具调用）"
 
 
 # ---------- ③ budget 链 ----------

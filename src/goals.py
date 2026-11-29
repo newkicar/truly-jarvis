@@ -11,7 +11,7 @@
 - should_continue / continuation_decision 为纯函数；turn 鸭子类型
   （.outcome/.tool_calls_count/.last_usage），与 streaming.TurnOutcome 结构兼容但本模块
   不 import streaming。ctx 约定：{"thread_id": str, "plan_mode": bool,
-  "pending_interrupt": bool}，缺键视为 False/空。
+  "pending_interrupt": bool, "empty_turn_count": int}，缺键视为 False/空。
 - 收口：after_turn（文件尾「回合后收口」区）把 判定→记账→预算终态标记
   序列统一成单一入口（CLI/TUI/GUI 三前端只做薄适配：入队/打印/重投留在
   适配器），active 门控记账+出 prompt，预算终态标记无门控。
@@ -56,6 +56,48 @@ _GOAL_INPUT_RE = re.compile(r"^\[目标(续跑|预算耗尽) (\d+)/(\u221e|\d+)\
 # #29: /goal edit 变更轮输入前缀（与 goal_change_prompt 字面量对应），
 # 前端展示层据此把目标变更输入渲染成 dim 系统行并带「目标变更」短标签。
 _GOAL_CHANGE_PREFIX = "[目标变更] "
+
+
+# #25: 空回合容忍——3 连空回合（零工具调用）才断链；前 2 空回合续跑并附 nudge。
+# 计数仅内存（NoProgressGuard 同款作用域，不落盘）：thread_id × goal_id。
+EMPTY_TURN_TOLERANCE = 3
+EMPTY_TURN_STOP_REASON = f"{EMPTY_TURN_TOLERANCE} 连空回合（零工具调用）"
+_EMPTY_TURN_COUNTS: dict[str, dict[int, int]] = {}
+
+
+def note_turn_activity(thread_id: str, goal_id, had_tool_calls: bool) -> int:
+    """回合后更新该 thread×goal 的空回合计数（仅内存，#25）。
+
+    - goal_id 为 None → 返回 0 不写
+    - 有任一工具调用（had_tool_calls=True）→ 清零
+    - 零工具调用 → +1
+    返回变更后的计数。
+    """
+    if goal_id is None:
+        return 0
+    counts = _EMPTY_TURN_COUNTS.setdefault(str(thread_id), {})
+    counts[goal_id] = 0 if had_tool_calls else counts.get(goal_id, 0) + 1
+    return counts[goal_id]
+
+
+def empty_turn_count(thread_id: str, goal_id=None) -> int:
+    """只读当前空回合计数（cancel/abandon 轮等不动计数）；goal_id 为 None → 0。"""
+    if goal_id is None:
+        return 0
+    return _EMPTY_TURN_COUNTS.get(str(thread_id), {}).get(goal_id, 0)
+
+
+def clear_empty_turns(thread_id: str | None = None) -> None:
+    """清空回合计数：thread_id=None 全清；否则仅清该线程。用于测试清理；生产不主动回收，条目随进程寿命缓增（量级小）。"""
+    if thread_id is None:
+        _EMPTY_TURN_COUNTS.clear()
+    else:
+        _EMPTY_TURN_COUNTS.pop(str(thread_id), None)
+
+
+def empty_turn_nudge(count: int) -> str:
+    """前 2 空回合续跑提示尾注（精确文案，测试断言依赖字面量）。"""
+    return f"{int(count)}/{EMPTY_TURN_TOLERANCE} 连空回合。请继续推进目标。"
 
 
 def goal_input_label(text: str | None) -> str | None:
@@ -440,7 +482,7 @@ def goal_note_turn(path: Path | None = None, thread_id: str = "") -> Goal:
 
 
 def goal_note_stop_reason(path: Path | None = None, thread_id: str = "", reason: str = "") -> Goal:
-    """链断裂留痕（diagnosing-bugs /goal 修复）：记录该轮未续跑的 reason（如「该轮零工具调用」）。
+    """链断裂留痕（diagnosing-bugs /goal 修复）：记录该轮未续跑的 reason（如「3 连空回合（零工具调用）」）。
 
     纯追加字段，不改 status/turns_used；commands.goal_text 与 /goal resume 重启手柄
     读此字段给断链原因与重启指引。无记录 → NoGoalError；非 active → 显式 GoalError。
@@ -533,7 +575,7 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
 
     goal 非 None 且 status==active 且 turns_used<max_turns（max_turns=0 不限恒过）且
     tokens_used<token_budget（token_budget=0/None 不限恒过，#24）且
-    outcome ∉ (cancel, abandon) 且 tool_calls_count>0 且
+    outcome ∉ (cancel, abandon) 且 空回合容忍未满（3 连空回合才断链，#25）且
     非 Plan 模式 且 无悬挂 HITL interrupt 且 非 sched-* 线程。
     turn 鸭子类型（.outcome/.tool_calls_count）；ctx 约定见模块 docstring。
     """
@@ -547,8 +589,6 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
         return False
     if getattr(turn, "outcome", None) in ("cancel", "abandon"):
         return False
-    if (getattr(turn, "tool_calls_count", 0) or 0) <= 0:
-        return False
     ctx = ctx or {}
     if ctx.get("plan_mode"):
         return False
@@ -556,12 +596,18 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
         return False
     if str(ctx.get("thread_id", "")).startswith("sched-"):
         return False
+    if (
+        (getattr(turn, "tool_calls_count", 0) or 0) <= 0
+        and ctx.get("empty_turn_count", 0) >= EMPTY_TURN_TOLERANCE
+    ):
+        return False
     return True
 
 
 def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> ContinuationDecision:  # noqa: C901
     """should_continue 的富版本：给出 kind + prompt + new_turns_used。"""
     ctx = ctx or {}
+    tools = (getattr(turn, "tool_calls_count", 0) or 0)
     if goal is None:
         return ContinuationDecision("none", reason="无 goal")
     if goal.status != GOAL_ACTIVE:
@@ -570,20 +616,23 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
         return ContinuationDecision("none", reason="预算已耗尽")
     if getattr(turn, "outcome", None) in ("cancel", "abandon"):
         return ContinuationDecision("none", reason="该轮 outcome=" + str(getattr(turn, "outcome", None)))
-    if (getattr(turn, "tool_calls_count", 0) or 0) <= 0:
-        return ContinuationDecision("none", reason="该轮零工具调用")
     if ctx.get("plan_mode"):
         return ContinuationDecision("none", reason="Plan 模式不续跑")
     if ctx.get("pending_interrupt"):
         return ContinuationDecision("none", reason="存在悬挂 HITL interrupt")
     if str(ctx.get("thread_id", "")).startswith("sched-"):
         return ContinuationDecision("none", reason="定时任务线程不续跑")
+    if tools <= 0 and ctx.get("empty_turn_count", 0) >= EMPTY_TURN_TOLERANCE:
+        return ContinuationDecision("none", reason=EMPTY_TURN_STOP_REASON)
     next_used = goal.turns_used + 1 if goal.max_turns == 0 else min(goal.turns_used + 1, goal.max_turns)
     if goal.max_turns > 0 and goal.turns_used + 1 >= goal.max_turns:
         return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
     if goal_tokens_exhausted(goal):
         return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
-    return ContinuationDecision("continuation", prompt=continuation_prompt(goal, next_used), new_turns_used=next_used)
+    prompt = continuation_prompt(goal, next_used)
+    if tools <= 0 and ctx.get("empty_turn_count", 0) >= 1:
+        prompt = prompt + "\n" + empty_turn_nudge(ctx.get("empty_turn_count", 0))
+    return ContinuationDecision("continuation", prompt=prompt, new_turns_used=next_used)
 
 
 def continuation_prompt(goal: Goal, next_turns_used: int | None = None) -> str:
@@ -668,7 +717,7 @@ def after_turn(  # noqa: C901
 
     序列（与各前端收口前手写实现的既有行为等价）：
     1. goal_status → continuation_decision（ctx 由本函数内部构造：
-       thread_id / plan_mode / pending_interrupt，前端不再手拼 ctx）
+       thread_id / plan_mode / pending_interrupt / empty_turn_count（#25 内存计数），前端不再手拼 ctx）
     2. kind ∈ {continuation, budget} 且 active=True → goal_note_turn 记账
        （GoalError 吞没：存储异常时仍出 prompt，续跑链不断）
     3. user_input 以 [目标预算耗尽] 开头 → goal_mark_budget_exhausted 后置终态
@@ -677,10 +726,25 @@ def after_turn(  # noqa: C901
     入队 / 打印 / 重投等队列语义留在调用方适配器，本函数不碰队列。
     """
     goal = goal_status(thread_id=thread_id)
+    # #25: 空回合计数（内存，thread×goal 作用域）：cancel/abandon 轮不动计数，
+    # 其余轮有任一工具调用清零 / 零调用 +1；随 ctx 传入 continuation_decision
+    if goal is None:
+        empty_count = 0
+    elif getattr(turn, "outcome", None) in ("cancel", "abandon"):
+        empty_count = empty_turn_count(thread_id, goal.goal_id)
+    else:
+        empty_count = note_turn_activity(
+            thread_id, goal.goal_id, (getattr(turn, "tool_calls_count", 0) or 0) > 0
+        )
     decision = continuation_decision(
         goal,
         turn,
-        {"thread_id": thread_id, "plan_mode": plan_mode, "pending_interrupt": pending_interrupt},
+        {
+            "thread_id": thread_id,
+            "plan_mode": plan_mode,
+            "pending_interrupt": pending_interrupt,
+            "empty_turn_count": empty_count,
+        },
     )
     prompt: str | None = None
     if decision.kind in ("continuation", "budget") and active:

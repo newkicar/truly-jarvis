@@ -40,7 +40,7 @@ class _Turn:
         self.last_usage = last_usage
 
 
-CTX = {"thread_id": "t1", "plan_mode": False, "pending_interrupt": False}
+CTX = {"thread_id": "t1", "plan_mode": False, "pending_interrupt": False, "empty_turn_count": 0}
 
 
 @pytest.fixture()
@@ -367,7 +367,7 @@ def test_should_continue_unlimited_budget():
     ("turns-exhausted", lambda turn, ctx: g.should_continue(_goal(turns=5, max_turns=5), turn, ctx), "预算耗尽"),
     ("cancel", lambda turn, ctx: g.should_continue(_goal(), _Turn("cancel", 1), ctx), "cancel 断链"),
     ("abandon", lambda turn, ctx: g.should_continue(_goal(), _Turn("abandon", 1), ctx), "abandon 断链"),
-    ("zero-tools", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 0), ctx), "零工具调用"),
+    ("empty-turns-3", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 0), {**CTX, "empty_turn_count": 3}), "3 连空回合"),
     ("plan-mode", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "plan_mode": True}), "Plan 模式"),
     ("pending-interrupt", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "pending_interrupt": True}), "悬挂 interrupt"),
     ("sched-thread", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "thread_id": "sched-123"}), "定时线程"),
@@ -384,6 +384,74 @@ def test_goal_turns_exhausted_table():
     assert g.goal_turns_exhausted(_goal(turns=99, max_turns=0)) is False
     assert g.goal_turns_exhausted(_goal(turns=4, max_turns=5)) is False
     assert g.goal_turns_exhausted(_goal(turns=5, max_turns=5)) is True
+
+
+# ---------------------------------------------------------------- #25 空回合容忍
+
+
+def test_should_continue_empty_turn_tolerance():
+    """#25: 零工具调用 × 空回合计数真值表——3 连才断链。"""
+    for count in (0, 1, 2):
+        assert g.should_continue(_goal(), _Turn("ok", 0), {**CTX, "empty_turn_count": count}) is True, count
+    for count in (3, 4):
+        assert g.should_continue(_goal(), _Turn("ok", 0), {**CTX, "empty_turn_count": count}) is False, count
+    assert g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "empty_turn_count": 3}) is True
+
+
+def test_empty_turn_counter_funcs():
+    """#25: 计数函数——递增 / 非空清零 / goal_id=None 不写 / thread 隔离 / goal 隔离 / 只读 / 清理。"""
+    assert g.note_turn_activity("th", 1, True) == 0
+    assert g.note_turn_activity("th", 1, False) == 1
+    assert g.note_turn_activity("th", 1, False) == 2
+    assert g.note_turn_activity("th", 1, True) == 0
+    assert g.note_turn_activity("th", None, False) == 0
+    assert g.empty_turn_count("th", 1) == 0
+    assert g.empty_turn_count("th") == 0
+    g.note_turn_activity("th-a", 1, False)
+    g.note_turn_activity("th-b", 1, False)
+    assert g.empty_turn_count("th-a", 1) == 1
+    assert g.empty_turn_count("th-b", 1) == 1
+    assert g.note_turn_activity("th-a", 2, False) == 1
+    assert g.empty_turn_count("th-a", 1) == 1
+    g.clear_empty_turns("th-a")
+    assert g.empty_turn_count("th-a", 1) == 0
+    assert g.empty_turn_count("th-b", 1) == 1
+    g.clear_empty_turns()
+    assert g.empty_turn_count("th-b", 1) == 0
+
+
+def test_empty_turn_nudge_text():
+    """#25: nudge 精确文案（前端 goal_text 与测试断言依赖字面量）。"""
+    assert g.empty_turn_nudge(1) == "1/3 连空回合。请继续推进目标。"
+    assert g.empty_turn_nudge(2) == "2/3 连空回合。请继续推进目标。"
+
+
+def test_decision_empty_turns_nudge_then_stop():
+    """#25: 前 2 空回合 continuation + nudge 尾注；第 3 空回合 none + 留痕 reason。"""
+    r1 = g.continuation_decision(_goal(turns=1, max_turns=5), _Turn("ok", 0), {**CTX, "empty_turn_count": 1})
+    assert r1.kind == "continuation"
+    assert r1.prompt.endswith(g.empty_turn_nudge(1))
+    r2 = g.continuation_decision(_goal(turns=2, max_turns=5), _Turn("ok", 0), {**CTX, "empty_turn_count": 2})
+    assert r2.kind == "continuation"
+    assert r2.prompt.endswith(g.empty_turn_nudge(2))
+    r3 = g.continuation_decision(_goal(turns=3, max_turns=5), _Turn("ok", 0), {**CTX, "empty_turn_count": 3})
+    assert r3.kind == "none"
+    assert r3.reason == g.EMPTY_TURN_STOP_REASON
+    assert "零工具调用" in r3.reason
+
+
+def test_decision_nonempty_turn_ignores_stale_count():
+    """#25: 非空回合（任一工具调用）即使 ctx 计数 >=3 也照常续跑（计数本应已被非空回合清零）。"""
+    d = g.continuation_decision(_goal(turns=1, max_turns=5), _Turn("ok", 1), {**CTX, "empty_turn_count": 3})
+    assert d.kind == "continuation"
+    assert "连空回合" not in d.prompt
+
+
+def test_decision_budget_branch_no_nudge():
+    """#25: budget 分支（回合预算收尾轮）不附空回合 nudge。"""
+    d = g.continuation_decision(_goal(turns=4, max_turns=5), _Turn("ok", 0), {**CTX, "empty_turn_count": 1})
+    assert d.kind == "budget"
+    assert "连空回合" not in d.prompt
 
 
 # ---------------------------------------------------------------- continuation_decision
@@ -850,12 +918,21 @@ def test_after_turn_tokens_inactive_no_notes(goal_dir, _home):
     assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 0
 
 
-def test_after_turn_tokens_note_even_chained_none(goal_dir, _home):
-    """#24: 断链轮（零工具调用 → kind=none）也记 token。"""
+def test_after_turn_empty_turns_chain_tokens(goal_dir, _home):
+    """#25: 空回合容忍链（前 2 空回合续跑记账，第 3 空回合断链）也逐轮记 token。"""
     g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
-    r = g.after_turn("t1", _Turn(tool_calls_count=0, last_usage={"delta_tokens": 40}), "干活")
-    assert r.kind == "none"
+    r1 = g.after_turn("t1", _Turn(tool_calls_count=0, last_usage={"delta_tokens": 40}), "干活")
+    assert r1.kind == "continuation"
+    assert "1/3 连空回合" in r1.prompt
     assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 40
+    r2 = g.after_turn("t1", _Turn(tool_calls_count=0, last_usage={"delta_tokens": 2}), "")
+    assert r2.kind == "continuation"
+    assert "2/3 连空回合" in r2.prompt
+    r3 = g.after_turn("t1", _Turn(tool_calls_count=0), "")
+    assert r3.kind == "none"
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.tokens_used == 42
+    assert st.turns_used == 2
 
 
 def test_after_turn_invalid_delta_silently_zero(goal_dir, _home):
