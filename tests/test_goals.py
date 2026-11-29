@@ -430,6 +430,9 @@ def test_continuation_prompt_renders_discipline():
     assert "complete_goal" in text
     assert "微调参数≠换方案" in text
     assert "harness" in text
+    # #26 保真禁令：续跑不得缩小目标、不得更改成功标准
+    assert "不得缩小目标" in text
+    assert "完成判定以原始 objective 为准" in text
 
 
 def test_budget_prompt_renders_handoff():
@@ -437,6 +440,9 @@ def test_budget_prompt_renders_handoff():
     assert "5/5" in text
     assert "禁止开新工作" in text
     assert "## 已完成" in text and "## 未完成" in text and "## 下一步" in text
+    # #26 保真禁令：不得因预算将尽标 complete，未完成写入报告与下一步
+    assert "不得因预算将尽" in text
+    assert "未完成部分写入报告与下一步" in text
 
 
 # ---------------------------------------------------------------- 存储层

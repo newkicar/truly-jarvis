@@ -529,7 +529,8 @@ def continuation_prompt(goal: Goal, next_turns_used: int | None = None) -> str:
         "1) 逐条审计目标：哪些条目已完成（附证据）、哪些未完成；\n"
         "2) 对未完成部分继续执行——微调参数≠换方案，harness 拦截的命令不许重发；不做目标外工作；\n"
         "3) 全部条目达成后必须调用 complete_goal 并附审计证据（命令输出/测试结果/文件变更清单），无证据不得标记完成；\n"
-        "4) 若确实没有可执行动作则本轮不发起工具调用（自动续跑链自然终止）。".format(
+        "4) 若确实没有可执行动作则本轮不发起工具调用（自动续跑链自然终止）；\n"
+        "5) 续跑不得缩小目标或更改成功标准；完成判定以原始 objective 为准。".format(
             n, goal_max_turns_label(goal.max_turns), goal.objective
         )
     )
@@ -545,7 +546,8 @@ def budget_prompt(goal: Goal, next_turns_used: int | None = None) -> str:
         "## 已完成\n（逐条 + 证据：命令输出/测试结果/文件变更清单）\n"
         "## 未完成\n（逐条 + 原因 + 下一步）\n"
         "## 下一步\n（具体命令/文件清单，人可直接执行）\n"
-        "3) 若目标实际已全部达成，仍可调用 complete_goal 并附审计证据。".format(
+        "3) 若目标实际已全部达成，仍可调用 complete_goal 并附审计证据；\n"
+        "4) 不得因预算将尽标 complete；未完成部分写入报告与下一步。".format(
             n, goal_max_turns_label(goal.max_turns)
         )
     )
