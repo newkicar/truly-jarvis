@@ -90,8 +90,8 @@
 
 ### 提示词
 
-- continuation_prompt 移植 codex `goals/continuation.md` 纪律：逐条完成审计 → 有缺口继续 / 全达成必须调 complete_goal 附证据；「微调参数≠换方案」；「harness 拦截的命令不许重发」。
-- budget_prompt 移植 codex `goals/budget_limit.md`（收尾交接、禁开新工作）。
+- continuation_prompt 移植 codex `goals/continuation.md` 纪律：逐条完成审计 → 有缺口继续 / 全达成必须调 complete_goal 附证据；「微调参数≠换方案」；「harness 拦截的命令不许重发」。 #26 保真纪律追加：「续跑不得缩小目标或更改成功标准；完成判定以原始 objective 为准」。
+- budget_prompt 移植 codex `goals/budget_limit.md`（收尾交接、禁开新工作）。 #26 保真纪律追加：「不得因预算将尽标 complete；未完成部分写入报告与下一步」。
 
 ### Prefactor
 
