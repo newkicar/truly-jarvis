@@ -79,7 +79,7 @@ def goal_store(monkeypatch):
 
 
 def _fake_chain_stop(monkeypatch, calls):
-    """续跑轮（user_input 以 [目标 开头）零工具调用 → 链条自然停止，避免 5 轮连环。"""
+    """续跑轮（user_input 以 [目标 开头）零工具调用 → 3 连空回合才断链（前 2 空回合续跑），避免 5 轮连环（#25）。"""
 
     def fake(agent, tid, user_input, **kw):
         text = str(user_input)
@@ -101,11 +101,13 @@ def test_gui_continuation_auto_second_turn(bridge, qapp, monkeypatch, goal_store
     calls = []
     _fake_chain_stop(monkeypatch, calls)
     assert p.start_turn(tid, "原始任务") == "started"
-    assert wait_until(lambda: len(calls) == 2 and not p.gate.is_running(tid))
+    assert wait_until(lambda: len(calls) == 4 and not p.gate.is_running(tid))
     assert calls[0] == "原始任务"
     assert calls[1].startswith("[目标续跑 1/5]") and "修好 CI" in calls[1]
+    assert calls[2].startswith("[目标续跑 2/5]")
+    assert calls[3].startswith("[目标续跑 3/5]")
     g = goals.goal_status(thread_id=tid)
-    assert g.turns_used == 1 and g.status == goals.GOAL_ACTIVE
+    assert g.turns_used == 3 and g.status == goals.GOAL_ACTIVE
 
 
 # ---------- ② 预算收尾轮：入队后跑完 → 后置 budget_limited 终态 ----------
@@ -157,8 +159,8 @@ def test_gui_cancel_breaks_chain(bridge, qapp, monkeypatch, goal_store):
     assert g.turns_used == 0 and g.status == goals.GOAL_ACTIVE
 
 
-# ---------- ⑤ 零工具调用：单轮、不记账 ----------
-def test_gui_zero_tools_single_turn(bridge, qapp, monkeypatch, goal_store):
+# ---------- ⑤ 3 连空回合才停：前 2 轮记账，第 3 轮断链留痕（#25） ----------
+def test_gui_zero_tools_three_stop(bridge, qapp, monkeypatch, goal_store):
     rt = _fake_runtime()
     p = GuiPresenter(rt, bridge)
     tid = "g5"
@@ -171,9 +173,10 @@ def test_gui_zero_tools_single_turn(bridge, qapp, monkeypatch, goal_store):
 
     monkeypatch.setattr(streaming, "run_agent_turn", fake)
     assert p.start_turn(tid, "原始任务") == "started"
-    assert wait_until(lambda: len(calls) == 1 and not p.gate.is_running(tid))
+    assert wait_until(lambda: len(calls) == 3 and not p.gate.is_running(tid))
     g = goals.goal_status(thread_id=tid)
-    assert g.turns_used == 0 and g.status == goals.GOAL_ACTIVE
+    assert g.turns_used == 2 and g.status == goals.GOAL_ACTIVE
+    assert g.last_stop_reason == "3 连空回合（零工具调用）"
 
 
 import pytest  # noqa: E402

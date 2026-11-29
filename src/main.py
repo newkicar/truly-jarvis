@@ -92,7 +92,7 @@ def _run_session(agent, thread_id: str, sched=None, permission_state: dict | Non
                 thread_id = new_thread
                 print(f"已切换到会话 {thread_id}")
             if is_goal_cmd:
-                # diagnosing-bugs /goal 修复：create/resume 后若自动续跑链断裂（如零工具轮），
+                # diagnosing-bugs /goal 修复：create/resume 后若自动续跑链断裂（如 3 连空回合），
                 # 以续跑 prompt 立即重开一轮（不打印 prompt 原文——回合内 _cli_goal_step 会打印目标行）
                 kick = commands.goal_kick_prompt(
                     thread_id, user_input, goal_confirm=goal_confirm,
@@ -188,7 +188,7 @@ def _cli_goal_step(thread_id: str, user_input, turn, permission_state: dict | No
     - continuation/budget → 记账 + 打印目标行 + 返回下轮 prompt
     - 消耗预算交接 prompt（[目标预算耗尽 n/m]）的回合跑完 → 标 budget_limited 终态
       （独立于该轮续跑判定——预算轮判定必为 none/turns≥max，放在 kind 门后不可达）
-    - 无 goal / 终态 / 零工具 / cancel / Plan 模式等 → None
+    - 无 goal / 终态 / 3 连空回合 / cancel / Plan 模式等 → None
     """
     from src import commands, goals
     from src.plan_mode import effective_mode

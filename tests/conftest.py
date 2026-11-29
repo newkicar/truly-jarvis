@@ -6,6 +6,8 @@ Seam: 把 Config 构造抽到一处，避免 test_agent / test_scheduler 各维�
 import gc
 import os
 
+import pytest
+
 from src.config import Config
 
 
@@ -46,3 +48,16 @@ def make_fake_config(tmp_path) -> Config:
         execution_max_steps=200,
         tui={"copy_on_select": True},
     )
+
+
+@pytest.fixture(autouse=True)
+def _clear_empty_turn_counters():
+    """#25: goals._EMPTY_TURN_COUNTS 模块级内存 dict（thread×goal 作用域），测试间清空防泄漏。
+
+    getattr 兼容实现前红灯态；延迟引入避免收集期 import src.goals。
+    """
+    from src import goals as _goals
+
+    clear = getattr(_goals, "clear_empty_turns", None)
+    if clear is not None:
+        clear()

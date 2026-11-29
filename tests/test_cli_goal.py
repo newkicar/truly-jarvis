@@ -67,7 +67,6 @@ def _setup_budget_limited():
     "case, setup",
     [
         ("no_goal", lambda: None),
-        ("zero_tools", lambda: goals.goal_set(thread_id="tx", objective="o", max_turns=5)),
         ("cancel", lambda: goals.goal_set(thread_id="tx", objective="o", max_turns=5)),
         ("complete", _setup_complete),
         ("budget_limited", _setup_budget_limited),
@@ -75,7 +74,7 @@ def _setup_budget_limited():
 )
 def test_cli_no_continuation_matrix(goal_store, case, setup):
     setup()
-    turn = _turn(tools=0 if case == "zero_tools" else 1)
+    turn = _turn()
     if case == "cancel":
         turn = _turn(outcome="cancel")
     if case in ("complete", "budget_limited"):
@@ -83,6 +82,26 @@ def test_cli_no_continuation_matrix(goal_store, case, setup):
     assert m._cli_goal_step("tx", "原始任务", turn, None) is None
     if case != "no_goal":
         assert goals.goal_status(thread_id="tx").turns_used == 0
+
+
+# ---------- ⑤ #25 空回合容忍：前 2 空回合续跑记账，第 3 空回合断链留痕 ----------
+def test_cli_empty_turns_two_continue_three_stop(goal_store):
+    goals.goal_set(thread_id="tx", objective="o", max_turns=5)
+    p1 = m._cli_goal_step("tx", "原始任务", _turn(tools=0), None)
+    assert p1 is not None
+    assert p1.startswith("[目标续跑 1/5]")
+    assert "1/3 连空回合" in p1
+    assert goals.goal_status(thread_id="tx").turns_used == 1
+    p2 = m._cli_goal_step("tx", "原始任务", _turn(tools=0), None)
+    assert p2 is not None
+    assert p2.startswith("[目标续跑 2/5]")
+    assert "2/3 连空回合" in p2
+    assert goals.goal_status(thread_id="tx").turns_used == 2
+    assert m._cli_goal_step("tx", "原始任务", _turn(tools=0), None) is None
+    g = goals.goal_status(thread_id="tx")
+    assert g.status == goals.GOAL_ACTIVE
+    assert g.turns_used == 2
+    assert g.last_stop_reason == "3 连空回合（零工具调用）"
 
 
 # ---------- ④ 全链：原始任务 → 续跑 1/2 → 收尾 2/2 → 停（3 轮 fake 调用）----------

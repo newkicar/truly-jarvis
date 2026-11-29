@@ -35,7 +35,7 @@
 8. `/goal pause` / `/goal resume` 暂停/恢复，objective 不变。
 9. `/goal clear` 删目标，回到一次性对话。
 10. 续跑预算耗尽：自动触发预算收尾轮（「已完成/未完成/下一步」结构化交接）→ 终态 `budget_limited`；#33 起 /goal <new> 自动关旧建新（int 墓碑保留 + 新 goal_id +1，无需手动 clear；complete 终态同理）。
-11. 模型某回合零工具调用 → 不触发下一次续跑（防转圈）。
+11. 3 连空回合（零工具调用）→ 不触发下一次续跑（防转圈；前 2 空回合续跑并附 nudge，#25）。
 12. 重启 app 后 goals.json 状态仍在，active goal 可继续续跑。
 13. sched-* 定时任务线程不参与 goal 续跑。
 14. side-* 侧线程独立 goal 空间，互不影响。
@@ -82,7 +82,7 @@
 
 ### 防转圈
 
-- 零工具调用回合不触发下一次续跑（对标 codex 的无工具调用抑制）。
+- 3 连空回合（零工具调用）不触发下一次续跑（对标 codex 的无工具调用抑制；前 2 空回合续跑并附 nudge，#25）。
 
 ### 预算耗尽
 
@@ -111,7 +111,7 @@
 
 ## Testing Decisions
 
-- 最高 seam 测试层 = goals 纯函数（tests/test_goals.py）：状态机全迁移 / goal_id 版本冲突 / `should_continue` 真值表（active、paused、预算耗尽、complete、零工具调用、Plan、sched-*）/ prompt 渲染 / goals.json 原子写（自建目录纪律，禁 tmp_path）。
+- 最高 seam 测试层 = goals 纯函数（tests/test_goals.py）：状态机全迁移 / goal_id 版本冲突 / `should_continue` 真值表（active、paused、预算耗尽、complete、3 连空回合、Plan、sched-*）/ prompt 渲染 / goals.json 原子写（自建目录纪律，禁 tmp_path）。
 - 命令契约：test_commands 增 `/goal` 五子命令 × 四态幂等文案 + 跨重启持久（重开 goals.json 重载）。
 - 工具注入契约：主代理含 3 工具 / 四类子代理 spec 不含（sanitize 子代理断言同款）；create 重复失败；complete 无证据失败。
 - 续跑触发：monkeypatch streaming / 回合收尾钩子 + offscreen harness（gui_fakes / TUI 测试先例 tui-ux12/14）；Esc 取消 → 不续；预算耗尽 → budget_limited + 收尾轮；complete → 断链。
