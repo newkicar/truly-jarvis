@@ -45,12 +45,12 @@ GOAL_STATUS_CN = {
     GOAL_COMPLETE: "已完成",
     GOAL_BUDGET_LIMITED: "回合预算耗尽",
 }
-DEFAULT_GOAL_MAX_TURNS = 5
+DEFAULT_GOAL_MAX_TURNS = 200
 
 
 # #goal 05: 续跑轮输入前缀（与 continuation_prompt/budget_prompt 字面量对应），
 # 前端展示层据此把自动续跑输入渲染成 dim 系统行而非用户消息行。
-_GOAL_INPUT_RE = re.compile(r"^\[目标(续跑|预算耗尽) (\d+)/(\d+)\]")
+_GOAL_INPUT_RE = re.compile(r"^\[目标(续跑|预算耗尽) (\d+)/(\u221e|\d+)\]")
 
 
 # #29: /goal edit 变更轮输入前缀（与 goal_change_prompt 字面量对应），
@@ -239,7 +239,7 @@ def goal_set(
     - goal_id = 旧记录 goal_id + 1（无记录 = 1；clear 后 int 墓碑保持序列，下一次 = 最后 goal_id + 1）；
       expected_goal_id 为"调用方所知现存记录 goal_id"（认为无记录传 0），
       不匹配 → StaleGoalVersion
-    - max_turns 缺省 DEFAULT_GOAL_MAX_TURNS；非数字 warning 回落；钳 [1, 9999]
+    - max_turns 缺省 DEFAULT_GOAL_MAX_TURNS；非数字 warning 回落；钳 [0, 9999]（0=不限）
     """
     obj = (objective or "").strip()
     if not obj:
@@ -278,7 +278,7 @@ def goal_set(
             n = int(max_turns)
         except (TypeError, ValueError):
             logging.warning("goal_set max_turns 非数字，回落默认 %d: %r", DEFAULT_GOAL_MAX_TURNS, max_turns)
-    n = max(1, min(n, 9999))
+    n = max(0, min(n, 9999))
     goal = Goal(thread_id, goal_id, obj, GOAL_ACTIVE, 0, n)
     goals[thread_id] = goal.to_dict()
     _atomic_write(target, goals)
@@ -403,13 +403,13 @@ def goal_mark_budget_exhausted(
 
 
 def goal_note_turn(path: Path | None = None, thread_id: str = "") -> Goal:
-    """turns_used = min(+1, max_turns)（续跑入队后调用）；无记录 → NoGoalError。
+    """turns_used = min(+1, max_turns)（续跑入队后调用；max_turns=0 不限档不钳顶）；无记录 → NoGoalError。
 
     续跑链活着 = 上次停止原因作废（last_stop_reason 清除，status 行不再带「已停」尾注）。
     """
     goals, rec, target = _require_record(path, thread_id)
     m = _as_int(rec.get("max_turns", DEFAULT_GOAL_MAX_TURNS), DEFAULT_GOAL_MAX_TURNS)
-    rec["turns_used"] = min(_as_int(rec.get("turns_used", 0), 0) + 1, m)
+    rec["turns_used"] = _as_int(rec.get("turns_used", 0), 0) + 1 if m == 0 else min(_as_int(rec.get("turns_used", 0), 0) + 1, m)
     rec.pop("last_stop_reason", None)
     goals[thread_id] = rec
     _atomic_write(target, goals)
@@ -455,10 +455,23 @@ class ContinuationDecision:
     new_turns_used: int | None = None
 
 
+def goal_turns_exhausted(goal: Goal | None) -> bool:
+    """#23: 回合预算是否耗尽（max_turns=0 不限档恒 False；goal=None 亦 False）。"""
+    if goal is None:
+        return False
+    m = goal.max_turns
+    return m > 0 and goal.turns_used >= m
+
+
+def goal_max_turns_label(max_turns: int) -> str:
+    """#23: 展示分母（max_turns=0 不限档 → ∞）。"""
+    return "∞" if int(max_turns) == 0 else str(max_turns)
+
+
 def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
     """该回合结束后是否自动续跑（全满足才续）：
 
-    goal 非 None 且 status==active 且 turns_used<max_turns 且
+    goal 非 None 且 status==active 且 turns_used<max_turns（max_turns=0 不限恒过）且
     outcome ∉ (cancel, abandon) 且 tool_calls_count>0 且
     非 Plan 模式 且 无悬挂 HITL interrupt 且 非 sched-* 线程。
     turn 鸭子类型（.outcome/.tool_calls_count）；ctx 约定见模块 docstring。
@@ -467,7 +480,7 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
         return False
     if goal.status != GOAL_ACTIVE:
         return False
-    if goal.turns_used >= goal.max_turns:
+    if goal_turns_exhausted(goal):
         return False
     if getattr(turn, "outcome", None) in ("cancel", "abandon"):
         return False
@@ -490,7 +503,7 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
         return ContinuationDecision("none", reason="无 goal")
     if goal.status != GOAL_ACTIVE:
         return ContinuationDecision("none", reason="goal 非 active（status=" + goal.status + "）")
-    if goal.turns_used >= goal.max_turns:
+    if goal_turns_exhausted(goal):
         return ContinuationDecision("none", reason="预算已耗尽")
     if getattr(turn, "outcome", None) in ("cancel", "abandon"):
         return ContinuationDecision("none", reason="该轮 outcome=" + str(getattr(turn, "outcome", None)))
@@ -502,8 +515,8 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
         return ContinuationDecision("none", reason="存在悬挂 HITL interrupt")
     if str(ctx.get("thread_id", "")).startswith("sched-"):
         return ContinuationDecision("none", reason="定时任务线程不续跑")
-    next_used = min(goal.turns_used + 1, goal.max_turns)
-    if goal.turns_used + 1 >= goal.max_turns:
+    next_used = goal.turns_used + 1 if goal.max_turns == 0 else min(goal.turns_used + 1, goal.max_turns)
+    if goal.max_turns > 0 and goal.turns_used + 1 >= goal.max_turns:
         return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
     return ContinuationDecision("continuation", prompt=continuation_prompt(goal, next_used), new_turns_used=next_used)
 
@@ -517,7 +530,7 @@ def continuation_prompt(goal: Goal, next_turns_used: int | None = None) -> str:
         "2) 对未完成部分继续执行——微调参数≠换方案，harness 拦截的命令不许重发；不做目标外工作；\n"
         "3) 全部条目达成后必须调用 complete_goal 并附审计证据（命令输出/测试结果/文件变更清单），无证据不得标记完成；\n"
         "4) 若确实没有可执行动作则本轮不发起工具调用（自动续跑链自然终止）。".format(
-            n, goal.max_turns, goal.objective
+            n, goal_max_turns_label(goal.max_turns), goal.objective
         )
     )
 
@@ -533,7 +546,7 @@ def budget_prompt(goal: Goal, next_turns_used: int | None = None) -> str:
         "## 未完成\n（逐条 + 原因 + 下一步）\n"
         "## 下一步\n（具体命令/文件清单，人可直接执行）\n"
         "3) 若目标实际已全部达成，仍可调用 complete_goal 并附审计证据。".format(
-            n, goal.max_turns
+            n, goal_max_turns_label(goal.max_turns)
         )
     )
 
@@ -623,7 +636,7 @@ def after_turn(
         and active
         and goal is not None
         and goal.status == GOAL_ACTIVE
-        and goal.turns_used < goal.max_turns
+        and not goal_turns_exhausted(goal)
         and decision.reason
     ):
         try:

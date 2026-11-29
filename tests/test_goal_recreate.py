@@ -19,7 +19,7 @@ def test_goal_set_no_record_creates_and_kicks():
         assert out.startswith("目标已创建：'status report'")
         kick = commands.goal_kick_prompt("t1", "/goal status report", p)
         assert kick is not None
-        assert kick.startswith("[目标续跑 1/5]")
+        assert kick.startswith("[目标续跑 1/200]")
         assert "自动续跑目标「status report」" in kick
 
 
@@ -43,7 +43,7 @@ def test_goal_set_terminal_complete_auto_recreates():
         assert cur.objective == "C"
         kick = commands.goal_kick_prompt("t1", "/goal C", p)
         assert kick is not None
-        assert kick.startswith("[目标续跑 1/5]")
+        assert kick.startswith("[目标续跑 1/200]")
         assert "自动续跑目标「C」" in kick
 
 

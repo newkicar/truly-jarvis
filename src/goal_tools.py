@@ -40,7 +40,7 @@ def build_goal_tools(  # noqa: C901
         使用条件：
         - 已有在途目标（active/paused）时创建会失败——先 /goal pause 或 /goal clear（人类命令面）；
         - 终态目标（complete/budget_limited）须先 /goal clear 再重建；
-        - 目标文本不能为空；预算缺省取 harness 默认（可显式传 max_turns 覆盖，钳 [1,9999]）。
+        - 目标文本不能为空；预算缺省取 harness 默认（可显式传 max_turns 覆盖，钳 [0, 9999]；0=不限）。
         成功 → 返回目标 #id / 状态 / 回合预算；失败 → 返回失败原因文本（不抛）。
         """
         tid = _thread_id()
@@ -58,7 +58,7 @@ def build_goal_tools(  # noqa: C901
             return str(exc)
         return (
             "目标已创建（#" + str(goal.goal_id) + "）：" + goal.objective
-            + " | 状态：进行中 | 回合预算：" + str(goal.turns_used) + "/" + str(goal.max_turns)
+            + " | 状态：进行中 | 回合预算：" + str(goal.turns_used) + "/" + goals.goal_max_turns_label(goal.max_turns)
         )
 
     @tool
@@ -104,8 +104,8 @@ def build_goal_tools(  # noqa: C901
         lines = [
             "目标 #" + str(goal.goal_id) + "（" + goal.objective + "）",
             "状态：" + cn + "（" + goal.status + "）",
-            "回合：" + str(goal.turns_used) + "/" + str(goal.max_turns),
-            "剩余预算：" + str(max(goal.max_turns - goal.turns_used, 0)),
+            "回合：" + str(goal.turns_used) + "/" + goals.goal_max_turns_label(goal.max_turns),
+            "剩余预算：" + ("不限" if goal.max_turns == 0 else str(max(goal.max_turns - goal.turns_used, 0))),
         ]
         if goal.audit_evidence:
             lines.append("审计证据：" + goal.audit_evidence)

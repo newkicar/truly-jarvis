@@ -52,11 +52,11 @@ def goal_dir():
 
 
 def test_goal_set_defaults(goal_dir):
-    """set → active，默认 max_turns=5，goal_id=1，turns_used=0。"""
+    """set → active，默认 max_turns=200，goal_id=1，turns_used=0。"""
     goal = g.goal_set(path=goal_dir, thread_id="t1", objective="做完 spec 关票")
     assert goal.status == g.GOAL_ACTIVE
     assert goal.goal_id == 1
-    assert goal.max_turns == 5
+    assert goal.max_turns == 200
     assert goal.turns_used == 0
     assert goal.completed_at is None
     assert goal.audit_evidence is None
@@ -151,7 +151,7 @@ def test_edit_active_bumps_version_keeps_state(goal_dir):
     assert edited.goal_id == 2
     assert edited.status == g.GOAL_ACTIVE
     assert edited.turns_used == 1
-    assert edited.max_turns == 5
+    assert edited.max_turns == 200
 
 
 def test_edit_paused_stays_paused(goal_dir):
@@ -219,6 +219,8 @@ def test_input_label_goal_change_prefix():
 def test_input_label_regressions():
     assert g.goal_input_label("[目标续跑 1/5] 自动续跑目标「o」。") == "目标续跑 1/5"
     assert g.goal_input_label("[目标预算耗尽 5/5] 最后一续跑轮") == "目标收尾 5/5"
+    assert g.goal_input_label("[目标续跑 1/∞] 自动续跑目标「o」。") == "目标续跑 1/∞"
+    assert g.goal_input_label("[目标预算耗尽 9/∞] 收尾") == "目标收尾 9/∞"
     assert g.goal_input_label("普通用户消息") is None
     assert g.goal_input_label(None) is None
 
@@ -261,6 +263,14 @@ def test_goal_note_turn_clamps_to_max(goal_dir):
     assert g.goal_note_turn(path=goal_dir, thread_id="t1").turns_used == 1
     assert g.goal_note_turn(path=goal_dir, thread_id="t1").turns_used == 2
     assert g.goal_note_turn(path=goal_dir, thread_id="t1").turns_used == 2
+
+
+def test_goal_note_turn_unlimited_no_clamp(goal_dir):
+    """#23: max_turns=0 不限档不钳顶，note_turn 如实递增。"""
+    g.goal_set(path=goal_dir, thread_id="u1", objective="o", max_turns=0)
+    assert g.goal_note_turn(path=goal_dir, thread_id="u1").turns_used == 1
+    assert g.goal_note_turn(path=goal_dir, thread_id="u1").turns_used == 2
+    assert g.goal_note_turn(path=goal_dir, thread_id="u1").turns_used == 3
 
 
 # ---------------------------------------------------------------- goal_id 序列 / 墓碑 / 乐观版本
@@ -318,11 +328,13 @@ def test_cross_thread_tombstones_preserved(goal_dir):
 def test_goal_set_max_turns_clamp_and_fallback(goal_dir):
     assert g.goal_set(path=goal_dir, thread_id="m1", objective="o", max_turns=9).max_turns == 9
     g.goal_clear(path=goal_dir, thread_id="m1")
-    assert g.goal_set(path=goal_dir, thread_id="m2", objective="o", max_turns=0).max_turns == 1
+    assert g.goal_set(path=goal_dir, thread_id="m2", objective="o", max_turns=0).max_turns == 0
     g.goal_clear(path=goal_dir, thread_id="m2")
     assert g.goal_set(path=goal_dir, thread_id="m3", objective="o", max_turns=99999).max_turns == 9999
     g.goal_clear(path=goal_dir, thread_id="m3")
-    assert g.goal_set(path=goal_dir, thread_id="m4", objective="o", max_turns="x").max_turns == 5
+    assert g.goal_set(path=goal_dir, thread_id="m4", objective="o", max_turns="x").max_turns == 200
+    g.goal_clear(path=goal_dir, thread_id="m4")
+    assert g.goal_set(path=goal_dir, thread_id="m5", objective="o", max_turns=-5).max_turns == 0
 
 
 # ---------------------------------------------------------------- should_continue 全真值表
@@ -341,6 +353,11 @@ def test_should_continue_replay_outcome_still_continues():
     assert g.should_continue(_goal(), _Turn("replay", 1), CTX) is True
 
 
+def test_should_continue_unlimited_budget():
+    """#23: max_turns=0 不限档，turns_used 再大也恒续。"""
+    assert g.should_continue(_goal(turns=99, max_turns=0), _Turn("ok", 3), CTX) is True
+
+
 @pytest.mark.parametrize("case", [
     ("none-goal", lambda turn, ctx: g.should_continue(None, turn, ctx), "无 goal"),
     ("paused", lambda turn, ctx: g.should_continue(_goal(status=g.GOAL_PAUSED), turn, ctx), "非 active"),
@@ -357,6 +374,15 @@ def test_should_continue_replay_outcome_still_continues():
 def test_should_continue_false_table(case):
     name, fn, _why = case
     assert fn(_Turn("ok", 1), CTX) is False, name
+
+
+def test_goal_turns_exhausted_table():
+    """#23: goal_turns_exhausted 真值表——0=不限恒 False；goal=None 也 False。"""
+    assert g.goal_turns_exhausted(None) is False
+    assert g.goal_turns_exhausted(_goal(turns=0, max_turns=0)) is False
+    assert g.goal_turns_exhausted(_goal(turns=99, max_turns=0)) is False
+    assert g.goal_turns_exhausted(_goal(turns=4, max_turns=5)) is False
+    assert g.goal_turns_exhausted(_goal(turns=5, max_turns=5)) is True
 
 
 # ---------------------------------------------------------------- continuation_decision
@@ -384,6 +410,14 @@ def test_decision_budget_at_last_turn():
 def test_decision_none_when_budget_exhausted():
     d = g.continuation_decision(_goal(turns=5, max_turns=5), _Turn("ok", 1), CTX)
     assert d.kind == "none" and d.reason
+
+
+def test_decision_unlimited_never_budget():
+    """#23: 不限档不出 budget 决策，turns_used 远超亦按 continuation 记账 +1。"""
+    d = g.continuation_decision(_goal(turns=99, max_turns=0), _Turn("ok", 1), CTX)
+    assert d.kind == "continuation"
+    assert d.new_turns_used == 100
+    assert "100/∞" in d.prompt
 
 
 # ---------------------------------------------------------------- prompt 渲染
@@ -464,11 +498,12 @@ ENV_OVERRIDES = {
 
 
 @pytest.mark.parametrize("goals_section, expected", [
-    ({}, 5),
+    ({}, 200),
     ({"max_turns": 9}, 9),
-    ({"max_turns": 0}, 1),
+    ({"max_turns": 0}, 0),
+    ({"max_turns": -5}, 0),
     ({"max_turns": 99999}, 9999),
-    ({"max_turns": "x"}, 5),
+    ({"max_turns": "x"}, 200),
 ])
 def test_config_goals_max_turns(goals_section, expected, monkeypatch):
     with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
@@ -481,13 +516,13 @@ def test_config_goals_max_turns(goals_section, expected, monkeypatch):
 
 
 def test_config_goals_non_dict_falls_back(monkeypatch):
-    """goals 段非 dict → 回落默认 5。"""
+    """goals 段非 dict → 回落默认 200。"""
     with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
         monkeypatch.setenv("JARVIS_HOME", str(home))
         json_file = Path(proj) / "jarvis.json"
         json_file.write_text(json.dumps({"goals": "boom"}), encoding="utf-8")
         cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
-        assert cfg.goals_max_turns == 5
+        assert cfg.goals_max_turns == 200
 
 
 # ---------------------------------------------------------------- after_turn 收口
