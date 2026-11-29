@@ -943,6 +943,20 @@ class MainWindow(QMainWindow):
             return "side"
         return "main"
 
+    def _tid_owned(self, tid: str | None) -> bool:
+        """#43 归属校验：tid 是否属于活动项目（外部 tid 只更树/后台标记，不得写当前视图槽/pane/输入）。"""
+        if not tid or self.presenter is None:
+            return True  # 空 tid = app 级消息（路由主槽）
+        ws = self._workspace
+        if isinstance(ws, StaticWorkspace):
+            return True  # 单项目零行为变化
+        root = ws.active_root()
+        if root is None:
+            return False
+        owned = {t for (t, _n) in ws.sessions_for(root)}
+        owned.update(ws.running_sessions(root))
+        return tid in owned
+
     def _slot_set_persistent(self, slot: str, text: str) -> None:
         """Issue #7：常驻层写入（同时清空该槽一次性层）；__new__ 空态测试面无双层
         dict 时直写回落（status_label）。"""
@@ -1109,6 +1123,10 @@ class MainWindow(QMainWindow):
             self._proj_done.pop(rn, None)
         proj = self._active_project_name()
         self._slot_set_persistent(self._slot_of_tid(tid), f"{proj} · 会话 {tid}{note}" if proj else f"会话 {tid}{note}")
+        # #43：切回项目后重渲染目标行（后台 goal 回合结束于切走期间，常驻层不能停在通用会话行）
+        from src import goals as _goals
+        if self._tid_owned(tid) and _goals.goal_status(thread_id=tid) is not None:
+            self._slot_set_persistent(self._slot_of_tid(tid), commands.goal_text(tid))
         self._refresh_mode_badges()
         self._refresh_running_badge()
         # #1: 恢复目标会话的未提交草稿（无记录 = 清空输入区与图片条）；
@@ -1899,6 +1917,8 @@ class MainWindow(QMainWindow):
         b.sync_modes.connect(self._on_sync_modes)
 
     def _on_create_card(self, tid: str, payload, card_id: str) -> None:
+        if not self._tid_owned(tid):  # #43：外部项目卡片事件不得冷建当前视图 pane（卡片送达属 #41）
+            return
         from src.gui.cards import card_widget_from_payload
 
         p = self.panes.get(tid)
@@ -1909,6 +1929,8 @@ class MainWindow(QMainWindow):
         self._refresh_running_badge()
 
     def _on_focus_input(self, tid: str) -> None:
+        if not self._tid_owned(tid):  # #43：外部项目焦点事件不得抢当前视图键盘焦点
+            return
         p = self.panes.get(tid)
         if p is not None:
             p.awaiting_card = False
@@ -1960,7 +1982,8 @@ class MainWindow(QMainWindow):
         if p is not None:
             p.running = True
             p.stopped = False
-        self._slot_input_widgets(self._slot_of_tid(tid))[0].set_cancel_enabled(True)
+        if self._tid_owned(tid):  # #43：仅本项目 tid 开取消钮（外部 goal 不为 B 开合）
+            self._slot_input_widgets(self._slot_of_tid(tid))[0].set_cancel_enabled(True)
         arn = self._workspace.active_root()
         if arn is not None:
             self._sess_done.pop((normalize_root_key(arn), tid), None)
@@ -1980,6 +2003,8 @@ class MainWindow(QMainWindow):
         self.refresh_sessions()
         self._refresh_queue_strip()
         self._refresh_running_badge()
+        if not self._tid_owned(tid):  # #43：外部 goal 行不得写当前视图常驻层（切回 A 时 _switch_to 重渲染）
+            return
         # #goal 06 + #7：回合结束 → 一次性通知失效，回落常驻层（有 goal = 目标行）
         from src import goals as _goals
         slot = self._slot_of_tid(tid)
@@ -1995,6 +2020,8 @@ class MainWindow(QMainWindow):
                 self._slot_status(slot).setText(pers[slot])
 
     def _on_notify(self, text: str, tid: str = "") -> None:
+        if tid and not self._tid_owned(tid):  # #43：外部项目 notify 不打当前视图（空 tid = app 级仍走主槽）
+            return
         # 状态栏保留换行：StatusView 自动换行 + 限高内滚 + 可复制，不再压平多行长文本
         flat = text.replace("\r\n", "\n")
         slot = self._slot_of_tid(tid or None)
@@ -2037,6 +2064,8 @@ class MainWindow(QMainWindow):
 
     def _on_queued_flush(self, tid: str, text: str, images: list[str] | None) -> None:
         """排队消息重投入门 → 用户气泡此刻才进对话窗（随附图片不丢）。"""
+        if not self._tid_owned(tid):  # #43：外部项目事件只更树标记，不得冷建当前视图 pane
+            return
         self._ensure_pane(tid).append_user(text, images or None)
         self._refresh_queue_strip()
 
