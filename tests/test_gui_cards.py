@@ -255,6 +255,56 @@ def test_cancel_parked_card_unsticks_queue(qapp):
     finally:
         cleanup_home(home)
 
+# ---------------------------------------------------------------- #41
+def test_parked_card_rehydrates_after_project_switch(qapp):
+    """#41 全链：审批卡停车 → 切项目销毁 pane（卡片 widget 被毁）→ 切回冷建
+    pane 时卡片再水合（worker 保持后台续跑，ADR-0011），卡片可操作、回合正常收尾。"""
+    from src.gui.cards import ApprovalCard
+    from src.gui.events import UiBridge
+    from src.gui.main_window import MainWindow
+    from src.gui.runtime import build_runtime_for_config
+
+    home = new_home()
+    try:
+        rt = build_runtime_for_config(home, model=ScriptedMockModel())
+        bridge = UiBridge()
+        from src.gui.presenter_wiring import wire_presenter
+
+        presenter = wire_presenter(rt, bridge)
+        win = MainWindow(presenter, bridge)
+        finished = {"n": 0}
+        bridge.turn_done.connect(lambda tid, ok: finished.__setitem__("n", finished["n"] + 1))
+
+        tid = presenter.new_session_id()
+        win._switch_to(tid)
+        win._on_input_submit("触发 execute")
+        _wait_card(win, tid, "execute")  # worker 阻塞在 CardSession.wait（parked）
+
+        win._teardown_panes()  # 切项目（A→B）：销毁全部 pane 与其卡片 widget（不 wake）
+        win._switch_to(tid)  # 切回（B→A）：冷建 pane
+
+        pane = win.panes.get(tid)
+        assert pane is not None
+        cards = [
+            w
+            for i in range(pane._vbox.count())
+            for w in [pane._vbox.itemAt(i).widget()]
+            if isinstance(w, ApprovalCard) and not w._locked and w._inv.name == "execute"
+        ]
+        assert len(cards) == 1, "#41：停车审批卡冷建后未再水合（pane 无卡可操作）"
+        assert pane.awaiting_card is True
+
+        cards[0].btn_approve.click()  # 再水合的卡片可操作 → worker 解除阻塞
+        th = presenter._turns.get(tid)
+        if th is not None:
+            th.join(timeout=60.0)
+        assert wait_until(lambda: finished["n"] >= 1, timeout=60.0)
+        assert not presenter.gate.is_running(tid)
+        rt.close()
+    finally:
+        cleanup_home(home)
+
+
 # ---------------------------------------------------------------- 辅助
 def _wait_card(win, tid, name, timeout=120.0):
     import time

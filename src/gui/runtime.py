@@ -416,6 +416,13 @@ class GuiPresenter:
         wake = getattr(ask, "wake_parked", None)
         return wake(tid) if callable(wake) else 0
 
+    def parked_payloads(self, tid: str) -> list:
+        """#41：该线程停车中的审批卡片 payload 只读视图（pane 冷建再水合用）；
+        默认 _default_ask 无此属性 = 空列表（no-op）。"""
+        ask = self._ask_action or self._default_ask
+        get = getattr(ask, "parked_payloads", None)
+        return get(tid) if callable(get) else []
+
     # ---- 提交
     def start_turn(
         self,
