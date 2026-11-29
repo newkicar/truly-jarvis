@@ -32,11 +32,12 @@ def _tmp_dir(name="goals"):
 
 
 class _Turn:
-    """should_continue 的鸭子类型 turn（.outcome/.tool_calls_count）。"""
+    """should_continue 的鸭子类型 turn（.outcome/.tool_calls_count/.last_usage）。"""
 
-    def __init__(self, outcome="ok", tool_calls_count=1):
+    def __init__(self, outcome="ok", tool_calls_count=1, last_usage=None):
         self.outcome = outcome
         self.tool_calls_count = tool_calls_count
+        self.last_usage = last_usage
 
 
 CTX = {"thread_id": "t1", "plan_mode": False, "pending_interrupt": False}
@@ -531,6 +532,25 @@ def test_config_goals_non_dict_falls_back(monkeypatch):
         assert cfg.goals_max_turns == 200
 
 
+@pytest.mark.parametrize("goals_section, expected", [
+    ({}, None),
+    ({"token_budget": 5000}, 5000),
+    ({"token_budget": 0}, 0),
+    ({"token_budget": -5}, 0),
+    ({"token_budget": 99999999999}, 9999999999),
+    ({"token_budget": "x"}, None),
+])
+def test_config_goals_token_budget(goals_section, expected, monkeypatch):
+    """#24: jarvis.json goals.token_budget 解析（缺省 None=不限；钳 [0, 9999999999]；非数字回落 None）。"""
+    with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
+        monkeypatch.setenv("JARVIS_HOME", str(home))
+        json_file = Path(proj) / "jarvis.json"
+        data = {"goals": goals_section} if goals_section else {}
+        json_file.write_text(json.dumps(data), encoding="utf-8")
+        cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
+        assert cfg.goals_token_budget == expected
+
+
 # ---------------------------------------------------------------- after_turn 收口
 
 
@@ -650,3 +670,220 @@ def test_after_turn_no_record_budget_prefix_swallowed(goal_dir, _home):
     assert r.prompt is None
     assert r.budget_marked is False
 
+
+# ---------------------------------------------------------------- #24 token budget
+
+
+def _raw_goals(goal_dir):
+    return json.loads(goal_dir.read_text(encoding="utf-8")) if goal_dir.exists() else {}
+
+
+def test_goal_set_token_budget_persisted(goal_dir):
+    """#24: goal_set(token_budget=5000) 落盘 token_budget=5000、tokens_used=0。"""
+    goal = g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=5000)
+    assert goal.token_budget == 5000
+    assert goal.tokens_used == 0
+    rec = _raw_goals(goal_dir)["t1"]
+    assert rec["token_budget"] == 5000
+    assert rec["tokens_used"] == 0
+
+
+def test_goal_set_token_budget_default_none(goal_dir):
+    """#24: 缺省 token_budget=None → 记录无 token_budget 键、tokens_used=0 恒写。"""
+    goal = g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    assert goal.token_budget is None
+    rec = _raw_goals(goal_dir)["t1"]
+    assert "token_budget" not in rec
+    assert rec["tokens_used"] == 0
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (-7, 0),
+    (99999999999, 9999999999),
+    ("x", None),
+])
+def test_goal_set_token_budget_clamped_and_invalid(goal_dir, raw, expected):
+    """#24: token_budget 非数字回落 None；数值钳 [0, 9999999999]。"""
+    goal = g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=raw)
+    assert goal.token_budget == expected
+    g.goal_clear(path=goal_dir, thread_id="t1")
+
+
+def test_goal_from_dict_missing_token_keys(goal_dir):
+    """#24: 旧记录缺 token 键 → (token_budget=None, tokens_used=0)。"""
+    raw = {
+        "t1": {
+            "thread_id": "t1", "goal_id": 1, "objective": "o",
+            "status": g.GOAL_ACTIVE, "turns_used": 0, "max_turns": 200,
+        }
+    }
+    goal_dir.write_text(json.dumps(raw), encoding="utf-8")
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    assert goal.token_budget is None
+    assert goal.tokens_used == 0
+
+
+@pytest.mark.parametrize("budget, used, expected", [
+    (0, 0, False),
+    (50, 0, False),
+    (0, 0, False),
+    (99, 100, True),
+    (100, 100, True),
+    (150, 100, False),
+    (0, 1, False),
+    (1, 1, True),
+])
+def test_goal_tokens_exhausted_table(budget, used, expected):
+    """#24: goal_tokens_exhausted 真值表（0=不限恒 False；used>=budget 才 True）。"""
+    goal = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 0, 200, token_budget=budget, tokens_used=used)
+    assert g.goal_tokens_exhausted(goal) is expected
+
+
+def test_goal_tokens_exhausted_none_goal():
+    assert g.goal_tokens_exhausted(None) is False
+
+
+def test_should_continue_tokens_exhausted():
+    """#24: token 耗尽 should_continue=False；未耗尽（99<100）仍 True。"""
+    exhausted = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, token_budget=100, tokens_used=100)
+    assert g.should_continue(exhausted, _Turn(), CTX) is False
+    alive = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, token_budget=100, tokens_used=99)
+    assert g.should_continue(alive, _Turn(), CTX) is True
+
+
+def test_continuation_decision_tokens_budget():
+    """#24: used=100/b=100/max_turns=200/turns=1 → kind=budget，prompt 为收尾交接轮。"""
+    goal = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, token_budget=100, tokens_used=100)
+    d = g.continuation_decision(goal, _Turn(), CTX)
+    assert d.kind == "budget"
+    assert "禁止开新工作" in d.prompt
+    assert d.new_turns_used == 2
+
+
+def test_continuation_decision_turns_budget_first():
+    """#24: turns 末轮（5/5）优先于 token 耗尽 → kind=none。"""
+    goal = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 5, 5, token_budget=100, tokens_used=100)
+    d = g.continuation_decision(goal, _Turn(), CTX)
+    assert d.kind == "none"
+
+
+def test_continuation_decision_tokens_alive_continues():
+    """#24: 99<100 未耗尽 → 常规续跑。"""
+    goal = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, token_budget=100, tokens_used=99)
+    d = g.continuation_decision(goal, _Turn(), CTX)
+    assert d.kind == "continuation"
+
+
+def test_goal_note_tokens_clamp_and_noop(goal_dir):
+    """#24: note_tokens 60→60；再 +60 钳到 100；delta=0/负 no-op。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    goal = g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=60)
+    assert goal.tokens_used == 60
+    goal = g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=60)
+    assert goal.tokens_used == 100
+    goal = g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=0)
+    assert goal.tokens_used == 100
+    goal = g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=-5)
+    assert goal.tokens_used == 100
+
+
+def test_goal_note_tokens_no_budget_unchanged(goal_dir):
+    """#24: 预算 10**9 → 10**9 原样累加不钳。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=10 ** 9)
+    goal = g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=10 ** 9)
+    assert goal.tokens_used == 10 ** 9
+
+
+@pytest.mark.parametrize("setup, expected_exc", [
+    (None, g.NoGoalError),
+    ("paused", g.GoalError),
+    ("budget_limited", g.TerminalGoalError),
+])
+def test_goal_note_tokens_status_gates(goal_dir, setup, expected_exc):
+    """#24: note_tokens 状态门（无记录/非 active/终态 → GoalError 族）。"""
+    if setup is not None:
+        g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+        if setup == "paused":
+            g.goal_pause(path=goal_dir, thread_id="t1")
+        else:
+            g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    with pytest.raises(expected_exc):
+        g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=10)
+
+
+def test_goal_note_tokens_invalid_delta(goal_dir):
+    """#24: delta 非数字 → GoalError。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    with pytest.raises(g.GoalError):
+        g.goal_note_tokens(path=goal_dir, thread_id="t1", delta="x")
+
+
+def test_after_turn_notes_tokens(goal_dir, _home):
+    """#24: after_turn 记账 last_usage.delta_tokens=30（含子代理 LLM 调用，事件级汇总）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=1000)
+    r = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 30, "llm_calls": 2}), "干活")
+    assert r.kind == "continuation"
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 30
+
+
+def test_after_turn_tokens_accumulate_clamped(goal_dir, _home):
+    """#24: 双轮 80+80 → 钳 100；第二轮判定时刻 80<100 仍 continuation。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    r1 = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 80}), "干活")
+    assert r1.kind == "continuation"
+    r2 = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 80}), "")
+    assert r2.kind == "continuation"
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 100
+
+
+def test_after_turn_last_usage_none_no_tokens(goal_dir, _home):
+    """#24: last_usage=None → 不记 token（tokens_used 保持 0）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    g.after_turn("t1", _Turn(), "干活")
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 0
+
+
+def test_after_turn_tokens_inactive_no_notes(goal_dir, _home):
+    """#24: active=False（前端未收口）→ 不记 token。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    g.after_turn("t1", _Turn(last_usage={"delta_tokens": 30}), "干活", active=False)
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 0
+
+
+def test_after_turn_tokens_note_even_chained_none(goal_dir, _home):
+    """#24: 断链轮（零工具调用 → kind=none）也记 token。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    r = g.after_turn("t1", _Turn(tool_calls_count=0, last_usage={"delta_tokens": 40}), "干活")
+    assert r.kind == "none"
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 40
+
+
+def test_after_turn_invalid_delta_silently_zero(goal_dir, _home):
+    """#24: delta_tokens 非数字不崩 → 记 0。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    r = g.after_turn("t1", _Turn(last_usage={"delta_tokens": "x"}), "干活")
+    assert r.kind == "continuation"
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 0
+
+
+def test_after_turn_budget_exhausted_close_loop(goal_dir, _home):
+    """#24 闭环：b=100，50+50 记满 → budget 收尾轮 → 终态标记 + prompt 置 None 终止循环。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100, max_turns=200)
+    ra = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 50}), "干活")
+    assert ra.kind == "continuation"
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 50
+    rb = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 50}), "")
+    assert rb.kind == "continuation"
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 100
+    rc = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 100}), "")
+    assert rc.kind == "budget"
+    assert rc.prompt.startswith("[目标预算耗尽")
+    assert rc.budget_marked is False
+    assert g.goal_status(path=goal_dir, thread_id="t1").tokens_used == 100
+    rd = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 50}), rc.prompt)
+    assert rd.kind == "budget"
+    assert rd.budget_marked is True
+    assert rd.prompt is None
+    assert g.goal_status(path=goal_dir, thread_id="t1").status == "budget_limited"
+    re_ = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 50}), "继续")
+    assert re_.kind == "none"

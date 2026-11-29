@@ -9,7 +9,7 @@
   （= 调用方所知"磁盘上现存记录的 goal_id"，认为无记录时传 0），不匹配 →
   StaleGoalVersion 显式失败（不静默覆盖）。
 - should_continue / continuation_decision 为纯函数；turn 鸭子类型
-  （.outcome/.tool_calls_count），与 streaming.TurnOutcome 结构兼容但本模块
+  （.outcome/.tool_calls_count/.last_usage），与 streaming.TurnOutcome 结构兼容但本模块
   不 import streaming。ctx 约定：{"thread_id": str, "plan_mode": bool,
   "pending_interrupt": bool}，缺键视为 False/空。
 - 收口：after_turn（文件尾「回合后收口」区）把 判定→记账→预算终态标记
@@ -122,6 +122,8 @@ class Goal:
     completed_at: str | None = None
     audit_evidence: str | None = None
     last_stop_reason: str | None = None
+    token_budget: int | None = None
+    tokens_used: int = 0
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -138,6 +140,9 @@ class Goal:
             d["audit_evidence"] = self.audit_evidence
         if self.last_stop_reason is not None:
             d["last_stop_reason"] = self.last_stop_reason
+        d["tokens_used"] = self.tokens_used
+        if self.token_budget is not None:
+            d["token_budget"] = self.token_budget
         return d
 
     @classmethod
@@ -152,6 +157,10 @@ class Goal:
             completed_at=d.get("completed_at"),
             audit_evidence=d.get("audit_evidence"),
             last_stop_reason=d.get("last_stop_reason"),
+            token_budget=_as_int(d.get("token_budget"), 0)
+            if d.get("token_budget") is not None
+            else None,
+            tokens_used=_as_int(d.get("tokens_used", 0), 0),
         )
 
 
@@ -224,12 +233,13 @@ def _check_version(rec: dict, expected_goal_id: int | None) -> None:
         )
 
 
-def goal_set(
+def goal_set(  # noqa: C901
     path: Path | None = None,
     thread_id: str = "",
     objective: str = "",
     max_turns: int | None = None,
     expected_goal_id: int | None = None,
+    token_budget: int | None = None,
 ) -> Goal:
     """为该线程创建/新建目标（在途目标不可覆盖，一会话一目标）。
 
@@ -240,6 +250,7 @@ def goal_set(
       expected_goal_id 为"调用方所知现存记录 goal_id"（认为无记录传 0），
       不匹配 → StaleGoalVersion
     - max_turns 缺省 DEFAULT_GOAL_MAX_TURNS；非数字 warning 回落；钳 [0, 9999]（0=不限）
+    - token_budget（#24）缺省 None=不限；非数字 warning 回落 None；钳 [0, 9999999999]
     """
     obj = (objective or "").strip()
     if not obj:
@@ -279,7 +290,19 @@ def goal_set(
         except (TypeError, ValueError):
             logging.warning("goal_set max_turns 非数字，回落默认 %d: %r", DEFAULT_GOAL_MAX_TURNS, max_turns)
     n = max(0, min(n, 9999))
-    goal = Goal(thread_id, goal_id, obj, GOAL_ACTIVE, 0, n)
+    tb = None
+    if token_budget is not None:
+        try:
+            tb = int(token_budget)
+        except (TypeError, ValueError):
+            logging.warning("goal_set token_budget 非数字，回落不限: %r", token_budget)
+            tb = None
+        else:
+            tb = max(0, min(tb, 9999999999))
+    goal = Goal(
+        thread_id, goal_id, obj, GOAL_ACTIVE, 0, n,
+        token_budget=tb, tokens_used=0,
+    )
     goals[thread_id] = goal.to_dict()
     _atomic_write(target, goals)
     return goal
@@ -437,6 +460,35 @@ def goal_note_stop_reason(path: Path | None = None, thread_id: str = "", reason:
     return Goal.from_dict(rec, thread_id)
 
 
+def goal_note_tokens(path: Path | None = None, thread_id: str = "", delta: int | float = 0) -> Goal:
+    """#24: token 记账（事件级汇总含子代理 LLM 调用）：tokens_used += delta（有预算时钳顶）。
+
+    范式同 goal_note_stop_reason（纯追加字段，不改 status/turns_used）。
+    - delta=int(delta) 失败 -> GoalError（消息带指引）；负数/零 -> no-op 不写盘
+    - 记录缺 token_budget 键（旧记录）视为 0=不钳
+    - 无记录 -> NoGoalError；终态 -> TerminalGoalError；非 active（paused）-> GoalError
+    """
+    try:
+        d = int(delta)
+    except (TypeError, ValueError):
+        raise GoalError("token delta 非数字（" + repr(delta) + "）；传整数 delta 或省略")
+    d = max(0, d)
+    goals, rec, target = _require_record(path, thread_id)
+    status = str(rec.get("status", GOAL_ACTIVE))
+    if status in TERMINAL_STATUSES:
+        raise TerminalGoalError("goal 已终态（" + status + "），不再记录 token")
+    if status != GOAL_ACTIVE:
+        raise GoalError("goal 非 active（status=" + status + "），无需记录 token")
+    if d == 0:
+        return Goal.from_dict(rec, thread_id)
+    used = _as_int(rec.get("tokens_used", 0), 0)
+    b = _as_int(rec.get("token_budget", 0), 0)
+    rec["tokens_used"] = min(used + d, b) if b > 0 else used + d
+    goals[thread_id] = rec
+    _atomic_write(target, goals)
+    return Goal.from_dict(rec, thread_id)
+
+
 # ---------------------------------------------------------------- 触发判定（纯函数）
 
 
@@ -463,6 +515,14 @@ def goal_turns_exhausted(goal: Goal | None) -> bool:
     return m > 0 and goal.turns_used >= m
 
 
+def goal_tokens_exhausted(goal: Goal | None) -> bool:
+    """#24: token 预算是否耗尽（token_budget=0/None 不限档恒 False；goal=None 亦 False）。"""
+    if goal is None:
+        return False
+    b = goal.token_budget
+    return b is not None and b > 0 and goal.tokens_used >= b
+
+
 def goal_max_turns_label(max_turns: int) -> str:
     """#23: 展示分母（max_turns=0 不限档 → ∞）。"""
     return "∞" if int(max_turns) == 0 else str(max_turns)
@@ -472,6 +532,7 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
     """该回合结束后是否自动续跑（全满足才续）：
 
     goal 非 None 且 status==active 且 turns_used<max_turns（max_turns=0 不限恒过）且
+    tokens_used<token_budget（token_budget=0/None 不限恒过，#24）且
     outcome ∉ (cancel, abandon) 且 tool_calls_count>0 且
     非 Plan 模式 且 无悬挂 HITL interrupt 且 非 sched-* 线程。
     turn 鸭子类型（.outcome/.tool_calls_count）；ctx 约定见模块 docstring。
@@ -481,6 +542,8 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
     if goal.status != GOAL_ACTIVE:
         return False
     if goal_turns_exhausted(goal):
+        return False
+    if goal_tokens_exhausted(goal):
         return False
     if getattr(turn, "outcome", None) in ("cancel", "abandon"):
         return False
@@ -496,7 +559,7 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
     return True
 
 
-def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> ContinuationDecision:
+def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> ContinuationDecision:  # noqa: C901
     """should_continue 的富版本：给出 kind + prompt + new_turns_used。"""
     ctx = ctx or {}
     if goal is None:
@@ -517,6 +580,8 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
         return ContinuationDecision("none", reason="定时任务线程不续跑")
     next_used = goal.turns_used + 1 if goal.max_turns == 0 else min(goal.turns_used + 1, goal.max_turns)
     if goal.max_turns > 0 and goal.turns_used + 1 >= goal.max_turns:
+        return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
+    if goal_tokens_exhausted(goal):
         return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
     return ContinuationDecision("continuation", prompt=continuation_prompt(goal, next_used), new_turns_used=next_used)
 
@@ -590,7 +655,7 @@ class AfterTurnResult:
     budget_marked: bool = False
 
 
-def after_turn(
+def after_turn(  # noqa: C901
     thread_id: str,
     turn,
     user_input,
@@ -631,6 +696,25 @@ def after_turn(
             budget_marked = True
         except GoalError:
             pass
+    # #24: token 记账（事件级汇总，last_usage 由 streaming 跨 HITL resume 轮累积）
+    lu = getattr(turn, "last_usage", None)
+    if isinstance(lu, dict) and active and goal is not None and goal.status == GOAL_ACTIVE:
+        try:
+            tdelta = int(lu.get("delta_tokens", 0))
+        except (TypeError, ValueError):
+            tdelta = 0
+        if tdelta > 0:
+            try:
+                goal_note_tokens(thread_id=thread_id, delta=tdelta)
+            except GoalError:
+                pass
+    # #24 防死循环：token 耗尽是稳定态——收尾轮标记终态后 decision 仍为 budget，
+    # 若 prompt 重排则无限循环；终态已落盘即置 None（turns 流 budget_marked 时
+    # decision 恒 none，零影响）
+    # turns 流不压制：turns 本质有限，标记终态后下一轮 decision 必为 none，
+    # 不构成循环（仅 token 预算门驱动的 budget 决定需压制）
+    if budget_marked and decision.kind == "budget" and goal_tokens_exhausted(goal):
+        prompt = None
     # diagnosing-bugs /goal 修复：active 但本轮断链（kind=none、非存储/终态类）→ 留痕
     # （goal_text 带「已停」尾注 + /goal resume 重启手柄读此字段）；存储异常吞没（展示层 best-effort）
     if (

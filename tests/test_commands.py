@@ -1510,6 +1510,56 @@ def test_goal_text_unlimited_max_turns_zero():
         assert "0/∞" in commands.goal_text("t1", p)
 
 
+def test_goal_create_wires_token_budget_from_config(monkeypatch):
+    """#24: create wires jarvis.json goals.token_budget into the goal record and create text."""
+    import src.config as config_mod
+    from src import goals as g
+
+    with _goal_tmp("token-budget-create") as d:
+        p = d / "goals.json"
+        monkeypatch.setattr(
+            config_mod,
+            "load_config",
+            lambda: type("C", (), {"goals_max_turns": 50, "goals_token_budget": 1000000})(),
+        )
+        out = commands.goal_command_text("t1", "/goal wire token budget", p)
+        goal = g.goal_status(path=p, thread_id="t1")
+        assert goal is not None and goal.token_budget == 1000000
+        assert "1000000" in out
+
+
+def test_goal_create_without_token_budget_keeps_none(monkeypatch):
+    """#24: config without goals.token_budget -> record stays None, no budget wording."""
+    import src.config as config_mod
+    from src import goals as g
+
+    with _goal_tmp("token-budget-none") as d:
+        p = d / "goals.json"
+        monkeypatch.setattr(
+            config_mod,
+            "load_config",
+            lambda: type("C", (), {"goals_max_turns": 50, "goals_token_budget": None})(),
+        )
+        out = commands.goal_command_text("t1", "/goal plain goal", p)
+        goal = g.goal_status(path=p, thread_id="t1")
+        assert goal.token_budget is None
+        assert "额度" not in out
+
+
+def test_goal_text_renders_token_budget_segment():
+    """#24: goal_text renders 'tokens N/M' when token_budget set (0 -> infinity), absent when None."""
+    from src import goals as g
+
+    with _goal_tmp("token-budget-text") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o", token_budget=5000000)
+        assert "tokens 0/5000000" in commands.goal_text("t1", p)
+        g.goal_set(path=p, thread_id="t2", objective="o", token_budget=0)
+        assert "tokens 0/∞" in commands.goal_text("t2", p)
+        g.goal_set(path=p, thread_id="t3", objective="o")
+        assert "tokens " not in commands.goal_text("t3", p)
+
+
 def test_goal_dispatch_hook(monkeypatch):
     import src.goals as g_mod
 

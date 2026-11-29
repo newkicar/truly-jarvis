@@ -1539,7 +1539,10 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     if goal is None:
         return "本会话无目标（/goal <objective> 创建）"
     label = g.GOAL_STATUS_CN.get(goal.status, goal.status)
-    line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}：{goal.objective}"
+    tokens_seg = ""
+    if goal.token_budget is not None:
+        tokens_seg = " tokens " + str(goal.tokens_used) + "/" + ("∞" if goal.token_budget == 0 else str(goal.token_budget))
+    line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}{tokens_seg}：{goal.objective}"
     if goal.status == g.GOAL_COMPLETE and goal.audit_evidence:
         line += f"｜证据: {goal.audit_evidence}"
     if goal.status == g.GOAL_ACTIVE and getattr(goal, "last_stop_reason", None):
@@ -1693,13 +1696,16 @@ def goal_command_text(  # noqa: C901
         return "用法: /goal <objective> | status | pause | resume | clear | edit <objective>"
     from src.config import load_config
 
-    max_turns = load_config().goals_max_turns
+    cfg = load_config()
+    max_turns = cfg.goals_max_turns
+    token_budget = cfg.goals_token_budget
     try:
         goal = g.goal_set(
             path=goals_path,
             thread_id=thread_id,
             objective=objective,
             max_turns=max_turns,
+            token_budget=token_budget,
         )
     except g.GoalExistsError:
         cur = g.goal_status(path=goals_path, thread_id=thread_id)
@@ -1730,6 +1736,7 @@ def goal_command_text(  # noqa: C901
                 thread_id=thread_id,
                 objective=objective,
                 max_turns=max_turns,
+                token_budget=token_budget,
             )
         except g.GoalError as exc:
             if cleared:
@@ -1737,6 +1744,8 @@ def goal_command_text(  # noqa: C901
             return str(exc)
         old_label = g.GOAL_STATUS_CN.get(old.status, old.status)
         budget_text = "不限回合自动续跑" if goal.max_turns == 0 else f"最多 {g.goal_max_turns_label(goal.max_turns)} 回合自动续跑"
+        if goal.token_budget is not None:
+            budget_text += "，额度 " + ("不限" if goal.token_budget == 0 else str(goal.token_budget))
         return (
             f"已关闭旧目标（{old_label}：'{old.objective}'）"
             f"并新建：'{goal.objective}'（版本 {goal.goal_id}，{budget_text}，/goal status 查看）"
@@ -1744,6 +1753,8 @@ def goal_command_text(  # noqa: C901
     except g.GoalError as exc:
         return str(exc)
     budget_text = "不限回合自动续跑" if goal.max_turns == 0 else f"最多 {g.goal_max_turns_label(goal.max_turns)} 回合自动续跑"
+    if goal.token_budget is not None:
+        budget_text += "，额度 " + ("不限" if goal.token_budget == 0 else str(goal.token_budget))
     return f"目标已创建：'{goal.objective}'（{budget_text}，/goal status 查看）"
 
 

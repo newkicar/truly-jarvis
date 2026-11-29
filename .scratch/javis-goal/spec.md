@@ -120,7 +120,7 @@
 
 ## Out of Scope
 
-- token 预算（MVP 用回合数；二期 usage_metadata 累计）。
+- token 预算（MVP 用回合数；二期 usage_metadata 累计）。已实现（#24）：/goal 可选 token 预算（事件级 usage 汇总含子代理）。
 - 模型侧 pause/resume 工具。
 - sched-* 定时任务设目标。
 - 跨进程 goal 同步（单进程假设）。

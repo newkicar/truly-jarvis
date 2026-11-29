@@ -23,7 +23,7 @@ class TurnOutcome:
     """#goal 01: 单轮对话的结构化返回。ok 等价旧 bool 语义；outcome ∈ complete|abandon|cancel|replay。
     tool_calls_count 覆盖本轮全部工具调用（顶层 + 子代理嵌套，经 on_tool_call 计数）；
     被用户拒绝的 HITL 工具调用同计入（未实际执行、无 on_tool_call 事件，经 _count_rejected_actions 补计）。
-    last_usage 预留 goal 审计（当前恒 None）。__bool__ 返回 ok——丢弃返回值的旧调用点不变。"""
+    #24 last_usage: {"delta_tokens": int, "llm_calls": int} event-level token summary (sum of per-call input - cached + output; sub-agent calls in the same stream count; cached = input_token_details.cached_tokens); None when the turn had no LLM call. __bool__ 返回 ok——丢弃返回值的旧调用点不变。"""
 
     ok: bool
     outcome: str
@@ -152,6 +152,21 @@ def _tool_output(item) -> str | None:
     if deltas:
         return "".join(str(d) for d in deltas)
     return None
+
+
+def _usage_delta(um: dict) -> int:
+    """#24: per-LLM-call token delta = max(0, input - cached + output); non-numeric values fall back to 0 (cached from input_token_details.cached_tokens)."""
+    def _safe_int(value) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    inp = _safe_int(um.get("input_tokens"))
+    out_t = _safe_int(um.get("output_tokens"))
+    details = um.get("input_token_details")
+    cached = _safe_int(details.get("cached_tokens", 0)) if isinstance(details, dict) else 0
+    return max(0, inp - cached + out_t)
 
 
 def decision_from_choice(
@@ -371,6 +386,7 @@ def consume_stream_events(  # noqa: C901
     is_cancelled: Callable[[], bool] = lambda: False,
     on_cancelled: Callable[[], None] | None = None,
     control: Any = None,
+    usage_acc: dict | None = None,
 ) -> int:
     """消费 stream_events interleave 循环，返回 message delta 计数。
 
@@ -378,6 +394,8 @@ def consume_stream_events(  # noqa: C901
     请求图排空——正在执行的当前 superstep（含慢工具/命令）跑完后停止，后续步骤被跳过，
     流最终抛 GraphDrained 自然上抛；drain 期间抑制全部后续回调。control=None 保持旧
     语义：取消命中立即返回（图继续按自身节奏跑满）。
+
+    #24 usage_acc: optional token-accumulation dict {"delta_tokens": 0, "llm_calls": 0}; None = zero behavior change.
     """
     consumed = 0
     subagent_depth = 0
@@ -457,6 +475,15 @@ def consume_stream_events(  # noqa: C901
                     callbacks["on_reasoning_end"](reasoning)
             if segment and callbacks.get("on_message_end"):
                 callbacks["on_message_end"]("".join(segment))
+            if usage_acc is not None:
+                um = getattr(item, "usage_metadata", None)
+                if not isinstance(um, dict):
+                    um = getattr(getattr(item, "output", None), "usage_metadata", None)
+                if isinstance(um, dict):
+                    delta = _usage_delta(um)
+                    if delta > 0:
+                        usage_acc["delta_tokens"] += delta
+                        usage_acc["llm_calls"] += 1
     return consumed
 
 
@@ -537,6 +564,7 @@ def run_agent_turn(  # noqa: C901
     callbacks = dict(callbacks)
     _outer_tool_call = callbacks.get("on_tool_call")
     _tool_call_count = {"n": 0}
+    _usage = {"delta_tokens": 0, "llm_calls": 0}
 
     def _counting_tool_call(*_args, **_kwargs) -> None:
         _tool_call_count["n"] += 1
@@ -574,7 +602,8 @@ def run_agent_turn(  # noqa: C901
                 _tool_call_count["n"] += 1
 
     def _turn_outcome(ok: bool, why: str) -> TurnOutcome:
-        return TurnOutcome(ok, why, _tool_call_count["n"], None)
+        usage = dict(_usage) if _usage["llm_calls"] else None
+        return TurnOutcome(ok, why, _tool_call_count["n"], usage)
 
     max_steps = max(10, int(max_steps))
     base_config = {**commands.thread_config(thread_id), "recursion_limit": max_steps}
@@ -644,6 +673,7 @@ def run_agent_turn(  # noqa: C901
                 is_cancelled=is_cancelled,
                 on_cancelled=on_cancelled,
                 control=control,
+                usage_acc=_usage,
             )
         finally:
             stop.set()
