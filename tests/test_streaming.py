@@ -934,3 +934,147 @@ def test_run_agent_turn_overflow_without_user_input_no_compact():
     with pytest.raises(ValueError, match="maximum context length"):
         _run_with_auto_compact(agent, None, statuses)
     assert not agent.compact_calls
+# ---------- #24: LLM 调用 token 汇总（事件级汇总，含子代理会计） ----------
+
+
+class _MsgU:
+    """messages item 带 usage_metadata（v3 流式：usage 常在末 chunk，text 可为空）。"""
+
+    def __init__(self, usage):
+        self.text = []
+        self.usage_metadata = usage
+
+
+def _base_callbacks():
+    return {
+        "on_subagent": lambda *a: None,
+        "on_tool_call": lambda *a: None,
+        "on_message_delta": lambda d: None,
+    }
+
+
+def test_consume_stream_usage_accumulation():
+    """#24: usage_metadata 汇总——delta = max(0, input - cached + output)，多条消息累加。"""
+    u1 = {"input_tokens": 100, "output_tokens": 50, "input_token_details": {"cached_tokens": 40}}
+    u2 = {"input_tokens": 30, "output_tokens": 10}
+    stream = _Stream([("messages", _MsgU(u1)), ("messages", _MsgU(u2))])
+    acc = {"delta_tokens": 0, "llm_calls": 0}
+    streaming.consume_stream_events(stream, _base_callbacks(), usage_acc=acc)
+    # 100-40+50=110；30+10=40 → 150
+    assert acc == {"delta_tokens": 150, "llm_calls": 2}
+
+
+def test_consume_stream_usage_skips_items_without_metadata():
+    """#24: 无 usage_metadata 的 item（或 delta=0）不进汇总。"""
+    stream = _Stream(
+        [
+            ("messages", _Msg("abc")),  # 无 usage_metadata 属性
+            ("messages", _MsgU({"input_tokens": 0, "output_tokens": 0})),  # delta=0
+        ]
+    )
+    acc = {"delta_tokens": 0, "llm_calls": 0}
+    streaming.consume_stream_events(stream, _base_callbacks(), usage_acc=acc)
+    assert acc == {"delta_tokens": 0, "llm_calls": 0}
+
+
+def test_consume_stream_usage_not_counted_after_drain():
+    """#24: 取消 drain 命中后跳过后续 item，不再计数。"""
+    u1 = {"input_tokens": 100, "output_tokens": 50, "input_token_details": {"cached_tokens": 40}}
+    u2 = {"input_tokens": 30, "output_tokens": 10}
+    stream = _Stream([("messages", _MsgU(u1)), ("messages", _MsgU(u2))])
+    calls = {"n": 0}
+
+    def is_cancelled():
+        seen = calls["n"]
+        calls["n"] += 1
+        return seen >= 1  # cancel visible from the 2nd item on
+
+    def on_cancelled():
+        pass
+
+    acc = {"delta_tokens": 0, "llm_calls": 0}
+    streaming.consume_stream_events(
+        stream,
+        _base_callbacks(),
+        is_cancelled=is_cancelled,
+        on_cancelled=on_cancelled,
+        usage_acc=acc,
+    )
+    assert acc == {"delta_tokens": 110, "llm_calls": 1}
+
+
+def test_consume_stream_usage_acc_default_none_zero_behavior():
+    """#24: 不传 usage_acc → 默认 None 零行为变化（不异常、无副作用）。"""
+    stream = _Stream([("messages", _MsgU({"input_tokens": 10, "output_tokens": 5}))])
+    streaming.consume_stream_events(stream, _base_callbacks())
+
+
+def test_run_agent_turn_last_usage_shape_with_llm_calls():
+    """#24: 本轮含 LLM 调用（子代理会计同流）→ last_usage 为两键 dict。"""
+    import src.commands as cmd
+
+    class _StreamOk:
+        interrupted = False
+        interrupts = None
+        output = None
+
+        def interleave(self, *kinds):
+            yield ("messages", _MsgU({"input_tokens": 100, "output_tokens": 50, "input_token_details": {"cached_tokens": 40}}))
+            yield ("messages", _MsgU({"input_tokens": 30, "output_tokens": 10}))
+
+    class FakeAgent:
+        checkpointer = None
+
+        def stream_events(self, payload, *, version, config, control=None):
+            return _StreamOk()
+
+    original = cmd.finalize_turn
+    cmd.finalize_turn = lambda *a, **kw: None
+    try:
+        ok = streaming.run_agent_turn(
+            FakeAgent(),
+            "t",
+            "hi",
+            handle_interrupts=lambda intr: {"decisions": []},
+            callbacks=_base_callbacks(),
+        )
+    finally:
+        cmd.finalize_turn = original
+
+    assert ok.ok is True
+    assert ok.last_usage == {"delta_tokens": 150, "llm_calls": 2}
+
+
+def test_run_agent_turn_last_usage_none_without_llm_calls():
+    """#24: 本轮无 LLM 调用 item → last_usage 为 None。"""
+    import src.commands as cmd
+
+    class _StreamOk:
+        interrupted = False
+        interrupts = None
+        output = None
+
+        def interleave(self, *kinds):
+            yield ("tool_calls", _Tool("read_file", "/a.md", output="x"))
+
+    class FakeAgent:
+        checkpointer = None
+
+        def stream_events(self, payload, *, version, config, control=None):
+            return _StreamOk()
+
+    original = cmd.finalize_turn
+    cmd.finalize_turn = lambda *a, **kw: None
+    try:
+        ok = streaming.run_agent_turn(
+            FakeAgent(),
+            "t",
+            "hi",
+            handle_interrupts=lambda intr: {"decisions": []},
+            callbacks=_base_callbacks(),
+        )
+    finally:
+        cmd.finalize_turn = original
+
+    assert ok.ok is True
+    assert ok.last_usage is None

@@ -149,6 +149,8 @@ class Config:
     keep_first_messages: int = 0
     # goal: /goal 自动续跑预算（回合数）；jarvis.json goals.max_turns，缺省 200（0=不限）
     goals_max_turns: int = 200
+    # #24: /goal token 预算；jarvis.json goals.token_budget，缺省 None=不限（0=不限档）
+    goals_token_budget: int | None = None
     # issue-12: ~/.agents/skills 共享 skill 层开关（默认 True；非布尔值回落 True 并告警）
     share_agent_skills: bool = True
     # #18: 裁决层（proxy.review）完整配置 dict（缺键已由 resolve_proxy_review 补齐），
@@ -434,6 +436,17 @@ def load_config(  # noqa: C901
         goals_max_turns = 200
     goals_max_turns = max(0, min(goals_max_turns, 9999))
 
+    # #24: goals.token_budget 缺省 None=不限；数值钳 [0, 9999999999]；非数字回落 None
+    goals_token_budget = goals_cfg.get('token_budget')
+    if goals_token_budget is not None:
+        try:
+            goals_token_budget = int(goals_token_budget)
+        except (TypeError, ValueError):
+            logging.warning('goals.token_budget 非整数，回落不限: %r', goals_token_budget)
+            goals_token_budget = None
+        else:
+            goals_token_budget = max(0, min(goals_token_budget, 9999999999))
+
     share_agent_skills = data.get("share_agent_skills", True)
     if not isinstance(share_agent_skills, bool):
         logging.warning("share_agent_skills 非布尔，回落默认 True: %r", share_agent_skills)
@@ -471,6 +484,7 @@ def load_config(  # noqa: C901
         context_limit=context_limit,
         keep_first_messages=keep_first_messages,
         goals_max_turns=goals_max_turns,
+        goals_token_budget=goals_token_budget,
         share_agent_skills=share_agent_skills,
         proxy_review=proxy_review,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
