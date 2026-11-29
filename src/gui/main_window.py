@@ -926,6 +926,17 @@ class MainWindow(QMainWindow):
             pass
         self._stack_for(tid).addWidget(p)  # gui-ux22 工单 02：按会话归属槽路由
         self.panes[tid] = p
+        # #41：卡片再水合——该 thread 仍有停车审批卡（worker 后台续跑，ADR-0011）时，
+        # 卡片 payload 不在检查点记录里，冷建后重新挂回，审批不停摆。
+        if self.presenter is not None:
+            payloads = self.presenter.parked_payloads(tid)
+            if payloads:
+                from src.gui.cards import card_widget_from_payload
+
+                for pl in payloads:
+                    p.append_card(card_widget_from_payload(pl))
+                p.awaiting_card = True
+                self._refresh_running_badge()
         return p
 
     def _save_active_draft(self) -> None:

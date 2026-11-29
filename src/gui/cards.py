@@ -336,7 +336,7 @@ class CardAsk:
         self._runtime = runtime
         self._bridge = bridge
         self._cards: dict[str, CardSession] = {}
-        self._parked: dict[str, list[tuple[CardSession, Callable[[], None]]]] = {}
+        self._parked: dict[str, list[tuple[CardSession, Callable[[], None], Any]]] = {}
         self._park_lock = threading.Lock()
 
     def __call__(self, inv: Any, tid: str) -> dict | None:
@@ -365,7 +365,7 @@ class CardAsk:
         diff = _file_diff(inv, self._runtime)
         payload = (inv, preview, card_id, on_decision, on_abandon, diff)
         with self._park_lock:
-            self._parked.setdefault(tid, []).append((cs, on_abandon))
+            self._parked.setdefault(tid, []).append((cs, on_abandon, payload))
         try:
             self._bridge.create_card.emit(tid, payload, card_id)
             cs.event.wait()
@@ -374,7 +374,7 @@ class CardAsk:
                 entries = self._parked.get(tid)
                 if entries:
                     try:
-                        entries.remove((cs, on_abandon))
+                        entries.remove((cs, on_abandon, payload))
                     except ValueError:  # 已被 wake_parked 整表弹出
                         pass
             self._cards.pop(card_id, None)
@@ -386,9 +386,18 @@ class CardAsk:
         线程无停车/已唤醒过 = 0（幂等，可重复调用）。"""
         with self._park_lock:
             entries = self._parked.pop(tid, [])
-        for _cs, on_abandon in entries:
-            on_abandon()
+        for _cs, _on_abandon, _payload in entries:
+            _on_abandon()
         return len(entries)
+
+    def parked_payloads(self, tid: str) -> list:
+        """#41：本 thread 停车中的审批卡 payload 只读快照（卡片再水合用）。
+
+        停车期间 payload 随 _parked 条目保留（ADR-0011 后台续跑：worker 阻塞在
+        CardSession.wait，pane 可任意销毁重建）；_ensure_pane 冷建 pane 时据此
+        把卡片重新挂回，审批不停摆。"""
+        with self._park_lock:
+            return [pl for _cs, _ab, pl in self._parked.get(tid, [])]
 
 
 def make_card_ask(runtime, bridge) -> Callable[[Any, str], dict | None]:
