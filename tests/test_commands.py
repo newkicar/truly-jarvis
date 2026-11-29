@@ -1405,7 +1405,7 @@ def test_goal_set_no_record_creates():
         p = d / "goals.json"
         out = commands.goal_command_text("t1", "/goal 修好登录 bug", p)
         assert out.startswith("目标已创建：'修好登录 bug'")
-        assert "0/5" in commands.goal_text("t1", p)
+        assert "0/200" in commands.goal_text("t1", p)
 
 
 def test_goal_set_existing_active_reports_exists():
@@ -1472,11 +1472,11 @@ def test_goal_status_and_goal_text_render():
         assert "本会话无目标（/goal <objective> 创建）" in commands.goal_text("t1", p)
         assert "本会话无目标" in commands.goal_command_text("t1", "/goal", p)  # 裸 /goal = 查询
         commands.goal_command_text("t1", "/goal  写测试并跑绿  ", p)
-        assert commands.goal_text("t1", p) == "目标 [进行中] 0/5：写测试并跑绿"
+        assert commands.goal_text("t1", p) == "目标 [进行中] 0/200：写测试并跑绿"
         g.goal_note_turn(path=p, thread_id="t1")
-        assert "1/5" in commands.goal_text("t1", p)
+        assert "1/200" in commands.goal_text("t1", p)
         g.goal_pause(path=p, thread_id="t1")
-        assert "目标 [已暂停] 1/5" in commands.goal_text("t1", p)
+        assert "目标 [已暂停] 1/200" in commands.goal_text("t1", p)
         g.goal_complete(path=p, thread_id="t1", audit_evidence="pytest 53 全绿")
         t = commands.goal_text("t1", p)
         assert "目标 [已完成]" in t and "证据: pytest 53 全绿" in t
@@ -1500,6 +1500,16 @@ def test_goal_set_persists_across_reloads():
         assert p.is_file()
 
 
+def test_goal_text_unlimited_max_turns_zero():
+    """#23: max_turns=0 不限档 → goal_text 分母渲染 ∞。"""
+    from src import goals as g
+
+    with _goal_tmp("unlim-text") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o", max_turns=0)
+        assert "0/∞" in commands.goal_text("t1", p)
+
+
 def test_goal_dispatch_hook(monkeypatch):
     import src.goals as g_mod
 
@@ -1512,7 +1522,7 @@ def test_goal_dispatch_hook(monkeypatch):
         text, new_thread, replay_cid = commands.dispatch_command(agent, "t1", "/goal 修 bug")
         assert text.startswith("目标已创建") and new_thread is None and replay_cid is None
         text2, _, _ = commands.dispatch_command(agent, "t1", "/goal status")
-        assert "目标 [进行中] 0/5：修 bug" in text2
+        assert "目标 [进行中] 0/200：修 bug" in text2
 
 
 # ---------------------------------------------------------------- goal edit (#29)

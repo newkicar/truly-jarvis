@@ -48,7 +48,7 @@ GLOBAL_DEFAULTS: dict = {
         "embed_model": "quentinz/bge-small-zh-v1.5",
     },
     "execution": {"max_steps": 200, "auto_compact_on_overflow": True, "auto_compact_max_attempts": 1},
-    "goals": {"max_turns": 5},
+    "goals": {"max_turns": 200},
     "tui": {"copy_on_select": True},
     "share_agent_skills": True,
 }
@@ -147,8 +147,8 @@ class Config:
     context_limit: int = 0
     # dotdir keep-first: 压缩时开头逐字保留进 summary 的消息条数（0 = 不钉头，纯上游行为）；默认 0
     keep_first_messages: int = 0
-    # goal: /goal 自动续跑预算（回合数）；jarvis.json goals.max_turns，缺省 5
-    goals_max_turns: int = 5
+    # goal: /goal 自动续跑预算（回合数）；jarvis.json goals.max_turns，缺省 200（0=不限）
+    goals_max_turns: int = 200
     # issue-12: ~/.agents/skills 共享 skill 层开关（默认 True；非布尔值回落 True 并告警）
     share_agent_skills: bool = True
     # #18: 裁决层（proxy.review）完整配置 dict（缺键已由 resolve_proxy_review 补齐），
@@ -428,11 +428,11 @@ def load_config(  # noqa: C901
     if not isinstance(goals_cfg, dict):
         goals_cfg = {}
     try:
-        goals_max_turns = int(goals_cfg.get("max_turns", 5))
+        goals_max_turns = int(goals_cfg.get("max_turns", 200))
     except (TypeError, ValueError):
-        logging.warning("goals.max_turns 非整数，回落默认 5: %r", goals_cfg.get("max_turns"))
-        goals_max_turns = 5
-    goals_max_turns = max(1, min(goals_max_turns, 9999))
+        logging.warning("goals.max_turns 非整数，回落默认 200: %r", goals_cfg.get("max_turns"))
+        goals_max_turns = 200
+    goals_max_turns = max(0, min(goals_max_turns, 9999))
 
     share_agent_skills = data.get("share_agent_skills", True)
     if not isinstance(share_agent_skills, bool):

@@ -1539,7 +1539,7 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     if goal is None:
         return "本会话无目标（/goal <objective> 创建）"
     label = g.GOAL_STATUS_CN.get(goal.status, goal.status)
-    line = f"目标 [{label}] {goal.turns_used}/{goal.max_turns}：{goal.objective}"
+    line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}：{goal.objective}"
     if goal.status == g.GOAL_COMPLETE and goal.audit_evidence:
         line += f"｜证据: {goal.audit_evidence}"
     if goal.status == g.GOAL_ACTIVE and getattr(goal, "last_stop_reason", None):
@@ -1612,7 +1612,7 @@ def _goal_edit_run(goals_path: Path | None, thread_id: str, objective: str) -> s
     label = g.GOAL_STATUS_CN.get(edited.status, edited.status)
     return (
         f"目标已变更：'{edited.objective}'（版本 {edited.goal_id}，状态'{label}'、"
-        f"{edited.turns_used}/{edited.max_turns} 回合保留；/goal status 查看）"
+        f"{edited.turns_used}/{g.goal_max_turns_label(edited.max_turns)} 回合保留；/goal status 查看）"
     )
 
 
@@ -1661,7 +1661,7 @@ def goal_command_text(  # noqa: C901
             return _goal_terminal_hint(thread_id, goals_path, "pause")
         except g.GoalError as exc:  # 已暂停 → 存储层幂等文案
             return str(exc)
-        return f"目标已暂停：'{paused.objective}'（{paused.turns_used}/{paused.max_turns}，/goal resume 继续）"
+        return f"目标已暂停：'{paused.objective}'（{paused.turns_used}/{g.goal_max_turns_label(paused.max_turns)}，/goal resume 继续）"
     if sub == "resume":
         try:
             resumed = g.goal_resume(path=goals_path, thread_id=thread_id)
@@ -1675,13 +1675,13 @@ def goal_command_text(  # noqa: C901
             if (
                 cur is not None
                 and cur.status == g.GOAL_ACTIVE
-                and cur.turns_used < cur.max_turns
+                and not g.goal_turns_exhausted(cur)
             ):
                 return (
-                    f"目标已 active（{cur.turns_used}/{cur.max_turns}），重新开跑目标「{cur.objective}」（自动续跑链重启，/goal status 查看）"
+                    f"目标已 active（{cur.turns_used}/{g.goal_max_turns_label(cur.max_turns)}），重新开跑目标「{cur.objective}」（自动续跑链重启，/goal status 查看）"
                 )
             return "goal 已 active，无需 resume"
-        return f"目标已恢复：'{resumed.objective}'（{resumed.turns_used}/{resumed.max_turns}，继续自动续跑）"
+        return f"目标已恢复：'{resumed.objective}'（{resumed.turns_used}/{g.goal_max_turns_label(resumed.max_turns)}，继续自动续跑）"
     if sub == "clear":
         try:
             cleared = g.goal_clear(path=goals_path, thread_id=thread_id)
@@ -1736,13 +1736,15 @@ def goal_command_text(  # noqa: C901
                 return f"旧目标已清除但新建失败（{exc}）；请重试 /goal {objective} 重新创建"
             return str(exc)
         old_label = g.GOAL_STATUS_CN.get(old.status, old.status)
+        budget_text = "不限回合自动续跑" if goal.max_turns == 0 else f"最多 {g.goal_max_turns_label(goal.max_turns)} 回合自动续跑"
         return (
             f"已关闭旧目标（{old_label}：'{old.objective}'）"
-            f"并新建：'{goal.objective}'（版本 {goal.goal_id}，最多 {goal.max_turns} 回合自动续跑，/goal status 查看）"
+            f"并新建：'{goal.objective}'（版本 {goal.goal_id}，{budget_text}，/goal status 查看）"
         )
     except g.GoalError as exc:
         return str(exc)
-    return f"目标已创建：'{goal.objective}'（最多 {goal.max_turns} 回合自动续跑，/goal status 查看）"
+    budget_text = "不限回合自动续跑" if goal.max_turns == 0 else f"最多 {g.goal_max_turns_label(goal.max_turns)} 回合自动续跑"
+    return f"目标已创建：'{goal.objective}'（{budget_text}，/goal status 查看）"
 
 
 def goal_kick_prompt(  # noqa: C901
@@ -1786,7 +1788,7 @@ def goal_kick_prompt(  # noqa: C901
         # #29 语义（test_goal_kick_prompt_edit_paused 定案）：变更即续跑，门槛 = 非终态
         # （goal.status in TERMINAL_STATUSES）——active/paused 均放行；状态本身不动
         # （paused 仍 paused，自动续跑链休眠），仅注入一轮 [目标变更]。
-        if goal is None or goal.status in g.TERMINAL_STATUSES or goal.turns_used >= goal.max_turns:
+        if goal is None or goal.status in g.TERMINAL_STATUSES or g.goal_turns_exhausted(goal):
             return None
         return g.goal_change_prompt(goal)
     goal = g.goal_status(path=goals_path, thread_id=thread_id)
@@ -1796,7 +1798,7 @@ def goal_kick_prompt(  # noqa: C901
     is_resume = len(parts) == 2 and parts[1].lower() == "resume"
     if goal_confirm is not None:
         # 有确认面：门槛 = 非终态（动态 TERMINAL_STATUSES，#27 blocked 零返工）+ 预算未耗尽
-        if goal.status in g.TERMINAL_STATUSES or goal.turns_used >= goal.max_turns:
+        if goal.status in g.TERMINAL_STATUSES or g.goal_turns_exhausted(goal):
             return None
         if is_resume:
             # SP-a：严格 GOAL_ACTIVE（与 goal_resume 接受集对齐）——paused 经 dispatch
@@ -1823,7 +1825,7 @@ def goal_kick_prompt(  # noqa: C901
             return g.goal_change_prompt(goal)
         return None
     # 无确认面基线（#33）：严格 GOAL_ACTIVE；异 objective（在途 create 被拒）不 kick 旧目标
-    if goal.status != g.GOAL_ACTIVE or goal.turns_used >= goal.max_turns:
+    if goal.status != g.GOAL_ACTIVE or g.goal_turns_exhausted(goal):
         return None
     if not is_resume and goal.objective != new_objective:
         return None

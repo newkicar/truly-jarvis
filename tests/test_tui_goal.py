@@ -384,7 +384,7 @@ async def _wait_inputs(agent, predicate, timeout=6.0):
 async def test_real_app_goal_create_kicks_continuation_turn(monkeypatch, goal_store):
     """"jarvis停了就停了"修复回归：TUI /goal create 后自动 kick 一条续跑轮。
 
-    create 成功 → dispatch 后 goal_kick_prompt 命中 active 0/5 → _goal_kick 经
+    create 成功 → dispatch 后 goal_kick_prompt 命中 active 0/200 → _goal_kick 经
     门控队列重入 → FakeAgent 收到 [目标续跑 1/5] 作为新一轮输入（零新机制验证）。
     """
     from textual.widgets import RichLog
@@ -404,9 +404,9 @@ async def test_real_app_goal_create_kicks_continuation_turn(monkeypatch, goal_st
             if "正在执行 /goal" in joined:
                 break
             await asyncio.sleep(0.05)
-        await _wait_inputs(agent, lambda: any("[目标续跑 1/5]" in _kick_text(i) for i in agent.recorded_inputs))
-        kick = _kick_text([i for i in agent.recorded_inputs if "[目标续跑 1/5]" in _kick_text(i)][0])
-        assert kick.startswith("[目标续跑 1/5]"), "kick 应为 continuation prompt 原文"
+        await _wait_inputs(agent, lambda: any("[目标续跑 1/200]" in _kick_text(i) for i in agent.recorded_inputs))
+        kick = _kick_text([i for i in agent.recorded_inputs if "[目标续跑 1/200]" in _kick_text(i)][0])
+        assert kick.startswith("[目标续跑 1/200]"), "kick 应为 continuation prompt 原文"
         assert "修好 CI" in kick
 
 

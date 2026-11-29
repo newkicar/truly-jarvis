@@ -18,7 +18,7 @@
 
 - `/goal <objective>`（或模型 `create_goal`）声明目标；每个回合结束后系统自动排队"续跑回合"（输入 = continuation prompt），直到：
   - 模型 `complete_goal(audit_evidence)` 审计通过（objective 逐条达成、必须附证据），或
-  - 续跑预算耗尽（默认 5 回合，`jarvis.json` `goals.max_turns` 可覆盖）→ 终态 `budget_limited`，最后一轮为收尾交接轮（budget prompt）。
+  - 续跑预算耗尽（默认 200 回合，0=不限；`jarvis.json` `goals.max_turns` 可覆盖）→ 终态 `budget_limited`，最后一轮为收尾交接轮（budget prompt）。
 - 命令面：`/goal <objective>|status|pause|resume|clear|edit`；Esc 取消 = 断链（该回合不续跑，goal 保持 active，非暂停）；Plan 模式不续跑；HITL 审批照常（goal 不豁免任何审批）。
 - 模型侧仅主代理注入 3 工具：`create_goal` / `complete_goal` / `get_goal`（不给 pause/resume——人类命令面）。
 - 一会话（thread）一个 active goal；sched-* 线程不参与续跑；side-* 线程独立 goal 空间。
@@ -54,7 +54,7 @@
 
 - 新 `src/goals.py`（纯逻辑，CLI+TUI+GUI 共用，`commands.py` 同款纪律：纯函数 + state 注入，可单测）。
 - 存储 = `~/.jarvis/goals.json`（`JARVIS_HOME` 可覆盖），顶层 dict 按 thread_id 键；原子写 tmp+rename；机器管理单文件 dict（否掉 schedules 式"每线程一文件"——goal 高频小写、用户不手工编辑；不用 sqlite，checkpoint db 属 SqliteSaver 职责）。
-- 记录 shape：`{thread_id, goal_id(int, set 时+1, 乐观版本), objective, status: active|paused|budget_limited|complete, turns_used, max_turns(默认 5, goals.max_turns 覆盖), completed_at?, audit_evidence?}`。
+- 记录 shape：`{thread_id, goal_id(int, set 时+1, 乐观版本), objective, status: active|paused|budget_limited|complete, turns_used, max_turns(默认 200, 0=不限, goals.max_turns 覆盖), completed_at?, audit_evidence?}`。
 - 单进程写；并发限制与 YOLO 共享 state 竞态同源（ADR 记录为已知项，不解决）。
 
 ### 状态机
@@ -76,7 +76,7 @@
 ### 续跑触发（回合收尾钩子，三前端共用）
 
 - 回合 finalize 后调纯函数 `should_continue(goal, turn_outcome, ctx)`。
-- 触发条件（全部满足）：status=active && turns_used < max_turns && 本回合 tool_calls > 0 && 非 Plan 模式 && 无悬挂 interrupt && 非 sched-* 线程。
+- 触发条件（全部满足）：status=active && turns_used < max_turns（max_turns=0 不限恒过）&& 本回合 tool_calls > 0 && 非 Plan 模式 && 无悬挂 interrupt && 非 sched-* 线程。
 - 触发后续跑输入（continuation_prompt，与 /compact 延续摘要同形状）排队走 tui-ux7 回合门 + FIFO（TUI）；GUI per-tid gate + UiBridge；CLI headless 直接续跑。
 - turn_outcome=cancel（Esc drain）→ 该回合不续跑，goal 保持 active（断链非暂停）；abandon → 不续跑。
 

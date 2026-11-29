@@ -58,12 +58,12 @@ def test_create_goal_success_shape(goals_env):
     assert "目标已创建（#1）" in out
     assert "修完三处 bug" in out
     assert "进行中" in out
-    assert "回合预算：0/5" in out
+    assert "回合预算：0/200" in out
     rec = _disk(goals_env)
     assert rec is not None
     assert rec["goal_id"] == 1
     assert rec["status"] == "active"
-    assert rec["max_turns"] == 5
+    assert rec["max_turns"] == 200
     assert rec["turns_used"] == 0
 
 
@@ -174,3 +174,14 @@ def test_default_max_turns_passthrough(goals_env):
     tools = _tools(goals_env, default_max_turns=7)
     tools["create_goal"].invoke({"objective": "目标"})
     assert _disk(goals_env)["max_turns"] == 7
+
+
+# ⑪ #23: default_max_turns=0 → 不限档（∞ 展示 + 记账不钳顶 + 剩余预算「不限」）
+def test_default_max_turns_zero_unlimited(goals_env):
+    tools = _tools(goals_env, default_max_turns=0)
+    out = tools["create_goal"].invoke({"objective": "不限目标"})
+    assert "回合预算：0/∞" in out
+    goals.goal_note_turn(path=goals_env["goals_path"], thread_id="test-thread-1")
+    out = tools["get_goal"].invoke({})
+    assert "回合：1/∞" in out
+    assert "剩余预算：不限" in out
