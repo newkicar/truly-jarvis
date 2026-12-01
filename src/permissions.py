@@ -69,6 +69,14 @@ PROXY_REVIEW_BREAKERS_KEY = "proxy_review_breakers"
 PROXY_SAFE_RULES_KEY = "proxy_safe_rules"
 PROXY_DANGER_RULES_KEY = "proxy_danger_rules"
 PROXY_S_EVENTS_KEY = "proxy_s_events"
+# #55 代批查账账本 + 回合计数（纯内存、线程隔离、不进 checkpoint/模型上下文）：
+# state[PROXY_LEDGER_KEY] = tid -> [账本条目, ...]，每条
+# {"ts","turn","tier","cmd"(截 80 字),"rule","outcome"}，FIFO 上限 PROXY_LEDGER_CAP；
+# state[PROXY_TURN_COUNT_KEY] = tid -> int（回合号，单调递增，proxy 未开也递增，
+# 保持账本轮次标识单调可定位）。
+PROXY_LEDGER_KEY = "proxy_ledger"
+PROXY_TURN_COUNT_KEY = "proxy_turn_count"
+PROXY_LEDGER_CAP = 500
 
 # /side 侧边会话（side-chat，2026-11-16）：线程级 side 标记。
 # state["side_threads"] = 当前所有 side thread_id 集合；
@@ -331,11 +339,88 @@ def _record_proxy_s_event(state: dict, tid: str, cmd: str, rule: str | None) -> 
         del bucket[: len(bucket) - 200]
 
 
+def proxy_next_turn(state: dict, tid: str) -> int:
+    """#55: 递增该线程代批回合计数，返回新序号。
+
+    proxy 未开也递增（run_agent_turn 每回合入口无条件调用），保证账本
+    轮次标识单调；按 tid 分桶。空 tid → 0（不递增）。纯内存，不落盘。
+    """
+    tid = str(tid or "")
+    if not tid:
+        return 0
+    counts = state.setdefault(PROXY_TURN_COUNT_KEY, {})
+    counts[tid] = int(counts.get(tid, 0)) + 1
+    return counts[tid]
+
+
+def proxy_current_turn(state: dict, tid: str) -> int:
+    """#55: 只读该线程当前回合号；缺失键/非 dict/非 int → 0（容忍性读，不改 state）。"""
+    tid = str(tid or "")
+    if not tid:
+        return 0
+    counts = state.get(PROXY_TURN_COUNT_KEY)
+    if not isinstance(counts, dict):
+        return 0
+    value = counts.get(tid, 0)
+    return int(value) if isinstance(value, int) else 0
+
+
+def proxy_record_event(
+    state: dict,
+    tid: str,
+    tier: str,
+    cmd: str,
+    rule: str | None,
+    outcome: str,
+) -> dict | None:
+    """#55: 记一条该线程 S/D/N 代批决策账本。
+
+    条目 {"ts","turn","tier","cmd"(截 80),"rule","outcome"}；turn 取当前线程
+    回合计数；桶 FIFO 上限 PROXY_LEDGER_CAP；空 tid → None（不记）。
+    返回条目引用（N 条目由 streaming 层后续原地改 outcome 为
+    已批准/已拒绝/已放弃）。纯内存，不落盘。
+    """
+    tid = str(tid or "")
+    if not tid:
+        return None
+    ledger = state.setdefault(PROXY_LEDGER_KEY, {})
+    bucket = ledger.setdefault(tid, [])
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "turn": proxy_current_turn(state, tid),
+        "tier": tier,
+        "cmd": str(cmd or "")[:80],
+        "rule": rule,
+        "outcome": outcome,
+    }
+    bucket.append(entry)
+    if len(bucket) > PROXY_LEDGER_CAP:
+        del bucket[: len(bucket) - PROXY_LEDGER_CAP]
+    return entry
+
+
+def proxy_ledger_entries(state: dict, tid: str) -> list[dict]:
+    """#55: 只读该线程账本条目（浅拷贝、时间序）。
+
+    容忍缺失键/非 list/非 dict 条目（返回 [] 或过滤后结果）。
+    """
+    tid = str(tid or "")
+    if not tid:
+        return []
+    ledger = state.get(PROXY_LEDGER_KEY)
+    if not isinstance(ledger, dict):
+        return []
+    bucket = ledger.get(tid)
+    if not isinstance(bucket, list):
+        return []
+    return [dict(e) for e in bucket if isinstance(e, dict)]
+
+
 def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
     """替我审批三档判定（Issue #52/#54）：仅当 action 解析为 ask + 工具为
     execute + 当前 thread proxy_active 时生效。
 
-    S 静默放行（记 ⚡ S 事件供状态行/查账，返回 "allow"）；
+    S 静默放行（⚡ S 事件与查账账本由 block 层单一 choke point 落账，#55）；
     D 自动拦截（返回 "deny"，deny 中间件层附 ⛔ 代批拦截引导回模型换方案）；
     N 返回 None（落回 ask 中断，审批卡标 [代批]）。
     不变量：文件工具（write_file/edit_file/delete）不纳入判定、仍 ask；
@@ -347,13 +432,14 @@ def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
         return None
     from src.proxy_policy import TIER_D, TIER_S, judge_command  # 惰性 import 防循环
 
-    tier, label = judge_command(
+    tier, _label = judge_command(
         value,
         state.get(PROXY_SAFE_RULES_KEY),
         state.get(PROXY_DANGER_RULES_KEY),
     )
     if tier == TIER_S:
-        _record_proxy_s_event(state, _current_turn_tid(state), value, label)
+        # #55: 落账移到 block() 单一 choke point（when 谓词与 deny 中间件各跑一次
+        # _action_for_args，在此记会双记）；⚡ S 事件同处落账。
         return "allow"
     if tier == TIER_D:
         return "deny"
@@ -364,6 +450,35 @@ def _current_turn_tid(state: dict) -> str:
     """既有私有读法（工单 #4）：委托 current_turn_tid，旧调用点
     （proxy_reviewer / 测试）保持可用。"""
     return current_turn_tid(state)
+
+
+def _arg_value(tool: str, args: dict):
+    """#55: 从工具调用 args 取权限规则匹配值（execute=命令串，其余=路径/pattern）。"""
+    if tool == "execute":
+        return command(args)
+    return arg_value(args, "file_path", "path", "pattern", "command")
+
+
+def _base_action(state: dict, tool: str, args: dict, value) -> str:
+    """#55: 配置规则 + 只读启发式解析的基础动作（allow/ask/deny）。
+
+    不含 yolo/hooks/proxy 覆盖（它们留在 _action_for_args 调用点）——
+    「基础 ask」即本调用确实由 proxy 代用户裁定的判据（账本落账门）。
+    """
+    active_rule = state["tools"].get(tool, state["default"])
+    if isinstance(active_rule, str):
+        action = active_rule if active_rule in VALID_ACTIONS else "ask"
+    else:
+        action = resolve_tool_action(active_rule, value)
+    # 只读启发式（工单 05）：permissions.heuristics 开启时，只读命令免逐次审批
+    if (
+        action == "ask"
+        and tool == "execute"
+        and state.get("heuristics")
+        and heuristic_safe(value)
+    ):
+        return "allow"
+    return action
 
 
 def _action_for_args(state: dict, tool: str, args: dict) -> str:
@@ -394,30 +509,14 @@ def _action_for_args(state: dict, tool: str, args: dict) -> str:
             if decision in VALID_ACTIONS:
                 return decision
 
-    if tool == "execute":
-        value = command(args)
-    else:
-        value = arg_value(args, "file_path", "path", "pattern", "command")
-    active_rule = state["tools"].get(tool, state["default"])
-    if isinstance(active_rule, str):
-        action = active_rule if active_rule in VALID_ACTIONS else "ask"
-    else:
-        action = resolve_tool_action(active_rule, value)
-    # 只读启发式（工单 05）：permissions.heuristics 开启时，只读命令免逐次审批
-    if (
-        action == "ask"
-        and tool == "execute"
-        and state.get("heuristics")
-        and heuristic_safe(value)
-    ):
-        return "allow"
+    value = _arg_value(tool, args)
+    action = _base_action(state, tool, args, value)
     # 替我审批三档判定（Issue #52/#54）：当前 thread 命中 proxy_threads 且
     # action 解析为 ask 时，execute 走 #53 判定层（语义不变，拆出 _proxy_action
     # 以控制 _action_for_args 复杂度）。
     override = _proxy_action(state, tool, value, action)
     if override is not None:
         return override
-    return action
     return action
 
 
@@ -511,6 +610,8 @@ def build_permission_interrupts(
         PROXY_SAFE_RULES_KEY: proxy_safe_rules,
         PROXY_DANGER_RULES_KEY: proxy_danger_rules,
         PROXY_S_EVENTS_KEY: {},
+        PROXY_LEDGER_KEY: {},
+        PROXY_TURN_COUNT_KEY: {},
     }
     return _build_interrupt_on(state), state
 
@@ -530,6 +631,8 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(PROXY_SAFE_RULES_KEY, None)
     state.setdefault(PROXY_DANGER_RULES_KEY, None)
     state.setdefault(PROXY_S_EVENTS_KEY, {})
+    state.setdefault(PROXY_LEDGER_KEY, {})
+    state.setdefault(PROXY_TURN_COUNT_KEY, {})
     return _build_interrupt_on(state)
 
 
@@ -622,7 +725,8 @@ def inject_proxy_rules(
 
     覆写 state[PROXY_SAFE_RULES_KEY] / [PROXY_DANGER_RULES_KEY]（jarvis.json
     proxy.safe_rules / proxy.danger_rules 的原始值，str/list/dict/None 均可，
-    judge_command 内部归一）；回填 PROXY_S_EVENTS_KEY（S 档事件账本，缺省 {}）。
+    judge_command 内部归一）；回填 PROXY_S_EVENTS_KEY / PROXY_LEDGER_KEY /
+    PROXY_TURN_COUNT_KEY（S 档事件 + #55 查账账本 + 回合计数，缺省 {}）。
     纯扩键：规则仅在当前 thread 处于 proxy 模式且 execute 走判定链时参与
     _action_for_args，未开启或文件工具零行为变化；外部 state 与
     from_state 回填的旧形态 state 注入后同样完整。
@@ -632,6 +736,8 @@ def inject_proxy_rules(
     state[PROXY_SAFE_RULES_KEY] = safe_rules
     state[PROXY_DANGER_RULES_KEY] = danger_rules
     state.setdefault(PROXY_S_EVENTS_KEY, {})
+    state.setdefault(PROXY_LEDGER_KEY, {})
+    state.setdefault(PROXY_TURN_COUNT_KEY, {})
 
 
 def merge_permissions_deny_wins(
@@ -706,7 +812,12 @@ def _proxy_danger_prefix(state: dict, tool: str, args: object) -> str:
         return ""
     from src.proxy_policy import TIER_D, judge_command  # 惰性 import 防循环
 
-    value = command(args if isinstance(args, dict) else {})
+    args = args if isinstance(args, dict) else {}
+    value = command(args)
+    # 与 _record_proxy_decision 同源落账门：基础动作（配置规则+启发式）非 ask
+    # = 配置层直接 deny → 拦截归配置，回执不加「代批拦截」前缀（docstring 契约）。
+    if _base_action(state, "execute", args, value) != "ask":
+        return ""
     tier, label = judge_command(
         value,
         state.get(PROXY_SAFE_RULES_KEY),
@@ -741,12 +852,46 @@ class PermissionDenyMiddleware(GuardMiddleware):
         extra = self.state.get(EXTRA_RULE_TOOLS_KEY) or ()
         if tool not in GATED_TOOLS and tool not in extra:
             return None
-        if _action_for_args(self.state, tool, view.args) != "deny":
+        action = _action_for_args(self.state, tool, view.args)
+        self._record_proxy_decision(view, action)
+        if action != "deny":
             return None
         self._record_deny(view, tool)
         return self._deny_message(
             view, tool, prefix=_proxy_danger_prefix(self.state, tool, view.args)
         )
+
+    def _record_proxy_decision(self, view: ToolCallView, action: str) -> None:
+        """#55: S/D 落账单一 choke point——block() 在工具执行时运行。
+
+        落账门（全部满足才记）：工具 = execute、action ∈ (allow, deny)、
+        当前 thread proxy 开启、且基础动作（配置规则+启发式，排除 yolo/hooks/
+        proxy 覆盖）解析为 ask——即本调用确实「由 proxy 代用户裁定」：
+        S 档+allow → ⚡ S 事件 + 账本「已放行」；D 档+deny → 账本「已拦截」。
+        配置直接 allow/deny 或 proxy 未开 → 不记账（非 proxy 代批）。
+        """
+        if view.name != "execute" or action not in ("allow", "deny"):
+            return
+        state = self.state
+        args = view.args if isinstance(view.args, dict) else {}
+        tid = _current_turn_tid(state)
+        if not proxy_active(state, tid):
+            return
+        value = command(args)
+        if _base_action(state, "execute", args, value) != "ask":
+            return
+        from src.proxy_policy import TIER_D, TIER_S, judge_command  # 惰性 import 防循环
+
+        tier, label = judge_command(
+            value,
+            state.get(PROXY_SAFE_RULES_KEY),
+            state.get(PROXY_DANGER_RULES_KEY),
+        )
+        if tier == TIER_S and action == "allow":
+            _record_proxy_s_event(state, tid, value, label)
+            proxy_record_event(state, tid, TIER_S, value, label, "已放行")
+        elif tier == TIER_D and action == "deny":
+            proxy_record_event(state, tid, TIER_D, value, label, "已拦截")
 
     def _record_deny(self, view: ToolCallView, tool: str) -> None:
         """ticket 05: best-effort deny audit line (hash + length, never raw args)."""

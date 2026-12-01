@@ -45,6 +45,7 @@ _HELP_COMMANDS = """\
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
   /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话、重启即关）
+  /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
   /goal <objective>|status|pause|resume|clear|edit  持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久、终态自动关旧建新）
   /side | /side close  开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）
   /compact [提示]  压缩当前会话历史为一条延续性摘要写回（可选文字提示压缩倾向）
@@ -1547,6 +1548,56 @@ def proxy_command_text(permission_state: dict | None, thread_id: str, raw_comman
     return "用法: /proxy on | /proxy off"
 
 
+def proxy_log_text(
+    permission_state: dict | None, thread_id: str, raw_command: str, *, rich: bool = False
+) -> str:
+    """#55: /proxy-log [n] — 代批查账（本线程 S/D/N 代批决策账本读取）。
+
+    账本纯内存（不落 checkpoint、不进模型上下文），按 tid 分桶线程隔离；
+    默认显示最近 20 条，参数 n 上限 200；rich=True 时 ⚡/⛔/[代批] 带色
+    标记，cmd/rule/outcome 经 escape 防 markup 注入。
+    """
+    from src.permissions import proxy_ledger_entries
+
+    parts = raw_command.split()
+    arg = parts[1] if len(parts) > 1 else ""
+    limit = 20
+    if arg:
+        if not arg.isdigit():
+            return "用法: /proxy-log [n]（n = 显示条数，默认 20，上限 200）"
+        limit = max(1, min(int(arg), 200))
+    if permission_state is None:
+        return "代批查账不可用（权限层未初始化）"
+    entries = proxy_ledger_entries(permission_state, thread_id)
+    if not entries:
+        return "本会话未使用 /proxy（无代批记录）"
+    tail = entries[-limit:]
+    lines = [
+        f"代批账本（共 {len(entries)} 条 · 显示最近 {len(tail)} 条 · 会话 {str(thread_id)[:13]}）："
+    ]
+    for entry in tail:
+        tier = str(entry.get("tier") or "")
+        cmd = str(entry.get("cmd") or "")
+        rule = entry.get("rule")
+        outcome = str(entry.get("outcome") or "")
+        turn = entry.get("turn", 0)
+        rule_text = f"（{rule}）" if rule else ""
+        if rich:
+            from rich.markup import escape
+
+            if tier == "S":
+                marker = "[green]⚡[/]"
+            elif tier == "D":
+                marker = "[red]⛔[/]"
+            else:
+                marker = "[yellow][代批][/]"
+            lines.append(f"#{turn} {marker} {escape(cmd)}{escape(rule_text)} → {escape(outcome)}")
+        else:
+            marker = "⚡" if tier == "S" else ("⛔" if tier == "D" else "[代批]")
+            lines.append(f"#{turn} {marker} {cmd}{rule_text} → {outcome}")
+    return "\n".join(lines)
+
+
 
 def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     """#goal 03: goal 状态行：objective + 状态 + turns N/M（无 goal = 引导文案）。"""
@@ -1896,6 +1947,7 @@ def dispatch_command(  # noqa: C901
     *,
     permission_state: dict | None = None,
     goal_confirm: GoalChangeConfirm | None = None,
+    rich: bool = False,
 ):
     """处理会话命令，返回 (结果文本, 新 thread_id, replay_checkpoint_id)。
 
@@ -1983,6 +2035,8 @@ def dispatch_command(  # noqa: C901
         return yolo_command_text(permission_state, thread_id, command), None, None
     if cmd == "/proxy":
         return proxy_command_text(permission_state, thread_id, command), None, None
+    if cmd == "/proxy-log":
+        return proxy_log_text(permission_state, thread_id, command, rich=rich), None, None
     if cmd == "/goal":
         return goal_command_text(thread_id, command, goal_confirm=goal_confirm), None, None
     if cmd == "/side":

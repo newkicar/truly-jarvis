@@ -559,6 +559,13 @@ def run_agent_turn(  # noqa: C901
 
     set_current_thread_id(thread_id)
 
+    # #55 代批查账：回合入口无条件递增该线程代批回合计数（proxy 未开也递增，
+    # 保持账本轮次标识单调；纯内存、不落 checkpoint）。
+    if permission_state is not None:
+        from src.permissions import proxy_next_turn
+
+        proxy_next_turn(permission_state, thread_id)
+
     # #goal 01: 拷贝 callbacks 并包装 on_tool_call 计数（顶层 + 子代理嵌套全覆盖；
     # 不改调用方传入的 dict；外层回调缺省安全）。
     callbacks = dict(callbacks)
@@ -600,6 +607,93 @@ def run_agent_turn(  # noqa: C901
             if key not in _rejected_keys:
                 _rejected_keys.add(key)
                 _tool_call_count["n"] += 1
+
+    # #55 代批查账：N 审批卡在 interrupt 尾记录「待审批」，用户裁决后原地改
+    # outcome（已批准/已拒绝/已放弃）；纯内存、按 tid 分桶线程隔离。
+    _n_pending: dict[str, dict] = {}
+
+    def _proxy_on() -> bool:
+        from src.permissions import proxy_active
+
+        return permission_state is not None and proxy_active(permission_state, thread_id)
+
+    def _proxy_record_n(interrupts) -> None:
+        if not _proxy_on():
+            return
+        from src.permissions import proxy_record_event
+        from src.proxy_policy import TIER_N
+
+        for intr in interrupts or []:
+            for action in (getattr(intr, "value", None) or {}).get("action_requests", []):
+                if not isinstance(action, dict) or action.get("name") != "execute":
+                    continue
+                key = interrupt_action_key(action)
+                if key in _n_pending:
+                    continue
+                entry = proxy_record_event(
+                    permission_state,
+                    thread_id,
+                    TIER_N,
+                    str((action.get("args") or {}).get("command") or ""),
+                    None,
+                    "待审批",
+                )
+                if entry is not None:
+                    _n_pending[key] = entry
+
+    def _proxy_apply_decisions(interrupts, resume_payload) -> None:
+        if not _proxy_on() or not _n_pending or not isinstance(resume_payload, dict):
+            return
+        original_actions = [
+            action
+            for intr in interrupts or []
+            for action in (getattr(intr, "value", None) or {}).get("action_requests", [])
+        ]
+        decisions = resume_payload.get("decisions") or []
+        if len(original_actions) != len(decisions):
+            return
+        for action, decision in zip(original_actions, decisions):
+            if not isinstance(action, dict) or not isinstance(decision, dict):
+                continue
+            entry = _n_pending.get(interrupt_action_key(action))
+            if entry is None:
+                continue
+            dtype = decision.get("type")
+            if dtype in ("approve", "edit"):
+                entry["outcome"] = "已批准"
+            elif dtype == "reject":
+                entry["outcome"] = "已拒绝"
+
+    def _proxy_mark_abandoned() -> None:
+        if _proxy_on():
+            for entry in _n_pending.values():
+                entry["outcome"] = "已放弃"
+
+    def _proxy_turn_summary() -> None:
+        if not _proxy_on():
+            return
+        from src.permissions import proxy_current_turn, proxy_ledger_entries
+
+        current = proxy_current_turn(permission_state, thread_id)
+        counts = {"s": 0, "d": 0, "n": 0}
+        for entry in proxy_ledger_entries(permission_state, thread_id):
+            if entry.get("turn") != current:
+                continue
+            tier = str(entry.get("tier") or "").lower()
+            if tier in counts:
+                counts[tier] += 1
+        segments = []
+        if counts["s"]:
+            segments.append(f"{counts['s']} 放行")
+        if counts["d"]:
+            segments.append(f"{counts['d']} 拦截")
+        if counts["n"]:
+            segments.append(f"{counts['n']} 审批")
+        if not segments:
+            return
+        cb = callbacks.get("on_status")
+        if cb:
+            cb("/proxy 本轮：" + " · ".join(segments))
 
     def _turn_outcome(ok: bool, why: str) -> TurnOutcome:
         usage = dict(_usage) if _usage["llm_calls"] else None
@@ -828,13 +922,18 @@ def run_agent_turn(  # noqa: C901
                     on_fallback_message(final_text)
 
             if not getattr(stream, "interrupted", False) or not getattr(stream, "interrupts", None):
+                _proxy_turn_summary()
                 return _turn_outcome(True, "complete")
 
+            _proxy_record_n(stream.interrupts)  # 用户裁决前落「待审批」，并发 /proxy-log 可观测
             resume = handle_interrupts(stream.interrupts)
             if resume is None:
                 outcome = "abandon"
+                _proxy_mark_abandoned()
+                _proxy_turn_summary()
                 return _turn_outcome(False, "abandon")
             _count_rejected_actions(stream.interrupts, resume)
+            _proxy_apply_decisions(stream.interrupts, resume)
         outcome = "cancel"
         return _turn_outcome(False, "cancel")
     except GraphDrained:

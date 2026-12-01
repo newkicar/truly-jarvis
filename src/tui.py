@@ -2146,6 +2146,7 @@ class JarvisApp(App):
                 self.agent, self.thread_id, text, self.sched,
                 permission_state=self.permission_state,
                 goal_confirm=goal_confirm,
+                rich=True,
             )
         except Exception as exc:
             result, new_thread = f"命令失败: {exc}", None
