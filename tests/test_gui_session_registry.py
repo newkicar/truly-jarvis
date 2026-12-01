@@ -64,6 +64,9 @@ def test_label_priority_short_name_over_summary():
 
     from pathlib import Path
 
+    # 回归断言（Issue #59）：用例前取基线，用例后只断言无“新增”——存量泄漏（旧版本跑出）不是本用例责任
+    _unused_before = (Path.cwd() / "unused").exists()
+
     # Issue #59：占位相对路径 Path("unused") 会在 pytest 工作目录（仓库根）真实落盘
     # 未跟踪文件；统一走 _tmp_dir() 自建目录纪律（.scratch/gui-test-tmp，已 gitignore）
     r = SessionRegistry(Path(_tmp_dir()) / "sessions.json")
@@ -83,8 +86,8 @@ def test_label_priority_short_name_over_summary():
     finally:
         commands.session_label = orig
 
-    # 回归断言（Issue #59）：用例跑完不得在仓库根（cwd）产生未跟踪的 unused 文件
-    assert not (Path.cwd() / "unused").exists()
+    # 回归断言（Issue #59）：用例跑完不得在仓库根（cwd）新增未跟踪的 unused 文件（与用例前基线比对）
+    assert (Path.cwd() / "unused").exists() == _unused_before
 
 
 def test_clean_name_reply():
