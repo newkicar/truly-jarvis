@@ -29,6 +29,11 @@ class TurnOutcome:
     outcome: str
     tool_calls_count: int = 0
     last_usage: dict | None = None
+    # #47: 轮终止源分流（goals.continuation_decision 按源路由）：
+    # "step-cap"=单轮撞 execution.max_steps（GraphRecursionError → force_handoff → abandon）；
+    # "interrupt-pending"=轮以悬挂 HITL 审批收尾且 handle_interrupts 返回 None（放弃本轮 → abandon）；
+    # "user-cancel"=Esc 取消（is_cancelled / 循环退出 / GraphDrained）；None=complete/replay 或旧构造（鸭子类型轮）。
+    termination_source: str | None = None
 
     def __bool__(self) -> bool:
         return self.ok
@@ -601,9 +606,9 @@ def run_agent_turn(  # noqa: C901
                 _rejected_keys.add(key)
                 _tool_call_count["n"] += 1
 
-    def _turn_outcome(ok: bool, why: str) -> TurnOutcome:
+    def _turn_outcome(ok: bool, why: str, termination_source: str | None = None) -> TurnOutcome:
         usage = dict(_usage) if _usage["llm_calls"] else None
-        return TurnOutcome(ok, why, _tool_call_count["n"], usage)
+        return TurnOutcome(ok, why, _tool_call_count["n"], usage, termination_source)
 
     max_steps = max(10, int(max_steps))
     base_config = {**commands.thread_config(thread_id), "recursion_limit": max_steps}
@@ -762,7 +767,7 @@ def run_agent_turn(  # noqa: C901
                     elif on_fallback_message:
                         on_fallback_message(msg)
                 outcome = "abandon"
-                return _turn_outcome(False, "abandon")
+                return _turn_outcome(False, "abandon", "step-cap")
             except Exception as exc:
                 # #03: 多模态能力门 auto 回落——模型拒绝图片时，改发「路径引用」纯文本重试一次；
                 # 其余异常保持原语义（清理 checkpoint 后上抛，由 presenter 显示错误）。
@@ -819,7 +824,7 @@ def run_agent_turn(  # noqa: C901
                 raise
             if is_cancelled():
                 outcome = "cancel"
-                return _turn_outcome(False, "cancel")
+                return _turn_outcome(False, "cancel", "user-cancel")
 
             if not consumed and on_fallback_message:
                 final_state = stream.output
@@ -833,15 +838,15 @@ def run_agent_turn(  # noqa: C901
             resume = handle_interrupts(stream.interrupts)
             if resume is None:
                 outcome = "abandon"
-                return _turn_outcome(False, "abandon")
+                return _turn_outcome(False, "abandon", "interrupt-pending")
             _count_rejected_actions(stream.interrupts, resume)
         outcome = "cancel"
-        return _turn_outcome(False, "cancel")
+        return _turn_outcome(False, "cancel", "user-cancel")
     except GraphDrained:
         # tui-ux6 #03: Esc drain（ADR-0008）——图按「当前 superstep 跑完即停」语义停止；
         # 不重试、不交接（与步数超限 force_handoff 不同路）；finally 走 finalize + on_turn_incomplete。
         outcome = "cancel"
-        return _turn_outcome(False, "cancel")
+        return _turn_outcome(False, "cancel", "user-cancel")
     finally:
         if outcome != "complete":
             _finalize_if_needed()
