@@ -64,7 +64,9 @@ def test_label_priority_short_name_over_summary():
 
     from pathlib import Path
 
-    r = SessionRegistry(Path("unused"))
+    # Issue #59：占位相对路径 Path("unused") 会在 pytest 工作目录（仓库根）真实落盘
+    # 未跟踪文件；统一走 _tmp_dir() 自建目录纪律（.scratch/gui-test-tmp，已 gitignore）
+    r = SessionRegistry(Path(_tmp_dir()) / "sessions.json")
     r.rename("t9", "短名")
 
     class Agent:
@@ -80,6 +82,9 @@ def test_label_priority_short_name_over_summary():
         assert r.label(Agent(), "tNo") == "回落摘要"
     finally:
         commands.session_label = orig
+
+    # 回归断言（Issue #59）：用例跑完不得在仓库根（cwd）产生未跟踪的 unused 文件
+    assert not (Path.cwd() / "unused").exists()
 
 
 def test_clean_name_reply():
