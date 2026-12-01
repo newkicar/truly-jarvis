@@ -214,3 +214,86 @@ def test_effective_mode_non_side_follows_global():
     set_mode(state, "act")
     assert effective_mode(state, "t-main") == "act"
     assert effective_mode(state, "t-side") == "plan"
+
+# ---- #51: plan/act 门 tid 读法收敛（thread-local 优先、共享键兜底）----
+
+import contextlib  # noqa: E402
+
+from src.tool_call import ToolCallView  # noqa: E402
+
+
+@contextlib.contextmanager
+def _tl_tid(tid):
+    """测试线程内临时设置 thread-local tid，退出恢复原值（成对纪律，对齐
+    test_permissions._thread_local_tid）。"""
+    from src import jump_in_queue as jq
+
+    prev = jq.get_current_thread_id()
+    jq.set_current_thread_id(tid)
+    try:
+        yield
+    finally:
+        jq.set_current_thread_id(prev)
+
+
+def test_plan_gate_immune_to_shared_key_side_residue():
+    """#51 主 bug：主线回合（thread-local = 主线 tid），共享键被并发 side 回合
+    clobber 成 side tid → plan 门按当轮真实 tid 判定，主线写工具不拦、
+    无 plan prompt 注入、全局 mode 键不动。"""
+    from src.permissions import side_open
+
+    state = {"mode": "act", "thread_id": "t-side"}  # 共享键残留 side tid
+    side_open(state, "t-side", "t-main")
+    mw = PlanModeMiddleware(state)
+
+    with _tl_tid("t-main"):
+        view = ToolCallView(name="write_file", id="c1")
+        assert mw.block(view) is None
+        out = mw.wrap_model_call(
+            _Req("base prompt"), lambda r: r.system_message.content
+        )
+        assert out == "base prompt"
+    assert state["mode"] == "act"
+
+
+def test_plan_gate_side_turn_still_readonly():
+    """side 回合（thread-local = side tid）：写工具被拦 + plan prompt 注入——
+    side 只读语义不回退（共享键是主线 tid 也不放行 side）。"""
+    from src.permissions import side_open
+
+    state = {"mode": "act", "thread_id": "t-main"}
+    side_open(state, "t-side", "t-main")
+    mw = PlanModeMiddleware(state)
+
+    with _tl_tid("t-side"):
+        view = ToolCallView(name="write_file", id="c1")
+        msg = mw.block(view)
+        assert msg is not None and "Plan" in msg
+        out = mw.wrap_model_call(_Req("base"), lambda r: r.system_message.content)
+        assert "Plan" in out
+    # 非写工具在 side 回合仍放行
+    with _tl_tid("t-side"):
+        assert mw.block(ToolCallView(name="read_file", id="c2")) is None
+
+
+def test_plan_gate_fallback_shared_key_without_thread_local():
+    """无 thread-local（GUI 直调/测试旧路径）：回落共享键——主线 tid 不拦、
+    side tid 拦（legacy 行为不回归）。"""
+    from src.permissions import side_open
+
+    state = {"mode": "act"}
+    side_open(state, "t-side", "t-main")
+    mw = PlanModeMiddleware(state)
+
+    with _tl_tid(None):  # 显式清除 thread-local
+        state["thread_id"] = "t-main"
+        assert mw.block(ToolCallView(name="write_file", id="c1")) is None
+        state["thread_id"] = "t-side"
+        msg = mw.block(ToolCallView(name="write_file", id="c1"))
+        assert msg is not None and "Plan" in msg
+        # plan prompt 注入侧同读法
+        out = mw.wrap_model_call(_Req("base"), lambda r: r.system_message.content)
+        assert "Plan" in out
+        state["thread_id"] = "t-main"
+        out = mw.wrap_model_call(_Req("base"), lambda r: r.system_message.content)
+        assert out == "base"
