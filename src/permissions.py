@@ -39,8 +39,9 @@ YOLO_THREADS_KEY = "yolo_threads"
 
 # 替我审批模式（ADR-0014）：线程级「放行安全、拦住危险」。
 # 与 yolo_threads 同惯例：纯内存、不落盘、重启全关；on/off 只动集合成员，
-# 零 agent 重建。区别：yolo 全放行，proxy 仅按 proxy_auto_allow 的确定性
-# 规则表放行安全动作（ADR-0014），危险动作仍走 HITL 审批。
+# 零 agent 重建。区别：yolo 全放行，proxy 按 #53 判定层三档判定 execute
+# （S 静默放行 / D 自动拦截 / N 回落 HITL 审批，ADR-0014 升级语义）；
+# 文件工具（write_file/edit_file/delete）在 proxy 下不纳入判定，仍走 ask。
 PROXY_THREADS_KEY = "proxy_threads"
 
 # 裁决层依赖（proxy.review，LLM 替我审批，工单 #18）：注入共享 permission
@@ -57,6 +58,17 @@ PROXY_REVIEW_MODEL_KEY = "proxy_review_model"
 PROXY_REVIEW_LAST_KEY = "proxy_review_last"
 PROXY_REVIEW_OVERRIDES_KEY = "proxy_review_overrides"
 PROXY_REVIEW_BREAKERS_KEY = "proxy_review_breakers"
+
+# 替我审批三档判定用户规则（Issue #52/#54）：jarvis.json proxy.safe_rules /
+# proxy.danger_rules（fnmatch，与 permissions 同一匹配器；D 侧 append-only，
+# 内置危险表不可降级）的 state 透传键。取值原样（str/list/dict/None），
+# judge_command 内部 _normalize_rules 归一——调用方不做预处理。
+# state[PROXY_S_EVENTS_KEY] = tid -> S 档静默放行事件列表
+# （每条 {"ts","cmd","rule"}，cmd 截 80 字；FIFO；状态行呈现 + #55 查账账本，
+# 纯内存，不进 checkpoint 历史）。
+PROXY_SAFE_RULES_KEY = "proxy_safe_rules"
+PROXY_DANGER_RULES_KEY = "proxy_danger_rules"
+PROXY_S_EVENTS_KEY = "proxy_s_events"
 
 # /side 侧边会话（side-chat，2026-11-16）：线程级 side 标记。
 # state["side_threads"] = 当前所有 side thread_id 集合；
@@ -217,30 +229,6 @@ def proxy_active(state: dict, thread_id: str) -> bool:
     return bool(threads is not None and tid in threads)
 
 
-def proxy_auto_allow(tool: str, args: dict, state: dict) -> bool:
-    """替我审批的自动放行判定：放行安全的、拦住危险的（确定性规则表，见 ADR-0014）。
-
-    - execute：仅当命令命中只读启发式表（与 heuristics 特性同源）才放行；
-    - write_file/edit_file：仅当目标路径（resolve 后）位于项目根内才放行；
-    - delete 与其他工具：绝不自动放行（留给人类审批）。
-    """
-    if tool == "execute":
-        return heuristic_safe(command(args))
-    if tool in ("write_file", "edit_file"):
-        target = arg_value(args, "file_path", "path", "pattern", "command")
-        if not isinstance(target, str) or not target:
-            return False
-        base = Path(state.get("project_root") or Path.cwd())
-        p = Path(target)
-        if not p.is_absolute():
-            p = base / p
-        try:
-            return p.resolve().is_relative_to(base.resolve())
-        except (OSError, RuntimeError, ValueError):
-            return False
-    return False
-
-
 def side_open(state: dict, thread_id: str, parent: str) -> None:
     """登记一个 side 会话（幂等）。空 id 为 no-op。
 
@@ -320,6 +308,56 @@ def _current_turn_tid(state: dict) -> str:
     return str(get_current_thread_id() or state.get("thread_id") or "")
 
 
+def _record_proxy_s_event(state: dict, tid: str, cmd: str, rule: str | None) -> None:
+    """#54: 记一条 S 档静默放行事件（FIFO，供状态行呈现 / #55 回合汇总查账）。
+
+    state[PROXY_S_EVENTS_KEY] = tid -> [{"ts","cmd","rule"}, ...]；cmd 截 80 字，
+    rule = 命中规则标签（内置表名 / 用户模式 / "safe chain"），None = 无标签。
+    空 tid no-op；每线程桶上限 200 条防无界增长。纯内存，不落盘。
+    """
+    tid = str(tid or "")
+    if not tid:
+        return
+    events = state.setdefault(PROXY_S_EVENTS_KEY, {})
+    bucket = events.setdefault(tid, [])
+    bucket.append({
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "cmd": str(cmd or "")[:80],
+        "rule": rule,
+    })
+    if len(bucket) > 200:
+        del bucket[: len(bucket) - 200]
+
+
+def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
+    """替我审批三档判定（Issue #52/#54）：仅当 action 解析为 ask + 工具为
+    execute + 当前 thread proxy_active 时生效。
+
+    S 静默放行（记 ⚡ S 事件供状态行/查账，返回 "allow"）；
+    D 自动拦截（返回 "deny"，deny 中间件层附 ⛔ 代批拦截引导回模型换方案）；
+    N 返回 None（落回 ask 中断，审批卡标 [代批]）。
+    不变量：文件工具（write_file/edit_file/delete）不纳入判定、仍 ask；
+    deny 已在规则解析阶段定案、绝不被覆盖；yolo 短路（_action_for_args 顶）优先。
+    """
+    if action != "ask" or tool != "execute" or not proxy_active(
+        state, _current_turn_tid(state)
+    ):
+        return None
+    from src.proxy_policy import TIER_D, TIER_S, judge_command  # 惰性 import 防循环
+
+    tier, label = judge_command(
+        value,
+        state.get(PROXY_SAFE_RULES_KEY),
+        state.get(PROXY_DANGER_RULES_KEY),
+    )
+    if tier == TIER_S:
+        _record_proxy_s_event(state, _current_turn_tid(state), value, label)
+        return "allow"
+    if tier == TIER_D:
+        return "deny"
+    return None
+
+
 def _action_for_args(state: dict, tool: str, args: dict) -> str:
     """按 state 当前规则 + 一次工具调用的 args 解析动作（allow/ask/deny）。
 
@@ -365,16 +403,13 @@ def _action_for_args(state: dict, tool: str, args: dict) -> str:
         and heuristic_safe(value)
     ):
         return "allow"
-    # 替我审批（ADR-0014）：当前 thread 命中 proxy_threads 时，安全动作
-    # （execute 命中只读启发式 / 项目根内写编辑）直接放行；危险动作
-    # （delete / 项目根外写 / execute 未命中启发式）仍走 ask 中断留给人类。
-    # deny 已在规则解析阶段定案、绝不被覆盖；yolo 短路（函数顶）优先于本块。
-    if (
-        action == "ask"
-        and proxy_active(state, _current_turn_tid(state))
-        and proxy_auto_allow(tool, args if isinstance(args, dict) else {}, state)
-    ):
-        return "allow"
+    # 替我审批三档判定（Issue #52/#54）：当前 thread 命中 proxy_threads 且
+    # action 解析为 ask 时，execute 走 #53 判定层（语义不变，拆出 _proxy_action
+    # 以控制 _action_for_args 复杂度）。
+    override = _proxy_action(state, tool, value, action)
+    if override is not None:
+        return override
+    return action
     return action
 
 
@@ -430,6 +465,8 @@ def build_permission_interrupts(
     project_root: Path | None = None,
     proxy_review: dict | None = None,
     proxy_review_model: object = None,
+    proxy_safe_rules: object = None,
+    proxy_danger_rules: object = None,
 ) -> tuple[dict, dict]:
     """把 javis.json 的 permissions 配置转成 deepagents 的 interrupt_on。
 
@@ -463,6 +500,9 @@ def build_permission_interrupts(
         PROXY_REVIEW_LAST_KEY: {},
         PROXY_REVIEW_OVERRIDES_KEY: {},
         PROXY_REVIEW_BREAKERS_KEY: {},
+        PROXY_SAFE_RULES_KEY: proxy_safe_rules,
+        PROXY_DANGER_RULES_KEY: proxy_danger_rules,
+        PROXY_S_EVENTS_KEY: {},
     }
     return _build_interrupt_on(state), state
 
@@ -479,6 +519,9 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(PROXY_REVIEW_LAST_KEY, {})
     state.setdefault(PROXY_REVIEW_OVERRIDES_KEY, {})
     state.setdefault(PROXY_REVIEW_BREAKERS_KEY, {})
+    state.setdefault(PROXY_SAFE_RULES_KEY, None)
+    state.setdefault(PROXY_DANGER_RULES_KEY, None)
+    state.setdefault(PROXY_S_EVENTS_KEY, {})
     return _build_interrupt_on(state)
 
 
@@ -512,6 +555,8 @@ def build_permission_interrupts_extended(
     project_root: Path | None = None,
     proxy_review: dict | None = None,
     proxy_review_model: object = None,
+    proxy_safe_rules: object = None,
+    proxy_danger_rules: object = None,
 ) -> tuple[dict, dict]:
     """ticket 05: extend gated rules to profile-scoped tools (fail-closed ask).
 
@@ -524,6 +569,8 @@ def build_permission_interrupts_extended(
         project_root=project_root,
         proxy_review=proxy_review,
         proxy_review_model=proxy_review_model,
+        proxy_safe_rules=proxy_safe_rules,
+        proxy_danger_rules=proxy_danger_rules,
     )
     extra = tuple(dict.fromkeys(extra_tools))
     pool = permissions or {}
@@ -556,6 +603,27 @@ def inject_proxy_review_deps(
     state.setdefault(PROXY_REVIEW_LAST_KEY, {})
     state.setdefault(PROXY_REVIEW_OVERRIDES_KEY, {})
     state.setdefault(PROXY_REVIEW_BREAKERS_KEY, {})
+
+
+def inject_proxy_rules(
+    state: dict,
+    safe_rules: object = None,
+    danger_rules: object = None,
+) -> None:
+    """#54: 把三档判定用户规则幂等注入共享 permission state（原样透传）。
+
+    覆写 state[PROXY_SAFE_RULES_KEY] / [PROXY_DANGER_RULES_KEY]（jarvis.json
+    proxy.safe_rules / proxy.danger_rules 的原始值，str/list/dict/None 均可，
+    judge_command 内部归一）；回填 PROXY_S_EVENTS_KEY（S 档事件账本，缺省 {}）。
+    纯扩键：规则仅在当前 thread 处于 proxy 模式且 execute 走判定链时参与
+    _action_for_args，未开启或文件工具零行为变化；外部 state 与
+    from_state 回填的旧形态 state 注入后同样完整。
+    """
+    if state is None:
+        return
+    state[PROXY_SAFE_RULES_KEY] = safe_rules
+    state[PROXY_DANGER_RULES_KEY] = danger_rules
+    state.setdefault(PROXY_S_EVENTS_KEY, {})
 
 
 def merge_permissions_deny_wins(
@@ -619,6 +687,31 @@ def approve_prefix(state: dict, prefix: str, *, tool: str = "execute") -> None:
     target[f"{prefix} *"] = "allow"
 
 
+def _proxy_danger_prefix(state: dict, tool: str, args: object) -> str:
+    """#54: 危险档命中拦截时给模型的回执加「⛔ 代批拦截」引导前缀；其余场景返回空串。
+
+    仅当 tool == "execute" 且当前 thread 处于 proxy 模式且 judge_command 判定为
+    D 档时返回引导句（带命中规则标签，模型可据此区分配置 deny 与代批拦截）；
+    配置层 deny 与非 proxy 线程返回空 → _deny_message 回落通用文案。
+    """
+    if tool != "execute" or not proxy_active(state, _current_turn_tid(state)):
+        return ""
+    from src.proxy_policy import TIER_D, judge_command  # 惰性 import 防循环
+
+    value = command(args if isinstance(args, dict) else {})
+    tier, label = judge_command(
+        value,
+        state.get(PROXY_SAFE_RULES_KEY),
+        state.get(PROXY_DANGER_RULES_KEY),
+    )
+    if tier != TIER_D:
+        return ""
+    return (
+        f"⛔ 代批拦截：命令命中危险规则「{label or "user danger rules"}」。"
+        "/proxy 模式自动拦截破坏性命令，不弹窗，请更换方案。"
+    )
+
+
 class PermissionDenyMiddleware(GuardMiddleware):
     """deny 规则拦截：命中 deny 的工具调用不执行，直接返回 permission-denied 错误。
 
@@ -643,7 +736,9 @@ class PermissionDenyMiddleware(GuardMiddleware):
         if _action_for_args(self.state, tool, view.args) != "deny":
             return None
         self._record_deny(view, tool)
-        return self._deny_message(view, tool)
+        return self._deny_message(
+            view, tool, prefix=_proxy_danger_prefix(self.state, tool, view.args)
+        )
 
     def _record_deny(self, view: ToolCallView, tool: str) -> None:
         """ticket 05: best-effort deny audit line (hash + length, never raw args)."""

@@ -406,9 +406,12 @@ class PermissionModal(ModalScreen):
         on_lost: Callable[[], None] | None = None,
         note: str | None = None,
         override: bool = False,
+        proxy_mark: bool = False,
     ):
         super().__init__()
         self.inv = inv
+        # #52/#54: 本卡片为 /proxy 模式下 N 档回落的 [代批] 审批（标题行标注）
+        self.proxy_mark = proxy_mark
         self.vault_path = vault_path
         self.workspace_root = workspace_root
         self.path_label = "Command:" if inv.name == "execute" else "Path:"
@@ -443,7 +446,7 @@ class PermissionModal(ModalScreen):
         # 崩溃.txt 根因：工具参数/diff 是不可信文本，Label/Static 默认 markup=True
         # 会把含 [ ' = 的命令/ diff 当 Rich markup 解析（MarkupError / 静默截断）。
         with VerticalScroll(id="perm_box", can_focus=False):
-            yield Label(f"Tool: {self.inv.name}", id="perm_tool", markup=False)
+            yield Label(f"Tool: {self.inv.name}{' [代批]' if self.proxy_mark else ''}", id="perm_tool", markup=False)
             yield Label(f"{self.path_label} {self.inv.path}", id="perm_path", markup=False)
             if self.note:
                 yield Label(self.note, id="perm_note", markup=False)
@@ -1543,6 +1546,11 @@ class JarvisApp(App):
                 pass
         if yolo_active(self.permission_state, self.thread_id):
             parts.append("[YOLO]")
+        # #52/#54: [PROXY] 徽章（/proxy on/off 与 /sessions 切换均经本方法联动刷新）
+        from src.permissions import proxy_active
+
+        if proxy_active(self.permission_state, self.thread_id):
+            parts.append("[PROXY]")
         # #goal 05: 目标徽章（四态全显示；中文标签与命令文案同源 goals.GOAL_STATUS_CN；
         # 终态也显示，/goal 完成后徽章可查）
         g = goals.goal_status(thread_id=self.thread_id)
@@ -2206,7 +2214,7 @@ class JarvisApp(App):
             return None
         if cmd == "/proxy":
             if arg == "on":
-                return "替我审批已开启：本会话放行安全审批、拦住危险审批"
+                return "替我审批已开启：⚡ 静默放行 / ⛔ 自动拦截 / 中性 [代批] 审批"
             if arg == "off":
                 return "替我审批已关闭：恢复原 permissions 规则"
             return None
@@ -2630,6 +2638,10 @@ class JarvisApp(App):
 
         tid = thread_id if thread_id is not None else (self.thread_id or "")
         note, override = self._proxy_review_note(inv.name, tid)
+        # #52/#54: proxy 模式下 N 档回落审批卡标 [代批]
+        from src.permissions import proxy_active
+
+        proxy_mark = bool(proxy_active(self.permission_state, tid))
         self._maybe_warn_ime_drift()
         self.push_screen(
             PermissionModal(
@@ -2639,6 +2651,7 @@ class JarvisApp(App):
                 on_lost=partial(resolve, None),
                 note=note,
                 override=override,
+                proxy_mark=proxy_mark,
             ),
             resolve,
         )

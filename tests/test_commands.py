@@ -1704,12 +1704,12 @@ def test_dispatch_proxy_full_cycle():
 
     # on 首开
     text, _, _ = commands.dispatch_command(agent, "tp", "/proxy on", permission_state=state)
-    assert text == "替我审批已开启：放行安全审批（只读命令/项目内写编辑）、拦住危险审批（仅当前会话，重启即关）"
+    assert text == "替我审批已开启：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话，重启即关）"
     assert proxy_active(state, "tp")
 
     # on 重复（幂等）
     text, _, _ = commands.dispatch_command(agent, "tp", "/proxy on", permission_state=state)
-    assert text == "替我审批已开启（安全审批自动放行；危险审批仍拦截；/proxy off 关闭）"
+    assert text == "替我审批已开启（只读/安全 ⚡ 静默放行、危险 ⛔ 自动拦截、中性 [代批] 审批；/proxy off 关闭）"
     assert proxy_active(state, "tp")
 
     # off 原开

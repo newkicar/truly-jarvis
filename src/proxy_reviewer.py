@@ -1,7 +1,7 @@
 """#19: LLM 裁决层（proxy.review）——HITL ask 时的「替我审批」。
 
-定位：gated 工具调用的基础动作解析为 ask（未被 YOLO 短路 / 确定性规则表
-（proxy_auto_allow、只读启发式）/ 显式 deny 定案）时，若当前线程处于
+定位：gated 工具调用的基础动作解析为 ask（未被 YOLO 短路 / #54 三档判定层
+（S 静默放行 / D 代批拦截）/ 只读启发式 / 显式 deny 定案）时，若当前线程处于
 「替我审批」（ADR-0014 proxy_threads）且 jarvis.json 的 proxy.review 段
 enabled=true，由 LLM 裁决该调用是否可自动放行（escalation-only 一期：
 只开放 ask→allow 提升，critical 一律回落 ask）。裁决 fail-closed：

@@ -44,7 +44,7 @@ _HELP_COMMANDS = """\
   /skills       列出可用 skills（manual 需 /use 手动触发）
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
-  /proxy on | off  替我审批开关：安全审批自动放行、危险审批仍拦截（仅当前会话、重启即关）
+  /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话、重启即关）
   /goal <objective>|status|pause|resume|clear|edit  持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久、终态自动关旧建新）
   /side | /side close  开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）
   /compact [提示]  压缩当前会话历史为一条延续性摘要写回（可选文字提示压缩倾向）
@@ -1498,11 +1498,13 @@ def yolo_command_text(permission_state: dict | None, thread_id: str, raw_command
 
 
 def proxy_command_text(permission_state: dict | None, thread_id: str, raw_command: str) -> str:
-    """ADR-0014: /proxy on | off | 裸查询——线程级替我审批开关（放行安全审批、拦住危险审批）。
+    """#52: /proxy on | off | 裸查询——线程级替我审批开关（execute 三档判定 S/N/D）。
 
-    对标 codex 的 auto-approval：安全动作（只读 execute、项目根内写编辑）自动放行，
-    危险动作（delete、项目根外写、非常规 execute）仍走 HITL 人工审批。
-    与 YOLO 的区别：YOLO 全放行（含危险），proxy 只放行确定性规则表内的安全动作。
+    对标 codex 的 auto-approval 升级语义：execute 走 #53 判定层三档——
+    S（只读/安全）⚡ 静默放行；D（危险）⛔ 自动拦截（不弹窗，引导模型换方案）；
+    N（中性）回落 HITL 审批卡（标 [代批]）。文件写工具（write_file/edit_file/delete）
+    在 proxy 下不纳入判定、仍按原 permissions 规则审批。
+    与 YOLO 互斥：开 proxy 自动关 YOLO，反之亦然。
     幂等：重复 on/off 各回对应短文案；裸 /proxy 只查询不改状态。
     permission_state 为 None 时报错不崩。
     """
@@ -1517,8 +1519,8 @@ def proxy_command_text(permission_state: dict | None, thread_id: str, raw_comman
         was_yolo = yolo_active(permission_state, thread_id)  # Issue #9：互斥，开 proxy 自动关 YOLO
         proxy_on(permission_state, thread_id)
         if active:
-            return "替我审批已开启（安全审批自动放行；危险审批仍拦截；/proxy off 关闭）"
-        base = "替我审批已开启：放行安全审批（只读命令/项目内写编辑）、拦住危险审批（仅当前会话，重启即关）"
+            return "替我审批已开启（只读/安全 ⚡ 静默放行、危险 ⛔ 自动拦截、中性 [代批] 审批；/proxy off 关闭）"
+        base = "替我审批已开启：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话，重启即关）"
         return base + "，YOLO 已随之关闭" if was_yolo else base
     if arg == "off":
         proxy_off(permission_state, thread_id)

@@ -36,6 +36,12 @@ def _cli_tool_line(name, args, err, output, depth=0, state=None, tid=""):
         rec = review_last_record(state, name, tid)
         if rec and rec.get("outcome") == "allow":
             print("  " * depth + f"⚡ proxy-review 放行 {str(rec.get('rationale') or '')[:60]}".strip())
+    # #52/#54: 三档判定 S 档静默放行标记（FIFO 消费本 thread 的 S 事件账本）
+    if state is not None and not err and name == "execute":
+        evs = (state.get("proxy_s_events") or {}).get(tid or "") or []
+        if evs:
+            ev = evs.pop(0)
+            print("  " * depth + f"⚡ 代批放行 [{ev.get('rule') or '?'}] {ev.get('cmd') or ''}")
 
 
 def _cli_goal_ask(old_objective: str, new_objective: str) -> bool:

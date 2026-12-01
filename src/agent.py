@@ -41,6 +41,7 @@ from src.permissions import (
     build_permission_interrupts_extended,
     build_permission_interrupts_from_state,
     inject_proxy_review_deps,
+    inject_proxy_rules,
     merge_permissions_deny_wins,
 )
 from src.rag import make_semantic_search_tool
@@ -396,6 +397,13 @@ def build_agent(  # noqa: C901
         permission_state,
         config.proxy_review,
         _make_proxy_review_model(config, main_model=model),
+    )
+    # #52/#54: 三档判定层用户规则（jarvis.json proxy.safe_rules / danger_rules）
+    # 注入共享 permission state（原样透传，None = 仅用 #53 内置两表）
+    inject_proxy_rules(
+        permission_state,
+        config.proxy_safe_rules,
+        config.proxy_danger_rules,
     )
     deny_middleware = build_permission_deny_middleware(permission_state)
     deprecated_guard = DeprecatedPathMiddleware()

@@ -27,7 +27,7 @@ ALLOW_JSON = '{"risk": "low", "authorization": "low", "rationale": "低危"}'
 CRITICAL_JSON = '{"risk": "critical", "authorization": "critical", "rationale": "不可逆"}'
 ASK_JSON = '{"risk": "high", "authorization": "low", "rationale": "定不了"}'
 
-# 每个 gated 工具各取一组「穿过地板 → 维持 ask」的参数（execute 未命中只读表）
+# 每个 gated 工具各取一组「基础动作维持 ask」的参数（#54 地板已移除；execute 未命中只读表）
 _GATE_ARGS = {
     "execute": {"command": "curl http://example.com"},
     "write_file": {"file_path": "../outside.md", "content": "x"},
@@ -276,14 +276,21 @@ def test_yolo_short_circuit_zero_model(env):
     assert state[PROXY_REVIEW_LAST_KEY] == {}
 
 
-def test_proxy_floor_inside_root_zero_model(env):
+def test_proxy_file_write_no_floor_goes_reviewer(env):
+    """#54：地板随 proxy_auto_allow 移除——proxy 下根内写不再自动放行。
+
+    基础动作维持 ask，进入 LLM 裁决层：裁决 allow（low 风险）时 when=False
+    但模型被调用一次并落 LAST 记录；zero-model 仅 yolo/只读启发式路径享有。
+    """
     model = FakeModel(content=ALLOW_JSON)
     io, state = _make_state(env, model)
     req = _req("write_file", {"file_path": "notes.md", "content": "x"})
-    # 项目根内写 → 地板直接放行，不到裁决层
+    # 根内 write_file → 基础 ask → 裁决层自动放行（low 风险）→ when False，模型调 1 次
     assert io["write_file"]["when"](req) is False
-    assert model.calls == 0
-    assert state[PROXY_REVIEW_LAST_KEY] == {}
+    assert model.calls == 1
+    last = state[PROXY_REVIEW_LAST_KEY]
+    assert last["tool"] == "write_file"
+    assert last["outcome"] == "allow"
 
 
 def test_explicit_deny_no_when(env):

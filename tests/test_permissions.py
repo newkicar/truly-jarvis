@@ -19,7 +19,6 @@ from src.permissions import (
     dump_permissions_json,
     inject_proxy_review_deps,
     proxy_active,
-    proxy_auto_allow,
     proxy_off,
     proxy_on,
     resolve_tool_action,
@@ -635,57 +634,38 @@ def test_yolo_proxy_mutual_exclusion_thread_isolation():
     assert yolo_active(state, "a") and not proxy_active(state, "a")
 
 
-def test_proxy_auto_allow_rule_table():
-    """proxy_auto_allow 确定性规则表（ADR-0014）。
+def test_proxy_file_tools_stay_ask_under_proxy():
+    """#54 新语义：proxy 下文件工具（write_file/edit_file/delete）不纳入三档判定，
+    保持 ask（旧 ADR-0014「项目根内自动放行」已随 proxy_auto_allow 移除）；
+    只有 execute 走 #53 三档判定。"""
+    _io, state = build_permission_interrupts({})
+    state["thread_id"] = "tp5"
+    proxy_on(state, "tp5")
 
-    - execute：只读启发式命令放行，危险/非常规命令拦截；
-    - write_file/edit_file：项目根内目标放行，项目根外/非 str/缺参拦截；
-    - delete 与其他工具：一律拦截。
-    """
-    import shutil
-    import uuid
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parent.parent / ".scratch" / "proxy-test-tmp" / uuid.uuid4().hex
-    root.mkdir(parents=True, exist_ok=True)
-    try:
-        state = {"project_root": root}
-
-        # execute：安全放行 / 危险拦截
-        assert proxy_auto_allow("execute", {"command": "git status"}, state) is True
-        assert proxy_auto_allow("execute", {"command": "Get-Date"}, state) is True
-        assert proxy_auto_allow("execute", {"command": "rm -rf /"}, state) is False
-        assert proxy_auto_allow("execute", {"command": "python setup.py"}, state) is False
-        assert proxy_auto_allow("execute", {"command": ""}, state) is False
-
-        # write_file / edit_file：项目内放行
-        assert proxy_auto_allow("write_file", {"file_path": "notes.md"}, state) is True
-        assert proxy_auto_allow("edit_file", {"file_path": "src/x.py"}, state) is True
-        # 项目外拦截
-        outside = root.parent / "outside.md"
-        assert proxy_auto_allow("write_file", {"file_path": str(outside)}, state) is False
-        # 缺参拦截（arg_value 将 int 强转 str，123 视为项目内相对路径 → 放行，
-        # 因此只断言空/缺参拦截）
-        assert proxy_auto_allow("write_file", {}, state) is False
-        assert proxy_auto_allow("write_file", {"file_path": ""}, state) is False
-
-        # delete / 其他工具一律拦截
-        assert proxy_auto_allow("delete", {"file_path": "notes.md"}, state) is False
-        assert proxy_auto_allow("ls", {"path": "."}, state) is False
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    assert _action_for_args(
+        state, "write_file", {"file_path": "notes.md", "content": "x"}
+    ) == "ask"
+    assert _action_for_args(
+        state, "edit_file", {"file_path": "src/x.py", "old_string": "a", "new_string": "b"}
+    ) == "ask"
+    assert _action_for_args(state, "delete", {"file_path": "notes.md"}) == "ask"
+    # proxy off 后同样回落 ask（行为不变量）
+    proxy_off(state, "tp5")
+    assert _action_for_args(
+        state, "write_file", {"file_path": "notes.md", "content": "x"}
+    ) == "ask"
 
 
 def test_proxy_short_circuit_in_action_for_args():
-    """proxy 命中安全动作 → allow；危险动作仍 ask；线程隔离；yolo 优先。"""
+    """proxy 三档：S → allow；D → deny（代批拦截）；线程隔离；yolo 优先。"""
     _io, state = build_permission_interrupts({})
     state["thread_id"] = "tp"
     proxy_on(state, "tp")
 
     # 安全 execute → allow（无 proxy 时是 ask）
     assert _action_for_args(state, "execute", {"command": "git status"}) == "allow"
-    # 危险 execute → 仍 ask（HITL）
-    assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "ask"
+    # 危险 execute → D 档代批拦截（deny，不弹窗）
+    assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "deny"
     # delete → 仍 ask
     assert _action_for_args(state, "delete", {"file_path": "x.md"}) == "ask"
 
@@ -698,7 +678,11 @@ def test_proxy_short_circuit_in_action_for_args():
     yolo_on(state, "tp")
     assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "allow"
     yolo_off(state, "tp")
+    # 互斥语义：yolo_on 已连带关闭 proxy；yolo 关闭后线程无 proxy → 复原 ask
     assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "ask"
+    proxy_on(state, "tp")
+    # 重新开启 proxy 回落三档：D 档代批拦截
+    assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "deny"
 
 
 def test_proxy_never_overrides_deny_rule():
@@ -760,10 +744,10 @@ def test_proxy_gate_prefers_thread_local_when_shared_key_clobbered():
     state["thread_id"] = "side-9"  # 被并发 side 回合覆写
 
     with _thread_local_tid("main-1"):
-        # 安全 execute 放行（与 test_proxy_short_circuit_in_action_for_args 同形）
+        # S 档 execute 放行（与 test_proxy_short_circuit_in_action_for_args 同形）
         assert _action_for_args(state, "execute", {"command": "git status"}) == "allow"
-        # 危险动作仍 ask；side-9 未登记 proxy
-        assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "ask"
+        # D 档代批拦截；side-9 未登记 proxy
+        assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "deny"
 
     with _thread_local_tid(None):
         # 无 thread-local → 跟被 clobber 的共享键：side-9 无 proxy → ask
@@ -821,7 +805,8 @@ def test_hook_thread_id_follows_thread_local(monkeypatch):
 
 
 def test_proxy_when_predicate_gate_issue8():
-    """Issue #8 门控层回归：proxy on 安全审批放行、危险仍中断；off 恢复原规则。"""
+    """Issue #8 门控层回归（#54 三档语义）：S 档不中断；D 档 deny 不中断
+    （由 deny 中间件拦截 + ⛔ 代批拦截引导）；文件工具不纳入判定 → 仍中断；off 恢复原规则。"""
     from pathlib import Path
 
     interrupt_on, state = build_permission_interrupts({})
@@ -835,8 +820,10 @@ def test_proxy_when_predicate_gate_issue8():
     outside = str(Path(__file__).resolve().parent.parent.parent / "outside.md")
     assert when_exec(_fake_req("execute", {"command": "Get-Date"}, "a")) is False
     assert when_exec(_fake_req("execute", {"command": "git status"}, "b")) is False
-    assert when_exec(_fake_req("execute", {"command": "rm -rf /"}, "c")) is True
-    assert when_write(_fake_req("write_file", {"file_path": "notes.md"}, "d")) is False
+    # D 档：deny 不中断（PermissionDenyMiddleware 拦截 + ⛔ 代批拦截引导）
+    assert when_exec(_fake_req("execute", {"command": "rm -rf /"}, "c")) is False
+    # 文件工具不纳入 proxy 判定 → 保持 ask 中断
+    assert when_write(_fake_req("write_file", {"file_path": "notes.md"}, "d")) is True
     assert when_write(_fake_req("write_file", {"file_path": outside}, "e")) is True
     assert when_delete(_fake_req("delete", {"file_path": "x.md"}, "f")) is True
 

@@ -86,6 +86,25 @@ class TurnPresenter:
         rationale = str(rec.get("rationale") or "")[:60]
         return f"\n{'  ' * depth}[yellow]⚡ proxy-review 放行 {escape(rationale)}[/yellow]".rstrip()
 
+    def _proxy_s_marker(self, name: str, depth: int, err: bool) -> str | None:
+        # #52/#54: S 档静默放行显示 ⚡ 代批放行标记（FIFO 消费本 thread 的 S 事件账本首条）；
+        # 非 execute / 失败 / 账本空 → None（不显示）
+        if err or name != "execute":
+            return None
+        from rich.markup import escape
+
+        from src.permissions import PROXY_S_EVENTS_KEY
+
+        events = (
+            (self.app.permission_state.get(PROXY_S_EVENTS_KEY) or {}).get(self.thread_id or "") or []
+        )
+        if not events:
+            return None
+        ev = events.pop(0)
+        rule = escape(str(ev.get("rule") or "?"))
+        cmd = escape(str(ev.get("cmd") or ""))
+        return f"\n{'  ' * depth}[yellow]⚡ 代批放行 [{rule}] {cmd}[/yellow]".rstrip()
+
     # ---- 流式头部/正文 ----
 
     def reset_header(self) -> None:
@@ -140,10 +159,15 @@ class TurnPresenter:
         marker = self._proxy_review_marker(name, depth, err)
         if marker:
             collapsed += marker
+        s_marker = self._proxy_s_marker(name, depth, err)
+        if s_marker:
+            collapsed += s_marker
         if detail and not self.cancelled():
             expanded = tool_detail_block(name, args, error=err, output=output, indent=depth)
             if marker:
                 expanded += marker
+            if s_marker:
+                expanded += s_marker
             self.app.call_from_thread(self.log.write_tool_entry, collapsed, expanded)
         else:
             self.write_line(collapsed)
