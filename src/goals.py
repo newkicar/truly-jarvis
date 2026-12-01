@@ -37,6 +37,9 @@ GOAL_BUDGET_LIMITED = "budget_limited"
 GOAL_COMPLETE = "complete"
 GOAL_BLOCKED = "blocked"
 TERMINAL_STATUSES = frozenset({GOAL_BUDGET_LIMITED, GOAL_COMPLETE})
+# #28 模型侧 update_goal 状态白名单：仅可写 blocked（complete 只能走 complete_goal；
+# pause/resume 是 /goal 人类命令面）
+GOAL_UPDATE_STATUSES = frozenset({GOAL_BLOCKED})
 
 # #goal 05: 状态中文标签（CLI/TUI/GUI 共用；TUI 徽章与命令文案同源，
 # 原 commands._GOAL_STATUS_CN 私有 dict 上收至此）
@@ -476,6 +479,45 @@ def goal_block(path: Path | None = None, thread_id: str = "", reason: str = "") 
         raise GoalError("goal 非 active（status=" + status + "），无需阻断（/goal resume 重启或 /goal clear）")
     rec["status"] = GOAL_BLOCKED
     rec["last_stop_reason"] = reason
+    goals[thread_id] = rec
+    _atomic_write(target, goals)
+    return Goal.from_dict(rec, thread_id)
+
+
+def goal_update(
+    path: Path | None = None,
+    thread_id: str = "",
+    status: str = "",
+    reason: str = "",
+    expected_goal_id: int | None = None,
+) -> Goal:
+    """#28 模型侧 goal_update（update_goal 工具）：active → blocked（status 白名单 = GOAL_UPDATE_STATUSES）。
+
+    与 goal_block（harness 路径，不 bump 版本）的差异：
+    - status 白名单仅 blocked（complete 只能走 complete_goal；pause/resume 是 /goal 人类命令面）；
+    - reason 必填（strip 后非空）；goal_id +1（乐观版本 bump）；
+    - 非终态：/goal resume 可重启（清触发计数并 pop last_stop_reason，见 goal_resume）。
+    检查顺序：status 白名单 → 空 reason → 记录存在 → 终态 → active → 乐观版本。
+    """
+    st = str(status or "").strip().lower()
+    if st not in GOAL_UPDATE_STATUSES:
+        raise GoalError(
+            "update_goal status 白名单仅可写 'blocked'（你传了 '" + st + "'）"
+            " | complete 只能走 complete_goal；pause/resume 是 /goal 人类命令面"
+        )
+    reason = str(reason or "").strip()
+    if not reason:
+        raise GoalError("blocked reason 为空，不记录")
+    goals, rec, target = _require_record(path, thread_id)
+    status_now = str(rec.get("status", GOAL_ACTIVE))
+    if status_now in TERMINAL_STATUSES:
+        raise TerminalGoalError("goal 已终态（" + status_now + "），不可更新；/goal clear 后重建")
+    if status_now != GOAL_ACTIVE:
+        raise GoalError("goal 非 active（status=" + status_now + "）；/goal resume 重启或 /goal clear")
+    _check_version(rec, expected_goal_id)
+    rec["status"] = GOAL_BLOCKED
+    rec["last_stop_reason"] = reason
+    rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)

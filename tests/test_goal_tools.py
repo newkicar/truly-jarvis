@@ -1,4 +1,4 @@
-"""tests/test_goal_tools.py — 票 04：模型侧 goal 工具 ×3（create_goal/complete_goal/get_goal）。
+"""tests/test_goal_tools.py — 票 04：模型侧 goal 工具 ×4（create_goal/complete_goal/get_goal/update_goal#28）。
 
 目录纪律：.scratch/goal-tool-test-tmp/<uuid> + os.makedirs，fixture 末尾 rmtree；
 禁 tmp_path/tempfile（WinError5 中毒预存红族）。
@@ -19,7 +19,7 @@ from src.goal_tools import build_goal_tools
 _ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SCRATCH = os.path.join(_ROOT_DIR, ".scratch", "goal-tool-test-tmp")
 
-_GOAL_TOOL_NAMES = {"create_goal", "complete_goal", "get_goal"}
+_GOAL_TOOL_NAMES = {"create_goal", "complete_goal", "get_goal", "update_goal"}
 
 
 @pytest.fixture()
@@ -119,10 +119,10 @@ def test_get_goal_none_and_present(goals_env):
     assert "剩余预算：7" in out
 
 
-# ⑦ permission_state=None → 三工具均返缺 thread_id 友好文本，不抛
+# ⑦ permission_state=None → 四工具均返缺 thread_id 友好文本，不抛
 def test_tools_without_permission_state(goals_env):
     for t in build_goal_tools(None):
-        out = t.invoke({"objective": "x", "audit_evidence": "y"} if t.name != "get_goal" else {})
+        out = t.invoke({"objective": "x", "audit_evidence": "y", "reason": "y"} if t.name != "get_goal" else {})
         assert "缺少 thread_id" in out
 
 
@@ -146,7 +146,7 @@ def test_subagent_specs_exclude_goal_tools(goals_env):
     assert "tools" not in specs[0]
 
 
-# ⑨ build_agent 注入契约：主代理 tools 含 3 个 goal 工具（MCP 同款位）
+# ⑨ build_agent 注入契约：主代理 tools 含 4 个 goal 工具（MCP 同款位）
 def test_build_agent_injects_goal_tools(goals_env, monkeypatch):
     import src.agent as agent_mod
     from src.agent import create_deep_agent
@@ -185,3 +185,65 @@ def test_default_max_turns_zero_unlimited(goals_env):
     out = tools["get_goal"].invoke({})
     assert "回合：1/∞" in out
     assert "剩余预算：不限" in out
+
+
+# ⑫ #28: update_goal 成功 → 盘上 status=blocked + goal_id +1 + reason strip 落盘（objective/max_turns 保留）
+def test_update_goal_blocked_success(goals_env):
+    tools = _tools(goals_env)
+    tools["create_goal"].invoke({"objective": "做四件事", "max_turns": 8})
+    out = tools["update_goal"].invoke({"reason": "  执行层熔断：execute 连失 5 次  ", "status": "blocked"})
+    assert "已标记 blocked（#2）" in out
+    assert "执行层熔断：execute 连失 5 次" in out
+    rec = _disk(goals_env)
+    assert rec["status"] == "blocked" and rec["goal_id"] == 2
+    assert rec["last_stop_reason"] == "执行层熔断：execute 连失 5 次"
+    assert rec["objective"] == "做四件事" and rec["max_turns"] == 8
+
+
+# ⑬ #28: status 白名单仅 blocked：complete/paused → 文本含 complete_goal 指路，盘上不动
+def test_update_goal_status_whitelist(goals_env):
+    tools = _tools(goals_env)
+    tools["create_goal"].invoke({"objective": "目标"})
+    out = tools["update_goal"].invoke({"reason": "x", "status": "complete"})
+    assert "complete_goal" in out and "blocked" in out
+    rec = _disk(goals_env)
+    assert rec["status"] == "active" and rec["goal_id"] == 1
+    out = tools["update_goal"].invoke({"reason": "x", "status": "paused"})
+    assert "complete_goal" in out
+    assert _disk(goals_env)["status"] == "active"
+
+
+# ⑭ #28: status 缺省 → 默认 "blocked"
+def test_update_goal_default_status_blocked(goals_env):
+    tools = _tools(goals_env)
+    tools["create_goal"].invoke({"objective": "目标"})
+    out = tools["update_goal"].invoke({"reason": "外部依赖缺失"})
+    assert "已标记 blocked（#2）" in out
+    rec = _disk(goals_env)
+    assert rec["status"] == "blocked" and rec["goal_id"] == 2
+
+
+# ⑮ #28: 守卫矩阵：无记录 / paused 非 active / 终态 → 各返回指路文本，不抛
+def test_update_goal_guard_matrix(goals_env):
+    tools = _tools(goals_env)
+    out = tools["update_goal"].invoke({"reason": "r"})
+    assert "无 goal 记录" in out
+    goals.goal_set(path=goals_env["goals_path"], thread_id="test-thread-1", objective="目标")
+    goals.goal_pause(path=goals_env["goals_path"], thread_id="test-thread-1")
+    out = tools["update_goal"].invoke({"reason": "r"})
+    assert "非 active" in out and "/goal resume" in out
+    rec = _disk(goals_env)
+    assert rec["status"] == "paused" and rec["goal_id"] == 1
+    goals.goal_complete(path=goals_env["goals_path"], thread_id="test-thread-1", audit_evidence="e")
+    out = tools["update_goal"].invoke({"reason": "r"})
+    assert "已终态" in out
+
+
+# ⑯ #28: 空 reason → 拒绝文本，盘上不动
+def test_update_goal_empty_reason_rejected(goals_env):
+    tools = _tools(goals_env)
+    tools["create_goal"].invoke({"objective": "目标"})
+    out = tools["update_goal"].invoke({"reason": "   "})
+    assert "为空" in out
+    rec = _disk(goals_env)
+    assert rec["status"] == "active" and rec["goal_id"] == 1

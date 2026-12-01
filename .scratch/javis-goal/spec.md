@@ -20,7 +20,7 @@
   - 模型 `complete_goal(audit_evidence)` 审计通过（objective 逐条达成、必须附证据），或
   - 续跑预算耗尽（默认 200 回合，0=不限；`jarvis.json` `goals.max_turns` 可覆盖）→ 终态 `budget_limited`，最后一轮为收尾交接轮（budget prompt）。
 - 命令面：`/goal <objective>|status|pause|resume|clear|edit`；Esc 取消 = 断链（该回合不续跑，goal 保持 active，非暂停）；Plan 模式不续跑；HITL 审批照常（goal 不豁免任何审批）。
-- 模型侧仅主代理注入 3 工具：`create_goal` / `complete_goal` / `get_goal`（不给 pause/resume——人类命令面）。
+- 模型侧仅主代理注入 4 工具：`create_goal` / `complete_goal` / `get_goal` / `update_goal`（#28 blocked 写入，status 白名单仅 blocked；不给 pause/resume——人类命令面）。
 - 一会话（thread）一个 active goal；sched-* 线程不参与续跑；side-* 线程独立 goal 空间。
 
 ## User Stories
@@ -67,6 +67,7 @@
 - `create_goal(objective, max_turns?)`：已有未完成 goal → 失败（一会话一目标）。
 - `complete_goal(audit_evidence)`：唯一 complete 写路径；必须附审计证据。
 - `get_goal`：返回 objective / status / turns_used / max_turns / 剩余。
+- `update_goal(status="blocked", reason)`（#28）：模型侧状态写入；白名单仅 blocked（complete 只能走 complete_goal）；goal_id +1；非终态，/goal resume 可重启。
 - 不给 pause/resume 工具（人类命令面）。
 
 ### 命令（三前端共享 dispatch）
@@ -122,9 +123,9 @@
 
 ## Testing Decisions
 
-- 最高 seam 测试层 = goals 纯函数（tests/test_goals.py）：状态机全迁移 / goal_id 版本冲突 / `should_continue` 真值表（active、paused、预算耗尽、complete、3 连空回合、Plan、sched-*）/ prompt 渲染 / goals.json 原子写（自建目录纪律，禁 tmp_path）。#27 追加：五态迁移真值表（state × {pause,resume,block,complete,mark_budget,clear,set}）/ goal_block 全错误面 / resume 清触发计数 / 触发源隔离（after_turn 路径）/ DoomLoop on_streak 外发契约（test_resilience）。
+- 最高 seam 测试层 = goals 纯函数（tests/test_goals.py）：状态机全迁移 / goal_id 版本冲突 / `should_continue` 真值表（active、paused、预算耗尽、complete、3 连空回合、Plan、sched-*）/ prompt 渲染 / goals.json 原子写（自建目录纪律，禁 tmp_path）。#27 追加：五态迁移真值表（state × {pause,resume,block,update,complete,mark_budget,clear,set}）/ goal_block 全错误面 / resume 清触发计数 / 触发源隔离（after_turn 路径）/ DoomLoop on_streak 外发契约（test_resilience）。#28 追加：goal_update 白名单 {blocked} / 拒绝矩阵（空 reason、无记录、终态、非 active、stale 版本）/ 成功 goal_id +1。
 - 命令契约：test_commands 增 `/goal` 五子命令 × 四态幂等文案 + 跨重启持久（重开 goals.json 重载）。
-- 工具注入契约：主代理含 3 工具 / 四类子代理 spec 不含（sanitize 子代理断言同款）；create 重复失败；complete 无证据失败。
+- 工具注入契约：主代理含 4 工具 / 四类子代理 spec 不含（sanitize 子代理断言同款）；create 重复失败；complete 无证据失败；update 白名单仅 blocked（#28）。
 - 续跑触发：monkeypatch streaming / 回合收尾钩子 + offscreen harness（gui_fakes / TUI 测试先例 tui-ux12/14）；Esc 取消 → 不续；预算耗尽 → budget_limited + 收尾轮；complete → 断链。
 - 正交回归：test_permissions / test_vault_guard / test_resilience / test_plan_mode 零改全绿。
 - 全量回归零新增失败（排除预存 test_config×3 红）。
