@@ -1105,19 +1105,34 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
 def close_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     """/side close 回主线：关闭 = 删除（side 是临时问一嘴，关了就没了）。
 
-    非 side 调用 -> 拒绝；删除走 delete_session（第三参 = parent 主线 tid，
-    保证「删当前会话则新建」逻辑不误触发、不误删主线）。只读随成员移除解除；
+    side tid 调用 -> 删该 side、回 parent 主线（第三参 = parent，
+    保证「删当前会话则新建」逻辑不误触发、不误删主线）；
+    主线 tid 调用（#50 主线感知）-> 寻其登记的 side_child，有则删该 side 并
+    留在主线（返回 (文案, 主线 tid)），无则拒绝。只读随成员移除解除；
     主线 mode 键全程未被改动（side 隔离，对标 codex）。
     返回 (文案, parent_tid | None)。
     """
-    from src.permissions import side_close, side_parent
+    from src.permissions import side_child, side_close, side_parent
 
     parent = side_parent(state, thread_id)
     if parent is None:
-        return "当前不在 side 会话", None
+        # #50 主线感知：主线 tid 挂着 side 时 /side close = 删该 side 并留在主线
+        child = side_child(state, thread_id)
+        if child is None:
+            return "当前不在 side 会话", None
+        delete_session(agent, child, thread_id)
+        side_close(state, child)
+        return f"已删除 side 会话并返回主线 {thread_id}", thread_id
     delete_session(agent, thread_id, parent)
     side_close(state, thread_id)
     return f"已删除 side 会话并返回主线 {parent}", parent
+
+
+def is_side_command(text: str) -> bool:
+    """/side 族命令识别（#50 主 pane 防 adopt 守卫）：与 dispatch 同源
+    （parts = text.split()，cmd = parts[0]，大小写敏感）。"""
+    parts = text.split()
+    return bool(parts) and parts[0] == "/side"
 
 
 def side_parent_status(agent, parent_tid: str, state: dict) -> str:
@@ -1547,7 +1562,8 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}{tokens_seg}：{goal.objective}"
     if goal.status == g.GOAL_COMPLETE and goal.audit_evidence:
         line += f"｜证据: {goal.audit_evidence}"
-    if goal.status == g.GOAL_ACTIVE and getattr(goal, "last_stop_reason", None):
+    # #27: blocked 态同样带「已停」尾注（/goal status 状态行显示阻断原因 + resume 手柄）
+    if goal.status in (g.GOAL_ACTIVE, g.GOAL_BLOCKED) and getattr(goal, "last_stop_reason", None):
         line += f"｜已停：{goal.last_stop_reason}（/goal resume 重启）"
     return line
 
@@ -1573,7 +1589,7 @@ def _goal_edit_objective(raw_command: str) -> str:
     return "" if rest.lower() == "edit" else rest[4:].strip()
 
 class GoalChangeConfirm:
-    """#34: 非终态目标（active/paused；#27 未来 blocked 经动态 TERMINAL_STATUSES 自动覆盖）
+    """#34: 非终态目标（active/paused/blocked 经动态 TERMINAL_STATUSES 自动覆盖，#27）
     /goal <新 objective> 的确认面接口：确认 → 路由 #29 /goal edit 同 seam 原地变更；
     取消 / 无确认面（未注入回调 / 回调崩溃）→ fail-closed 保留旧目标 + 指路文案（#33 基线）。
 
@@ -1668,6 +1684,7 @@ def goal_command_text(  # noqa: C901
             return str(exc)
         return f"目标已暂停：'{paused.objective}'（{paused.turns_used}/{g.goal_max_turns_label(paused.max_turns)}，/goal resume 继续）"
     if sub == "resume":
+        pre = g.goal_status(path=goals_path, thread_id=thread_id)
         try:
             resumed = g.goal_resume(path=goals_path, thread_id=thread_id)
         except g.NoGoalError:
@@ -1686,6 +1703,12 @@ def goal_command_text(  # noqa: C901
                     f"目标已 active（{cur.turns_used}/{g.goal_max_turns_label(cur.max_turns)}），重新开跑目标「{cur.objective}」（自动续跑链重启，/goal status 查看）"
                 )
             return "goal 已 active，无需 resume"
+        if pre is not None and pre.status == g.GOAL_BLOCKED:
+            # #27: 自 blocked 重启 → 显式说明触发计数已清零（阻断链全量重启）
+            return (
+                f"目标已重启：'{resumed.objective}'（{resumed.turns_used}/{g.goal_max_turns_label(resumed.max_turns)}，"
+                "阻断计数已清零，自动续跑链重启）"
+            )
         return f"目标已恢复：'{resumed.objective}'（{resumed.turns_used}/{g.goal_max_turns_label(resumed.max_turns)}，继续自动续跑）"
     if sub == "clear":
         try:
@@ -1778,8 +1801,9 @@ def goal_kick_prompt(  # noqa: C901
     resume → 续跑 kick；create 且目标 objective 已等于新 objective（确认已变更/重入）→ [目标变更] kick；
     create 且目标仍为旧 objective（取消/未确认）→ None（在途 create 被拒不 kick 旧目标，#33 边界消除）；
     goal_confirm=None（无确认面，GUI 等路径）同样 fail-closed：严格 GOAL_ACTIVE 门槛，异 objective 不 kick 旧目标（#33 基线实为“在途拒绝仍 kick 旧 active”已知边界，现行为与取消路径一致，边界消除）。
-    #34 回归修复：确认面 resume 严格 GOAL_ACTIVE（SP-a，与 goal_resume 接受集对齐——
-    paused 经 dispatch 写成 active 仍命中；blocked/终态 resume 被 dispatch 拒绝，不注入续跑轮）；
+    #34 回归修复 + #27：确认面 resume 严格 GOAL_ACTIVE（SP-a，与 goal_resume 接受集对齐——
+    goal_resume 现接受 paused/blocked（#27）：paused/blocked 经 dispatch 写回 active 仍命中；
+    仅终态 resume 被 dispatch 拒绝，不注入续跑轮）；
     create 面 dispatch 后目标落盘态无法区分「新建」与「确认变更」→ 按 dispatch_text 前缀判别 kick 种类：
     「目标已创建：」/「已关闭旧目标（…）并新建：」→ 续跑 kick；「目标已变更：」→ [目标变更] kick；
     「目标已存在：」同 objective → 幂等重入续跑 kick，异 objective → fail-closed None；其余前缀 → None；
@@ -1814,8 +1838,8 @@ def goal_kick_prompt(  # noqa: C901
         if goal.status in g.TERMINAL_STATUSES or g.goal_turns_exhausted(goal):
             return None
         if is_resume:
-            # SP-a：严格 GOAL_ACTIVE（与 goal_resume 接受集对齐）——paused 经 dispatch
-            # 已写成 active 仍命中；blocked/终态 resume 被拒不注入续跑轮
+            # SP-a：严格 GOAL_ACTIVE（与 goal_resume 接受集对齐）——paused/blocked（#27）经
+            # dispatch 已写回 active 仍命中；终态 resume 被 dispatch 拒绝，不注入续跑轮
             if goal.status != g.GOAL_ACTIVE:
                 return None
             return g.continuation_prompt(goal, goal.turns_used + 1)

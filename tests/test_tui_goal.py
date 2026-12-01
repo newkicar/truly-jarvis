@@ -213,7 +213,7 @@ def test_zero_tools_three_empty_turns_stop(monkeypatch, goal_store):
     _run_turn(monkeypatch, app, q.pop(0), _turn(tools=0))
     assert app._queue.items.get(tid, []) == []
     g = goals.goal_status(thread_id=tid)
-    assert g.turns_used == 2 and g.status == goals.GOAL_ACTIVE
+    assert g.turns_used == 2 and g.status == goals.GOAL_BLOCKED
     assert g.last_stop_reason == "3 连空回合（零工具调用）"
 
 

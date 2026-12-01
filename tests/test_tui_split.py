@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from textual.containers import Vertical
 
+from src import commands
 from src.permissions import side_close, side_open
 from src.tui import (
     JarvisApp,
@@ -358,3 +359,74 @@ async def test_side_submit_without_side_session_no_stream():
         app.post_message(JarvisSubmitted("hello", source="side_input"))
         await pilot.pause()
         assert rec.stream_configs == []
+
+
+def _fake_open_side(a, tid, st_):
+    """commands.open_side 替身：不碰 agent 状态机，直接登记 side。"""
+    side_open(st_, "side-a", tid)
+    return ("已开 side 会话 side-a", "side-a")
+
+
+@pytest.mark.asyncio
+async def test_issue50_side_open_does_not_adopt_main_pane(monkeypatch):
+    """#50 RED：/side open 不 adopt side tid 进主 pane 分发身份。
+
+    修复前：_apply_command_result 的 new_thread adopt 覆写 self.thread_id=side-a，
+    后续 /yolo off 写到 side-a（main-1 保持 on），/side close 主线不被感知。"""
+    st = _state()
+    from src.permissions import side_active, yolo_active, yolo_on
+
+    yolo_on(st, "main-1")
+    calls = []
+
+    def _delete(a, target, current):
+        calls.append((target, current))
+        return f"已删除会话 {target}", None
+
+    monkeypatch.setattr(commands, "delete_session", _delete)
+    monkeypatch.setattr(commands, "open_side", _fake_open_side)
+    app = _split_app(st)
+    app.call_from_thread = lambda f, *a: f(*a)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        app._run_command_worker("/side")
+        await pilot.pause()
+        assert app.thread_id == "main-1"
+        assert side_active(st, "side-a")
+        assert yolo_active(st, "main-1")
+        app._run_command_worker("/yolo off")
+        await pilot.pause()
+        assert not yolo_active(st, "main-1")
+        app._run_command_worker("/side close")
+        await pilot.pause()
+        assert not side_active(st, "side-a")
+        assert calls == [("side-a", "main-1")]
+        assert app.thread_id == "main-1"
+
+
+@pytest.mark.asyncio
+async def test_issue50_side_close_from_side_tid_adopts_mainline(monkeypatch):
+    """象限回归：/sessions 切到 side tid 后 close -> 回主线 adopt 保留（守卫不误杀）。"""
+    st = _state()
+    from src.permissions import side_active
+
+    calls = []
+
+    def _delete(a, target, current):
+        calls.append((target, current))
+        return f"已删除会话 {target}", None
+
+    monkeypatch.setattr(commands, "delete_session", _delete)
+    monkeypatch.setattr(commands, "open_side", _fake_open_side)
+    app = _split_app(st)
+    app.call_from_thread = lambda f, *a: f(*a)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        app._run_command_worker("/side")
+        await pilot.pause()
+        app.thread_id = "side-a"  # 模拟 /sessions 切到 side tid
+        app._run_command_worker("/side close")
+        await pilot.pause()
+        assert app.thread_id == "main-1"
+        assert not side_active(st, "side-a")
+        assert calls == [("side-a", "main-1")]

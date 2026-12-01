@@ -1,7 +1,9 @@
-"""src/goal_tools.py — 模型侧 goal 工具 ×3（create_goal / complete_goal / get_goal）。
+"""src/goal_tools.py — 模型侧 goal 工具 ×4（create_goal / complete_goal / get_goal / update_goal）。
 
-对标 codex-rs goals 模型侧三工具面：模型可查询目标（get）、声明目标（create）、
-附审计证据标记完成（complete）。pause/resume 是人类命令面（/goal），不给模型。
+对标 codex-rs goals 模型侧四工具面：模型可查询目标（get）、声明目标（create）、
+附审计证据标记完成（complete）、被卡住时标记 blocked（update，#28；codex 的
+update_goal 带 token_budget 参数，本实现去掉——token 记账走 #24 事件级汇总）。
+pause/resume 是人类命令面（/goal），不给模型。
 
 注入契约（#goal 04）：
 - 仅主代理：agent.py build_agent 启动时一次性注入（MCP 同款注入位）；
@@ -23,7 +25,7 @@ def build_goal_tools(  # noqa: C901
     goals_path=None,
     default_max_turns: int | None = None,
 ) -> list:
-    """构造 3 个 goal 工具（闭包捕获 goals_path / default_max_turns / permission_state 引用）。
+    """构造 4 个 goal 工具（闭包捕获 goals_path / default_max_turns / permission_state 引用）。
 
     - goals_path：显式存储路径（测试注入用）；None → goals.goals_path() 默认（~/.jarvis/goals.json）
     - default_max_turns：create_goal 未显式传 max_turns 时的预算（来自 Config.goals_max_turns）
@@ -113,4 +115,32 @@ def build_goal_tools(  # noqa: C901
             lines.append("completed_at：" + goal.completed_at)
         return "\n".join(lines)
 
-    return [create_goal, complete_goal, get_goal]
+    @tool
+    def update_goal(reason: str, status: str = "blocked") -> str:
+        """把本会话当前目标标记为 blocked（模型侧状态写入，带原因；被卡住时自主使用）。
+
+        使用条件：
+        - reason 必填且 strip 后非空（如「执行层熔断：5 连 execute 失败」）；
+        - status 白名单仅 "blocked"（缺省）：complete 必须走 complete_goal，pause/resume 是 /goal 人类命令面；
+        - 无目标 / 目标终态或非 active → 返回指路文本（不抛）；
+        - 成功 → 目标翻 blocked（非终态，goal_id +1），自动续跑链断开；/goal resume 可重启。
+        """
+        tid = _thread_id()
+        if not tid:
+            return "无法更新目标：当前会话缺少 thread_id（permission_state 未提供）"
+        try:
+            goal = goals.goal_update(
+                path=goals_path,
+                thread_id=tid,
+                status=status,
+                reason=reason,
+            )
+        except goals.GoalError as exc:
+            return str(exc)
+        return (
+            "目标已标记 blocked（#" + str(goal.goal_id) + "）"
+            + " | 原因：" + str(goal.last_stop_reason)
+            + " | /goal resume 可重启（清触发计数）"
+        )
+
+    return [create_goal, complete_goal, get_goal, update_goal]

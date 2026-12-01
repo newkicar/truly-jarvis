@@ -964,3 +964,222 @@ def test_after_turn_budget_exhausted_close_loop(goal_dir, _home):
     assert g.goal_status(path=goal_dir, thread_id="t1").status == "budget_limited"
     re_ = g.after_turn("t1", _Turn(last_usage={"delta_tokens": 50}), "继续")
     assert re_.kind == "none"
+
+# ---------------------------------------------------------------- #27 blocked 态
+
+
+def test_goal_block_from_active_persists(goal_dir, _home):
+    """#27: active → blocked（非终态），reason strip 后落盘，goal_id 不变（原子写一次）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    out = g.goal_block(path=goal_dir, thread_id="t1", reason="  回合致命错误（ValueError）  ")
+    assert out.status == g.GOAL_BLOCKED
+    assert out.last_stop_reason == "回合致命错误（ValueError）"
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_BLOCKED
+    assert st.last_stop_reason == "回合致命错误（ValueError）"
+    assert st.goal_id == 1
+
+
+def test_goal_block_rejection_matrix(goal_dir, _home):
+    """#27: 空 reason → 裸 GoalError（记录查询前）；无记录 → NoGoalError；paused/blocked → 裸 GoalError；终态 → TerminalGoalError。"""
+    with pytest.raises(g.NoGoalError):
+        g.goal_block(path=goal_dir, thread_id="t-ghost", reason="空回合")
+    with pytest.raises(g.GoalError) as ei:
+        g.goal_block(path=goal_dir, thread_id="t-empty", reason="   ")
+    assert type(ei.value) is g.GoalError
+    g.goal_set(path=goal_dir, thread_id="t-paused", objective="o")
+    g.goal_pause(path=goal_dir, thread_id="t-paused")
+    with pytest.raises(g.GoalError) as ep:
+        g.goal_block(path=goal_dir, thread_id="t-paused", reason="空回合")
+    assert type(ep.value) is g.GoalError
+    g.goal_set(path=goal_dir, thread_id="t-blocked", objective="o")
+    g.goal_block(path=goal_dir, thread_id="t-blocked", reason="空回合")
+    with pytest.raises(g.GoalError) as eb:
+        g.goal_block(path=goal_dir, thread_id="t-blocked", reason="再来一次")
+    assert type(eb.value) is g.GoalError
+    g.goal_set(path=goal_dir, thread_id="t-done", objective="o")
+    g.goal_complete(path=goal_dir, thread_id="t-done", audit_evidence="done")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_block(path=goal_dir, thread_id="t-done", reason="空回合")
+    g.goal_set(path=goal_dir, thread_id="t-budget", objective="o")
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t-budget")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_block(path=goal_dir, thread_id="t-budget", reason="空回合")
+
+
+def test_goal_set_and_pause_reject_blocked(goal_dir, _home):
+    """#27: blocked 非终态 → goal_set 拒覆盖（GoalExistsError）；goal_pause 非 active → 裸 GoalError。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_block(path=goal_dir, thread_id="t1", reason=g.EMPTY_TURN_STOP_REASON)
+    with pytest.raises(g.GoalExistsError):
+        g.goal_set(path=goal_dir, thread_id="t1", objective="o2")
+    with pytest.raises(g.GoalError) as ei:
+        g.goal_pause(path=goal_dir, thread_id="t1")
+    assert type(ei.value) is g.GoalError
+
+
+def test_goal_resume_rejection_matrix(goal_dir, _home):
+    """#27: resume 接受集 = paused/blocked；无记录 → NoGoalError；active → 裸 GoalError；终态 → TerminalGoalError。"""
+    with pytest.raises(g.NoGoalError):
+        g.goal_resume(path=goal_dir, thread_id="t-ghost")
+    g.goal_set(path=goal_dir, thread_id="t-active", objective="o")
+    with pytest.raises(g.GoalError) as ea:
+        g.goal_resume(path=goal_dir, thread_id="t-active")
+    assert type(ea.value) is g.GoalError
+    g.goal_set(path=goal_dir, thread_id="t-done", objective="o")
+    g.goal_complete(path=goal_dir, thread_id="t-done", audit_evidence="done")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_resume(path=goal_dir, thread_id="t-done")
+
+def test_goal_resume_from_blocked_clears_trigger_counters(goal_dir, _home):
+    """#27 验收：blocked → resume 清空回合 + execute 失败两路触发计数（一次原子写），goal_id 不递增。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    gid = g.goal_status(path=goal_dir, thread_id="t1").goal_id
+    for _ in range(3):
+        g.note_turn_activity("t1", gid, False)
+    assert g.empty_turn_count("t1", gid) == 3
+    sig = "execute|" + json.dumps({"command": "pytest -q"}, sort_keys=True)
+    for _ in range(3):
+        g.note_execute_failure("t1", gid, sig, True)
+    assert g.execute_failure_count("t1", gid, sig) == 3
+    g.goal_block(path=goal_dir, thread_id="t1", reason=g.EMPTY_TURN_STOP_REASON)
+    resumed = g.goal_resume(path=goal_dir, thread_id="t1")
+    assert resumed.status == g.GOAL_ACTIVE
+    assert resumed.last_stop_reason is None
+    assert resumed.goal_id == gid
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_ACTIVE and st.last_stop_reason is None
+    assert g.empty_turn_count("t1", gid) == 0
+    assert g.execute_failure_count("t1", gid, sig) == 0
+
+
+def test_execute_failure_counter_funcs():
+    """#27: execute 失败计数函数——递增 / 成功清零 / goal_id=None 不写 / 空签名 0 / thread×goal×签名 隔离 / 清理。"""
+    assert g.note_execute_failure("th", 1, "sig-a", False) == 0
+    assert g.note_execute_failure("th", 1, "sig-a", True) == 1
+    assert g.note_execute_failure("th", 1, "sig-a", True) == 2
+    assert g.note_execute_failure("th", 1, "sig-a", False) == 0
+    assert g.note_execute_failure("th", None, "sig-a", True) == 0
+    assert g.execute_failure_count("th", 1, "sig-a") == 0
+    assert g.execute_failure_count("th", None, "sig-a") == 0
+    assert g.execute_failure_count("th", 1, "") == 0
+    g.note_execute_failure("th-a", 1, "s1", True)
+    g.note_execute_failure("th-b", 1, "s1", True)
+    assert g.execute_failure_count("th-a", 1, "s1") == 1
+    assert g.execute_failure_count("th-b", 1, "s1") == 1
+    assert g.note_execute_failure("th-a", 2, "s1", True) == 1
+    assert g.execute_failure_count("th-a", 1, "s1") == 1
+    assert g.note_execute_failure("th-a", 1, "s2", True) == 1
+    assert g.execute_failure_count("th-a", 1, "s1") == 1
+    g.clear_execute_failures("th-a")
+    assert g.execute_failure_count("th-a", 1, "s1") == 0
+    assert g.execute_failure_count("th-b", 1, "s1") == 1
+    g.clear_execute_failures()
+    assert g.execute_failure_count("th-b", 1, "s1") == 0
+
+
+def test_after_turn_trigger_isolation_and_blocked_flag(goal_dir, _home):
+    """#27 触发源隔离 + blocked 标志：Plan 模式 / 悬挂 HITL 的 none 仅留痕（active 不动）；
+    仅 3 连空回合升级 blocked；resume 清计数后需再 3 连才二次 blocked。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    gid = g.goal_status(path=goal_dir, thread_id="t1").goal_id
+
+    r = g.after_turn("t1", _Turn(tool_calls_count=1), "", plan_mode=True)
+    assert r.kind == "none" and r.blocked is False
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_ACTIVE and st.last_stop_reason == "Plan 模式不续跑"
+    r = g.after_turn("t1", _Turn(tool_calls_count=1), "", pending_interrupt=True)
+    assert r.kind == "none" and r.blocked is False
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_ACTIVE and st.last_stop_reason == "存在悬挂 HITL interrupt"
+
+    e1 = g.after_turn("t1", _Turn(tool_calls_count=0), "干活")
+    assert e1.kind == "continuation" and e1.blocked is False and "1/3 连空回合" in e1.prompt
+    e2 = g.after_turn("t1", _Turn(tool_calls_count=0), "")
+    assert e2.kind == "continuation" and e2.blocked is False
+    e3 = g.after_turn("t1", _Turn(tool_calls_count=0), "")
+    assert e3.kind == "none" and e3.blocked is True
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_BLOCKED and st.last_stop_reason == g.EMPTY_TURN_STOP_REASON and st.turns_used == 2
+
+    g.goal_resume(path=goal_dir, thread_id="t1")
+    assert g.empty_turn_count("t1", gid) == 0
+    a1 = g.after_turn("t1", _Turn(tool_calls_count=0), "")
+    a2 = g.after_turn("t1", _Turn(tool_calls_count=0), "")
+    assert a1.kind == "continuation" and a1.blocked is False
+    assert a2.kind == "continuation" and a2.blocked is False
+    a3 = g.after_turn("t1", _Turn(tool_calls_count=0), "")
+    assert a3.kind == "none" and a3.blocked is True
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_BLOCKED and st.turns_used == 4
+
+
+# ---------------------------------------------------------------- #28 模型侧 update_goal（blocked 写入）
+
+def test_goal_update_blocked_persists_version_bump(goal_dir, _home):
+    """#28: active → blocked（update_goal 存储层）：reason strip 落盘，goal_id +1，objective/turns_used/max_turns 保留。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=8)
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    out = g.goal_update(path=goal_dir, thread_id="t1", status="blocked", reason="  执行层熔断：5 连败  ")
+    assert out.status == g.GOAL_BLOCKED and out.last_stop_reason == "执行层熔断：5 连败" and out.goal_id == 2
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_BLOCKED and st.goal_id == 2
+    assert st.last_stop_reason == "执行层熔断：5 连败" and st.objective == "o"
+    assert st.turns_used == 1 and st.max_turns == 8
+
+
+def test_goal_update_resume_after_blocked(goal_dir, _home):
+    """#28: 模型 update 置 blocked → goal_resume 重启：last_stop_reason pop，goal_id 不递增。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    out = g.goal_update(path=goal_dir, thread_id="t1", status="blocked", reason="外部依赖缺失")
+    resumed = g.goal_resume(path=goal_dir, thread_id="t1", expected_goal_id=out.goal_id)
+    assert resumed.status == g.GOAL_ACTIVE and resumed.last_stop_reason is None and resumed.goal_id == out.goal_id
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_ACTIVE and st.last_stop_reason is None and st.goal_id == out.goal_id
+
+
+def test_goal_update_status_whitelist(goal_dir, _home):
+    """#28: status 白名单 = {blocked} 唯一（记录查询前检查）：complete/paused/bogus → 裸 GoalError；complete 文案指路 complete_goal。"""
+    assert g.GOAL_UPDATE_STATUSES == frozenset({g.GOAL_BLOCKED})
+    with pytest.raises(g.GoalError) as ec:
+        g.goal_update(path=goal_dir, thread_id="t-ghost", status="complete", reason="r")
+    assert type(ec.value) is g.GoalError and "complete_goal" in str(ec.value) and "blocked" in str(ec.value)
+    for bad in ("paused", "bogus"):
+        with pytest.raises(g.GoalError) as ei:
+            g.goal_update(path=goal_dir, thread_id="t-ghost", status=bad, reason="r")
+        assert type(ei.value) is g.GoalError
+
+
+def test_goal_update_rejection_matrix(goal_dir, _home):
+    """#28: 空 reason → 裸 GoalError（记录查询前）；无记录 → NoGoalError；终态 → TerminalGoalError；paused → 裸 GoalError；版本不符 → StaleGoalVersion；成功 goal_id+1。"""
+    with pytest.raises(g.GoalError) as ee:
+        g.goal_update(path=goal_dir, thread_id="t1", status="blocked", reason="   ")
+    assert type(ee.value) is g.GoalError
+    with pytest.raises(g.NoGoalError):
+        g.goal_update(path=goal_dir, thread_id="t-ghost", status="blocked", reason="r")
+    g.goal_set(path=goal_dir, thread_id="t-done", objective="o")
+    g.goal_complete(path=goal_dir, thread_id="t-done", audit_evidence="done")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_update(path=goal_dir, thread_id="t-done", status="blocked", reason="r")
+    g.goal_set(path=goal_dir, thread_id="t-budget", objective="o")
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t-budget")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_update(path=goal_dir, thread_id="t-budget", status="blocked", reason="r")
+    g.goal_set(path=goal_dir, thread_id="t-paused", objective="o")
+    g.goal_pause(path=goal_dir, thread_id="t-paused")
+    with pytest.raises(g.GoalError) as ep:
+        g.goal_update(path=goal_dir, thread_id="t-paused", status="blocked", reason="r")
+    assert type(ep.value) is g.GoalError
+    g.goal_set(path=goal_dir, thread_id="t-stale", objective="o")
+    with pytest.raises(g.StaleGoalVersion):
+        g.goal_update(path=goal_dir, thread_id="t-stale", status="blocked", reason="r", expected_goal_id=99)
+    out = g.goal_update(path=goal_dir, thread_id="t-stale", status="blocked", reason="r", expected_goal_id=1)
+    assert out.status == g.GOAL_BLOCKED and out.goal_id == 2
+
+
+def test_goal_update_status_normalized(goal_dir, _home):
+    """#28: status 大小写/空白容忍（' BLOCKED ' → blocked）；reason strip 后落盘。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    out = g.goal_update(path=goal_dir, thread_id="t1", status=" BLOCKED ", reason="  外部依赖缺失  ")
+    assert out.status == g.GOAL_BLOCKED and out.last_stop_reason == "外部依赖缺失"

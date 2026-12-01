@@ -110,3 +110,45 @@ TUI `JarvisApp._goal_kick` → `_handle_user_message`（复用 tui-ux7 门控队
 - **预算耗尽立即 mark budget_limited（收尾轮前）**：收尾轮内模型仍可 complete_goal 附
   证据（目标其实已完成的情况），提前翻终态会令其抛 TerminalGoalError；故后置到收尾轮
   跑完才 mark（各前端在收尾输入被消费时判定）。
+
+## #27 补充（2026-12-01）：blocked 态（非终态）+ 三触发源 + resume 清计数
+
+目标状态机四态扩五态：新增 `blocked`（**非终态**）；/goal resume 从 blocked 重启并清触发源计数；
+`AfterTurnResult` 增 `blocked` 标志（back-compat 默认 False）。
+
+三个触发源（全部 best-effort，块失败不掩盖原错误）：
+
+1. **回合 fatal error**：三前端回合 worker 边界 except（main.py CLI / tui_turn.py TUI / gui/runtime.py GUI）
+   调 `goal_block(thread_id, reason="回合致命错误（ExcType）")`；无即时 notify（[GOAL] 徽标 +
+   /goal status 尾注承载，避免与错误行重复）。
+2. **3 连空回合**：`after_turn` 内既有 3 连空回合断链点（decision=none + reason ==
+   EMPTY_TURN_STOP_REASON）从「仅 stop-reason 留痕」升级为 `goal_block`（status=blocked +
+   last_stop_reason）；TUI 经 `AfterTurnResult.blocked` 即时 notify「目标已阻断（…）；/goal resume 重启」。
+   其余 none-reason（悬挂 HITL / cancel / Plan）保持 stop-reason-only（触发隔离）。
+3. **3 连 execute 失败（同名同参）**：`DoomLoopMiddleware` 增可选 `on_streak` 回调——仅主代理注入
+   `_goal_execute_failure_watch`（agent.py 装配点）；子代理无 DoomLoop，execute 失败不计入（已知边界，
+   文档化）。签名 (工具名, 参数) 中 execute-only 计数（`_EXEC_FAILURE_STREAKS`，thread × goal 作用域，
+   与空回合计数同款纪律）；第 3 次失败即 goal_block（reason = EXEC_FAILURE_STOP_REASON）。
+   外发契约：只有「实际执行过的事件」外发——wrap/awrap 预检硬熔断不发回调；_augment 内
+   count >= hard_limit 的结果替换路径不外发（签名已锁定，不再观察）；成功清零同样外发
+   （failed=False）。回调异常 logging.warning 吞没，不影响主流程。
+
+resume 语义：`goal_resume` 接受集 {paused} → {paused, blocked}；重启成功时同一次原子写内
+pop last_stop_reason + clear_empty_turns + clear_execute_failures（thread 级全量清）。
+`goal_command_text` resume 分支对 pre.status == blocked 输出「目标已重启（阻断计数已清零，
+自动续跑链重启）」；active resume 既有幂等文案不变。
+
+动态门：blocked 非终态 → goal_set 在途拒绝（GoalExistsError，#34 变更确认弹窗门槛经动态
+TERMINAL_STATUSES 自动含 blocked）；goal_pause 拒绝（非 active）；goal_edit / goal_complete /
+goal_mark_budget_exhausted 的动态非终态门自动放行 blocked。
+
+存储面：goals.json 记录增 `status: "blocked"` + `last_stop_reason`（复用 #25 字段；无 schema 迁移，
+last_stop_reason 本就是可选键）。
+
+测试面：test_goals 五态迁移真值表 / goal_block 全错误面 / resume 清计数 / 触发源隔离（after_turn）；
+test_resilience DoomLoop on_streak 外发契约（失败递增 / 成功外发清零 / 预检硬熔断不外发 / 结果替换
+路径不外发 / 回调异常吞没）；test_goal_chain_fix EMPTY_TURN 用例语义变更（3 连空回合现进 blocked，
+last_stop_reason 仍留痕 + 尾注 gate 扩至 blocked）；test_cli_goal / test_tui_goal resume-from-blocked
+文案。全量回归零新增失败（预存 test_config×3 / test_rag native 崩排除）。
+
+非目标（明确不做）：blocked 后自动重试（resume 是人类命令面）；遥测 / 触发源上报。

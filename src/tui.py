@@ -1560,7 +1560,9 @@ class JarvisApp(App):
             )
         # tui-ux22 01：pane 寻址纯 helper 路由（显示零变化：条件 ⇔ side_active(thread_id)）
         layout = resolve_panes(self.permission_state, self.thread_id)
-        if layout.on_side:
+        # #50: gate 换 side_tid 判据——主 pane 恒绑主线 tid（on_side 修复后恒 False），
+        # 「主线有 side 开着」仍须亮 [SIDE] 段（与 _side_pane_active 同源判据）
+        if layout.side_tid is not None:
             parts.append(f"[SIDE]→{(layout.side_parent or '?')[:8]}")
         self.sub_title = "  ".join(parts)
         self._refresh_yolo_badge()
@@ -1588,9 +1590,10 @@ class JarvisApp(App):
             badge = self.query_one("#side_badge", Static)
         except (NoMatches, ScreenStackError):
             return  # tui-ux7 先例：app 收尾/拆屏后节点可能已移除；__init__ 期（DOM 未挂载）ScreenStackError 同样 no-op
-        # tui-ux22 01：pane 寻址纯 helper 路由（显示零变化：on_side ⇔ side_active(thread_id)）
+        # tui-ux22 01：pane 寻址纯 helper 路由；#50：gate 换 side_tid 判据——主 pane 恒绑
+        # 主线 tid（on_side 修复后恒 False），有 side 开着即亮徽章（与 _side_pane_active 同源）
         layout = resolve_panes(self.permission_state, self.thread_id)
-        if layout.on_side:
+        if layout.side_tid is not None:
             badge.add_class("-active")
             badge.update(Text("SIDE", style="bold yellow"))  # yolo 先例 4a365c4/8fc7523：markup=False Static 的 CSS color 不作用于内容，须 Text 内嵌命名色
         else:
@@ -2146,6 +2149,15 @@ class JarvisApp(App):
             )
         except Exception as exc:
             result, new_thread = f"命令失败: {exc}", None
+        # #50: /side 族命令的主 pane 分发身份守卫——主 pane 恒绑主线 tid：
+        # /side open 永不 adopt（右 pane 承载）；主线 tid 下 /side close
+        # （new_thread == 当前 tid）无需 adopt；仅「从 side tid 回到主线」跳变保留 adopt。
+        if new_thread and commands.is_side_command(text):
+            from src.permissions import side_active
+
+            st = self.permission_state if isinstance(self.permission_state, dict) else {}
+            jumped_to_mainline = not side_active(st, new_thread) and new_thread != self.thread_id
+            new_thread = new_thread if jumped_to_mainline else None
         self.call_from_thread(
             self._apply_command_result, result, new_thread, self._yolo_notify_text(text)
         )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import random
 import re
 import time
@@ -318,11 +319,16 @@ class DoomLoopMiddleware(AgentMiddleware):
         self,
         threshold: int = DOOM_LOOP_THRESHOLD,
         hard_limit: int = DOOM_LOOP_HARD_LIMIT,
+        on_streak: Callable[[tuple[str, str], bool, str], None] | None = None,
     ):
         super().__init__()
         self.threshold = max(2, int(threshold))
         self.hard_limit = max(self.threshold + 1, int(hard_limit))
         self._streaks: dict[tuple[str, str], int] = {}
+        # #27: 可选连击回调（signature, failed, thread_id）——仅观测路径触发
+        # （wrap 预检硬熔断 / 结果替换硬兜底均不触发，无观测不算事件）；
+        # best-effort：回调异常吞没（logging.warning），不扰动工具链。
+        self._on_streak = on_streak
 
     @property
     def name(self) -> str:
@@ -353,16 +359,29 @@ class DoomLoopMiddleware(AgentMiddleware):
             status="error",
         )
 
+    def _emit_streak(self, request, sig: tuple[str, str], failed: bool) -> None:
+        """#27: 观测路径连击事件外发（best-effort，异常吞没不扰动工具链）。"""
+        if self._on_streak is None:
+            return
+        tid = _request_scope(request)[1]
+        try:
+            self._on_streak(sig, failed, tid)
+        except Exception:  # noqa: BLE001 — 观测器故障不得影响执行
+            logging.warning("doom-loop on_streak 回调异常（吞没）", exc_info=True)
+
     def _augment(self, request, result):
         sig = _tool_signature(request)
         if not self._is_failure(result):
             self._streaks.pop(sig, None)
+            self._emit_streak(request, sig, False)
             return result
         count = self._streaks.get(sig, 0) + 1
         self._streaks[sig] = count
         if count >= self.hard_limit:
             # 兜底（正常路径在 wrap_tool_call 预检已拦截）：结果替换为硬熔断。
+            # 无观测 → 不发 on_streak（预检路径同理，契约：只有实际执行过的事件外发）。
             return self._hard_break(request)
+        self._emit_streak(request, sig, True)
         if count < self.threshold:
             return result
         content = getattr(result, "content", "")

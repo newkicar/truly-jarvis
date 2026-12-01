@@ -5,18 +5,27 @@ Seam: src.agent.build_agent（输入 config → 输出可调用的 deep agent）
 验证组装成功且 invoke 能返回消息。
 """
 import dataclasses
+import json
 import os
 import shutil
 import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
+import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from src.agent import JARVIS_HARNESS_SUFFIX, build_agent, build_main_prompt
+from src import goals as g
+from src.agent import (
+    JARVIS_HARNESS_SUFFIX,
+    _goal_execute_failure_watch,
+    build_agent,
+    build_main_prompt,
+)
 from src.permissions import (
     PROXY_REVIEW_KEY,
     PROXY_REVIEW_MODEL_KEY,
@@ -156,7 +165,7 @@ def test_build_agent_injects_mcp_tools(tmp_path, monkeypatch):
     build_agent(cfg, model=model, mcp_tools=fake_tools)
 
     tool_names = [t.name for t in captured.get("tools", [])]
-    assert tool_names == ["quick_search", "git_status", "create_goal", "complete_goal", "get_goal"]
+    assert tool_names == ["quick_search", "git_status", "create_goal", "complete_goal", "get_goal", "update_goal"]
 
 
 def test_build_agent_no_mcp_tools_still_has_quick_search(tmp_path, monkeypatch):
@@ -177,7 +186,7 @@ def test_build_agent_no_mcp_tools_still_has_quick_search(tmp_path, monkeypatch):
     build_agent(cfg, model=model)
 
     tool_names = [t.name for t in captured.get("tools", [])]
-    assert tool_names == ["quick_search", "create_goal", "complete_goal", "get_goal"]
+    assert tool_names == ["quick_search", "create_goal", "complete_goal", "get_goal", "update_goal"]
 
 
 def test_build_agent_registers_skill_sources(tmp_path, monkeypatch):
@@ -621,3 +630,72 @@ def test_agent18_make_proxy_review_model_helper(monkeypatch):
     monkeypatch.setattr(agent_mod, "_make_model", fake_make_model)
     assert agent_mod._make_proxy_review_model(_CfgStub({"model": "reviewer-x"}), main_model=main) is sentinel
     assert calls == ["reviewer-x"]
+
+
+# ---------- #27: _goal_execute_failure_watch（goal 触发源 3） ----------
+
+
+@pytest.fixture()
+def goal_store(monkeypatch):
+    """#27: goals.json 落盘点自建目录（tmp_path WinError 5 中毒纪律），monkeypatch goals_path。"""
+    from src import goals as goals_mod
+
+    base = os.path.join(os.getcwd(), ".scratch", "goal-agent-tmp", uuid.uuid4().hex[:12])
+    os.makedirs(base, exist_ok=True)
+    target = Path(base) / "goals.json"
+    monkeypatch.setattr(goals_mod, "goals_path", lambda: target)
+    yield target
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def test_goal_execute_failure_watch_blocks_after_three_same_failures(goal_store):
+    """#27: 第 3 次同名同参 execute 失败观测 → goal_block（EXEC_FAILURE_STOP_REASON），前 2 次保持 active。"""
+    g.goal_set(thread_id="tx", objective="修好 CI")
+    watch = _goal_execute_failure_watch()
+    sig = ("execute", json.dumps({"command": "pytest -q"}, sort_keys=True))
+    watch(sig, True, "tx")
+    watch(sig, True, "tx")
+    assert g.goal_status(thread_id="tx").status == g.GOAL_ACTIVE
+    watch(sig, True, "tx")
+    st = g.goal_status(thread_id="tx")
+    assert st.status == g.GOAL_BLOCKED
+    assert st.last_stop_reason == g.EXEC_FAILURE_STOP_REASON
+
+
+def test_goal_execute_failure_watch_success_resets(goal_store):
+    """#27: 成功观测清零计数——清零后需再 3 连才 blocked。"""
+    g.goal_set(thread_id="tx", objective="修好 CI")
+    watch = _goal_execute_failure_watch()
+    sig = ("execute", json.dumps({"command": "pytest -q"}, sort_keys=True))
+    watch(sig, True, "tx")
+    watch(sig, True, "tx")
+    watch(sig, False, "tx")
+    watch(sig, True, "tx")
+    assert g.goal_status(thread_id="tx").status == g.GOAL_ACTIVE
+    watch(sig, True, "tx")
+    watch(sig, True, "tx")
+    assert g.goal_status(thread_id="tx").status == g.GOAL_BLOCKED
+
+
+def test_goal_execute_failure_watch_ignores_non_execute(goal_store):
+    """#27: 非 execute 工具签名一律忽略（触发源 3 只认 execute）。"""
+    g.goal_set(thread_id="tx", objective="修好 CI")
+    watch = _goal_execute_failure_watch()
+    sig = ("grep", json.dumps({"pattern": "x"}, sort_keys=True))
+    for _ in range(5):
+        watch(sig, True, "tx")
+    assert g.goal_status(thread_id="tx").status == g.GOAL_ACTIVE
+
+
+def test_goal_execute_failure_watch_no_goal_or_paused_is_noop(goal_store):
+    """#27: 无 goal / goal 非 active → 观测 no-op 不崩（计数不落盘，goal_id 换代自然失效）。"""
+    watch = _goal_execute_failure_watch()
+    sig = ("execute", json.dumps({"command": "pytest -q"}, sort_keys=True))
+    for _ in range(5):
+        watch(sig, True, "ghost")
+    assert g.goal_status(thread_id="ghost") is None
+    g.goal_set(thread_id="tx", objective="修好 CI")
+    g.goal_pause(thread_id="tx")
+    for _ in range(5):
+        watch(sig, True, "tx")
+    assert g.goal_status(thread_id="tx").status == g.GOAL_PAUSED

@@ -290,6 +290,11 @@ class TurnPresenter:
         except Exception as exc:  # noqa: BLE001
             self.reset_header()
             self.write_line(f"[bold red]错误[/bold red] {streaming.format_agent_error(exc)}")
+            # #27 触发源 1：回合 fatal error → goal 进 blocked（best-effort，块失败不掩盖原错误）
+            try:
+                goals.goal_block(thread_id=turn_thread_id, reason=f"回合致命错误（{type(exc).__name__}）")
+            except goals.GoalError:
+                pass
             ok = False
         finally:
             elapsed = time() - self.started
@@ -321,6 +326,15 @@ class TurnPresenter:
                 )
                 if result.prompt:
                     self.app.call_from_thread(self.app._queue.push, turn_thread_id, result.prompt)
+                # #27 触发源 2：3 连空回合升级 blocked 时即时 notify（badge 由 _update_sub_title 联动）
+                if result.blocked:
+                    st = goals.goal_status(turn_thread_id)
+                    reason = (st.last_stop_reason if st else "") or "执行受阻"
+                    self.app.call_from_thread(
+                        self.app.notify,
+                        f"目标已阻断（{reason}）；/goal resume 重启",
+                        timeout=5,
+                    )
             self.app.call_from_thread(self.app._update_sub_title)
             # tui-ux7 #02: finally 恒执行 → 异常路径也释放本 thread 的回合门；
             # 若收尾期已排队，_release_turn_gate 经 UI 线程重投队首（FIFO）。

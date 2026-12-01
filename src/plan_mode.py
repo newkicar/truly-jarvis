@@ -12,6 +12,9 @@ Plan 模式两道闸：
    手法），不写入持久历史。
 3. side 线程（effective_mode）：side_threads 成员即强制 plan（只读），全局
    模式键不因 side 开/关而变——对主线模式零影响（对标 codex 隔离）。
+4. #51 门读法收敛：block/_prepare 经 permissions.current_turn_tid 判定当轮真实
+   tid（thread-local 优先、共享键兜底）——并发 side/sched 回合 clobber 共享键不再
+   把 side 只读身份泄漏进主线 plan/act 门。
 """
 from __future__ import annotations
 
@@ -74,7 +77,9 @@ class PlanModeMiddleware(GuardMiddleware):
         return "plan-mode"
 
     def block(self, view: ToolCallView) -> str | None:
-        tid = str((self.state or {}).get("thread_id") or "")
+        from src.permissions import current_turn_tid
+
+        tid = current_turn_tid(self.state)
         if effective_mode(self.state, tid) == "plan" and view.name in PLAN_TOOLS:
             return (
                 f"Error: 当前处于 Plan 模式，{view.name} 已被禁用。"
@@ -92,7 +97,9 @@ class PlanModeMiddleware(GuardMiddleware):
         return request.override(system_message=SystemMessage(content=merged))
 
     def _prepare(self, request):
-        tid = str((self.state or {}).get("thread_id") or "")
+        from src.permissions import current_turn_tid
+
+        tid = current_turn_tid(self.state)
         if effective_mode(self.state, tid) == "plan":
             request = self._with_plan_prompt(request)
         return request

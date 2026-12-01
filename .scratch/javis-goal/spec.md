@@ -20,7 +20,7 @@
   - 模型 `complete_goal(audit_evidence)` 审计通过（objective 逐条达成、必须附证据），或
   - 续跑预算耗尽（默认 200 回合，0=不限；`jarvis.json` `goals.max_turns` 可覆盖）→ 终态 `budget_limited`，最后一轮为收尾交接轮（budget prompt）。
 - 命令面：`/goal <objective>|status|pause|resume|clear|edit`；Esc 取消 = 断链（该回合不续跑，goal 保持 active，非暂停）；Plan 模式不续跑；HITL 审批照常（goal 不豁免任何审批）。
-- 模型侧仅主代理注入 3 工具：`create_goal` / `complete_goal` / `get_goal`（不给 pause/resume——人类命令面）。
+- 模型侧仅主代理注入 4 工具：`create_goal` / `complete_goal` / `get_goal` / `update_goal`（#28 blocked 写入，status 白名单仅 blocked；不给 pause/resume——人类命令面）。
 - 一会话（thread）一个 active goal；sched-* 线程不参与续跑；side-* 线程独立 goal 空间。
 
 ## User Stories
@@ -54,12 +54,12 @@
 
 - 新 `src/goals.py`（纯逻辑，CLI+TUI+GUI 共用，`commands.py` 同款纪律：纯函数 + state 注入，可单测）。
 - 存储 = `~/.jarvis/goals.json`（`JARVIS_HOME` 可覆盖），顶层 dict 按 thread_id 键；原子写 tmp+rename；机器管理单文件 dict（否掉 schedules 式"每线程一文件"——goal 高频小写、用户不手工编辑；不用 sqlite，checkpoint db 属 SqliteSaver 职责）。
-- 记录 shape：`{thread_id, goal_id(int, set 时+1, 乐观版本), objective, status: active|paused|budget_limited|complete, turns_used, max_turns(默认 200, 0=不限, goals.max_turns 覆盖), completed_at?, audit_evidence?}`。
+- 记录 shape：`{thread_id, goal_id(int, set 时+1, 乐观版本), objective, status: active|paused|budget_limited|complete|blocked(#27), turns_used, max_turns(默认 200, 0=不限, goals.max_turns 覆盖), completed_at?, audit_evidence?, last_stop_reason?(#25 断链留痕 / #27 阻断原因)}`。
 - 单进程写；并发限制与 YOLO 共享 state 竞态同源（ADR 记录为已知项，不解决）。
 
 ### 状态机
 
-- 四态 active / paused / budget_limited / complete；complete 与 budget_limited 为终态，重设须 clear（#33 起 /goal <new> 自动关旧建新，无需手动 clear）。
+- 五态 active / paused / budget_limited / complete / blocked（#27 新增，非终态）；complete 与 budget_limited 为终态，重设须 clear（#33 起 /goal <new> 自动关旧建新，无需手动 clear）；blocked 非终态，/goal resume 重启并清触发计数（空回合连击 + execute 失败连击 + last_stop_reason，一次原子写）。
 - goal_id 每次 goal_set +1；同线程并发写乐观版本检查，stale 写显式失败。
 
 ### 模型工具（仅主代理，启动时一次性注入，MCP 同款注入位；子代理不含）
@@ -67,6 +67,7 @@
 - `create_goal(objective, max_turns?)`：已有未完成 goal → 失败（一会话一目标）。
 - `complete_goal(audit_evidence)`：唯一 complete 写路径；必须附审计证据。
 - `get_goal`：返回 objective / status / turns_used / max_turns / 剩余。
+- `update_goal(status="blocked", reason)`（#28）：模型侧状态写入；白名单仅 blocked（complete 只能走 complete_goal）；goal_id +1；非终态，/goal resume 可重启。
 - 不给 pause/resume 工具（人类命令面）。
 
 ### 命令（三前端共享 dispatch）
@@ -82,7 +83,18 @@
 
 ### 防转圈
 
-- 3 连空回合（零工具调用）不触发下一次续跑（对标 codex 的无工具调用抑制；前 2 空回合续跑并附 nudge，#25）。
+- 3 连空回合（零工具调用）不触发下一次续跑（对标 codex 的无工具调用抑制；前 2 空回合续跑并附 nudge，#25）；#27 起第 3 连空回合升级进 blocked（非终态），/goal resume 重启并清空回合计数。
+
+### 阻断（#27）
+
+- 五态新增 `blocked`（非终态）；三个触发源（全部 best-effort，块失败不掩盖原错误）：
+  1. **回合 fatal error**：三前端回合 worker 边界 except（main.py / tui_turn.py / gui/runtime.py）调 `goal_block`；
+  2. **3 连空回合**：after_turn 既有断链点升级（decision=none + EMPTY_TURN_STOP_REASON → `goal_block`），`AfterTurnResult.blocked` 标志驱动 TUI 即时 notify；
+  3. **3 连 execute 失败（同名同参）**：`DoomLoopMiddleware` `on_streak` 钩子（agent.py 装配点仅主代理注入 `_goal_execute_failure_watch`；子代理无 DoomLoop 不计入，已知边界）。
+- `goal_block(path?, thread_id, reason)`：active → blocked，status + last_stop_reason 一次原子写；空 reason → GoalError；非 active（paused/blocked）→ GoalError（指路 resume|clear）；终态 → TerminalGoalError；无记录 → NoGoalError。
+- `/goal resume` 接受 paused + blocked；重启清 last_stop_reason + 空回合计数 + execute 失败连击（thread 级全量清），自动续跑链全量重启；命令文案区分「目标已重启（阻断计数已清零）」。
+- 触发隔离：其余 decision=none 原因（悬挂 HITL / cancel / Plan 模式）保持 stop-reason-only，不进 blocked。
+- 非目标：blocked 后自动重试（resume 是人类命令面）；遥测。
 
 ### 预算耗尽
 
@@ -111,9 +123,9 @@
 
 ## Testing Decisions
 
-- 最高 seam 测试层 = goals 纯函数（tests/test_goals.py）：状态机全迁移 / goal_id 版本冲突 / `should_continue` 真值表（active、paused、预算耗尽、complete、3 连空回合、Plan、sched-*）/ prompt 渲染 / goals.json 原子写（自建目录纪律，禁 tmp_path）。
+- 最高 seam 测试层 = goals 纯函数（tests/test_goals.py）：状态机全迁移 / goal_id 版本冲突 / `should_continue` 真值表（active、paused、预算耗尽、complete、3 连空回合、Plan、sched-*）/ prompt 渲染 / goals.json 原子写（自建目录纪律，禁 tmp_path）。#27 追加：五态迁移真值表（state × {pause,resume,block,update,complete,mark_budget,clear,set}）/ goal_block 全错误面 / resume 清触发计数 / 触发源隔离（after_turn 路径）/ DoomLoop on_streak 外发契约（test_resilience）。#28 追加：goal_update 白名单 {blocked} / 拒绝矩阵（空 reason、无记录、终态、非 active、stale 版本）/ 成功 goal_id +1。
 - 命令契约：test_commands 增 `/goal` 五子命令 × 四态幂等文案 + 跨重启持久（重开 goals.json 重载）。
-- 工具注入契约：主代理含 3 工具 / 四类子代理 spec 不含（sanitize 子代理断言同款）；create 重复失败；complete 无证据失败。
+- 工具注入契约：主代理含 4 工具 / 四类子代理 spec 不含（sanitize 子代理断言同款）；create 重复失败；complete 无证据失败；update 白名单仅 blocked（#28）。
 - 续跑触发：monkeypatch streaming / 回合收尾钩子 + offscreen harness（gui_fakes / TUI 测试先例 tui-ux12/14）；Esc 取消 → 不续；预算耗尽 → budget_limited + 收尾轮；complete → 断链。
 - 正交回归：test_permissions / test_vault_guard / test_resilience / test_plan_mode 零改全绿。
 - 全量回归零新增失败（排除预存 test_config×3 红）。

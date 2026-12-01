@@ -48,8 +48,9 @@ def test_zero_tool_active_turn_persists_stop_reason(goal_store):
     assert "2/3 连空回合" in r2.prompt
     r3 = goals.after_turn(TID, _work_turn(tools=0), "")
     assert r3.kind == "none"
+    assert r3.blocked is True
     g = goals.goal_status(thread_id=TID)
-    assert g.status == goals.GOAL_ACTIVE
+    assert g.status == goals.GOAL_BLOCKED
     assert g.turns_used == 2
     assert g.last_stop_reason == "3 连空回合（零工具调用）"
     text = commands.goal_text(TID)
@@ -59,13 +60,17 @@ def test_zero_tool_active_turn_persists_stop_reason(goal_store):
 
 
 def test_active_broken_resume_restarts_chain(goal_store):
-    """缺陷2：active-broken 的 /goal resume → 重启文案；goal_kick_prompt 给出链重启手柄（#25：3 连空回合才断链）。"""
+    """缺陷2：断链的 /goal resume → 重启文案；goal_kick_prompt 给出链重启手柄。
+
+    #27：3 连空回合断链升级进 blocked（非终态），resume 自 blocked 重启并清计数。"""
     goals.goal_set(thread_id=TID, objective="修好 CI", max_turns=5)
     goals.after_turn(TID, _work_turn(tools=0), "干活")
     goals.after_turn(TID, _work_turn(tools=0), "")
     goals.after_turn(TID, _work_turn(tools=0), "")
+    assert goals.goal_status(thread_id=TID).status == goals.GOAL_BLOCKED
     out = commands.goal_command_text(TID, "/goal resume")
-    assert "重新开跑" in out
+    assert "目标已重启" in out
+    assert "阻断计数已清零" in out
     kick = commands.goal_kick_prompt(TID, "/goal resume")
     assert kick is not None
     assert kick.startswith("[目标续跑 3/5]")
@@ -106,19 +111,23 @@ def test_kick_none_variants(goal_store):
 
 
 def test_note_turn_clears_stop_reason(goal_store):
-    """续跑链活着 = last_stop_reason 作废：3 连空回合断链后，非空回合续跑一轮 goal_text 不再有「已停」（#25）。"""
+    """续跑链活着 = last_stop_reason 作废：Plan 模式 none 轮留痕「Plan 模式不续跑」（保持 active，不升级 blocked），
+
+    非 Plan 工作轮续跑后该原因被清、goal_text 不再有「已停」（#25/#27 触发源隔离：
+    仅 3 连空回合升级 blocked，其余 none 原因留痕-only）。"""
     goals.goal_set(thread_id=TID, objective="修好 CI", max_turns=5)
-    goals.after_turn(TID, _work_turn(tools=0), "干活")
-    goals.after_turn(TID, _work_turn(tools=0), "")
-    r3 = goals.after_turn(TID, _work_turn(tools=0), "")
-    assert r3.kind == "none"
-    assert goals.goal_status(thread_id=TID).last_stop_reason is not None
+    r1 = goals.after_turn(TID, _work_turn(tools=1), "干活", plan_mode=True)
+    assert r1.kind == "none"
+    g = goals.goal_status(thread_id=TID)
+    assert g.status == goals.GOAL_ACTIVE
+    assert g.last_stop_reason == "Plan 模式不续跑"
     res = goals.after_turn(TID, _work_turn(tools=1), "继续干活")
     assert res.kind == "continuation"
     g = goals.goal_status(thread_id=TID)
+    assert g.status == goals.GOAL_ACTIVE
     assert g.last_stop_reason is None
+    assert g.turns_used == 1
     assert "已停" not in commands.goal_text(TID)
-    assert g.turns_used == 3
 
 
 def test_old_json_without_last_stop_reason_key(goal_store):
