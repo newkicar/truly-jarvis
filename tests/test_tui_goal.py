@@ -11,8 +11,13 @@ from src.tui_turn import TurnPresenter
 from tests.test_tui import FakeAgent
 
 
-def _turn(ok=True, outcome="complete", tools=1):
-    return TurnOutcome(ok=ok, outcome=outcome, tool_calls_count=tools)
+def _turn(ok=True, outcome="complete", tools=1, termination_source=None):
+    return TurnOutcome(
+        ok=ok,
+        outcome=outcome,
+        tool_calls_count=tools,
+        termination_source=termination_source,
+    )
 
 
 @pytest.fixture
@@ -154,7 +159,7 @@ def test_continuation_queued_when_active_with_tools(monkeypatch, goal_store):
         ("cancel", "cancel", "act", "t-cx", lambda: None),
         ("abandon", "abandon", "act", "t-ab", lambda: None),
         ("plan", "complete", "plan", "t-pl", lambda: None),
-        ("pending", "complete", "act", "t-pd", lambda: None),
+        ("pending", "abandon", "act", "t-pd", lambda: None),
         ("complete", "complete", "act", "t-cp", lambda: None),
         ("paused", "complete", "act", "t-pa", lambda: None),
         ("sched", "complete", "act", "sched-x", lambda: None),
@@ -176,15 +181,21 @@ def test_no_continuation_matrix(monkeypatch, goal_store, prepare, outcome, mode,
     app = _StubApp(mode=mode, tid=tid)
     if prepare == "pending":
         # pending 分支不走 _run_turn：手动构造同一 presenter 实例并驱动 run()
-        # （_turn_incomplete_seen 标记与 finally 续跑判定必须落在同一实例）
+        # （on_turn_incomplete 回调与 finally 续跑判定必须落在同一实例）
+        # #47: 终止源路由——模拟 streaming 真实路径 outcome=abandon × interrupt-pending
+        # → no_stop_mark 待审批标记（goal 保持 active、不入队、turns_used 不涨）；
+        # _turn_incomplete_seen 仍驱动 HITL UI notify，不再作续跑门
         monkeypatch.setattr("src.tui_turn.get_current_worker", lambda: None)
         monkeypatch.setattr(
             "src.tui_turn.streaming.run_agent_turn",
-            lambda *a, **kw: _turn(outcome=outcome, tools=tools),
+            lambda *a, **kw: _turn(
+                ok=False, outcome="abandon", tools=tools, termination_source="interrupt-pending"
+            ),
         )
         p = TurnPresenter(app, user_input="任务", checkpoint_id=None)
         p.on_turn_incomplete()
         p.run()
+        assert goals.goal_status(thread_id=tid).pending_approval is True
     else:
         _run_turn(monkeypatch, app, "任务", _turn(outcome=outcome, tools=tools))
     assert app._queue.items.get(tid, []) == []

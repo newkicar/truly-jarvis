@@ -1613,6 +1613,9 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}{tokens_seg}：{goal.objective}"
     if goal.status == g.GOAL_COMPLETE and goal.audit_evidence:
         line += f"｜证据: {goal.audit_evidence}"
+    # #47: 待审批注记（源 B）——不指路 /goal resume（该线程下条消息自动续跑），与 last_stop_reason 互斥
+    if goal.status == g.GOAL_ACTIVE and getattr(goal, "pending_approval", False):
+        line += "｜待审批：该轮以审批未决收尾，该线程下条消息自动续跑"
     # #27: blocked 态同样带「已停」尾注（/goal status 状态行显示阻断原因 + resume 手柄）
     if goal.status in (g.GOAL_ACTIVE, g.GOAL_BLOCKED) and getattr(goal, "last_stop_reason", None):
         line += f"｜已停：{goal.last_stop_reason}（/goal resume 重启）"

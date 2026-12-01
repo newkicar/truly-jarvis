@@ -1560,6 +1560,33 @@ def test_goal_text_renders_token_budget_segment():
         assert "tokens " not in commands.goal_text("t3", p)
 
 
+def test_goal_text_pending_approval_note():
+    """#47: active + pending_approval → 状态行带「待审批」注记（不指路 /goal resume，与「已停」尾注互斥）。"""
+    from src import goals as g
+
+    with _goal_tmp("pend") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o")
+        g.goal_note_pending_approval(path=p, thread_id="t1")
+        line = commands.goal_text("t1", p)
+        assert "待审批：该轮以审批未决收尾，该线程下条消息自动续跑" in line
+        assert "已停" not in line
+        assert "/goal resume" not in line
+
+
+def test_goal_text_cancel_stop_reason():
+    """#47: cancel 断链痕 CANCEL_STOP_REASON → 「已停」尾注带用户取消文案 + /goal resume 重启手柄。"""
+    from src import goals as g
+
+    with _goal_tmp("cancel-reason") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o")
+        g.goal_note_stop_reason(path=p, thread_id="t1", reason=g.CANCEL_STOP_REASON)
+        line = commands.goal_text("t1", p)
+        assert g.CANCEL_STOP_REASON in line
+        assert "（/goal resume 重启）" in line
+
+
 def test_goal_dispatch_hook(monkeypatch):
     import src.goals as g_mod
 

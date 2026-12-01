@@ -322,7 +322,9 @@ class TurnPresenter:
                     turn,
                     self.user_input,
                     plan_mode=self.start_mode == "plan",
-                    pending_interrupt=self._turn_incomplete_seen,
+                    # #47: 悬挂审批轮按终止源路由（interrupt-pending → no_stop_mark 待审批标记）；
+                    # _turn_incomplete_seen 仍驱动 HITL UI notify（on_turn_incomplete），此处不再作续跑门
+                    pending_interrupt=(getattr(turn, "termination_source", None) == "interrupt-pending"),
                 )
                 if result.prompt:
                     self.app.call_from_thread(self.app._queue.push, turn_thread_id, result.prompt)
