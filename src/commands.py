@@ -1105,19 +1105,34 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
 def close_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     """/side close 回主线：关闭 = 删除（side 是临时问一嘴，关了就没了）。
 
-    非 side 调用 -> 拒绝；删除走 delete_session（第三参 = parent 主线 tid，
-    保证「删当前会话则新建」逻辑不误触发、不误删主线）。只读随成员移除解除；
+    side tid 调用 -> 删该 side、回 parent 主线（第三参 = parent，
+    保证「删当前会话则新建」逻辑不误触发、不误删主线）；
+    主线 tid 调用（#50 主线感知）-> 寻其登记的 side_child，有则删该 side 并
+    留在主线（返回 (文案, 主线 tid)），无则拒绝。只读随成员移除解除；
     主线 mode 键全程未被改动（side 隔离，对标 codex）。
     返回 (文案, parent_tid | None)。
     """
-    from src.permissions import side_close, side_parent
+    from src.permissions import side_child, side_close, side_parent
 
     parent = side_parent(state, thread_id)
     if parent is None:
-        return "当前不在 side 会话", None
+        # #50 主线感知：主线 tid 挂着 side 时 /side close = 删该 side 并留在主线
+        child = side_child(state, thread_id)
+        if child is None:
+            return "当前不在 side 会话", None
+        delete_session(agent, child, thread_id)
+        side_close(state, child)
+        return f"已删除 side 会话并返回主线 {thread_id}", thread_id
     delete_session(agent, thread_id, parent)
     side_close(state, thread_id)
     return f"已删除 side 会话并返回主线 {parent}", parent
+
+
+def is_side_command(text: str) -> bool:
+    """/side 族命令识别（#50 主 pane 防 adopt 守卫）：与 dispatch 同源
+    （parts = text.split()，cmd = parts[0]，大小写敏感）。"""
+    parts = text.split()
+    return bool(parts) and parts[0] == "/side"
 
 
 def side_parent_status(agent, parent_tid: str, state: dict) -> str:

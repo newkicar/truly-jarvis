@@ -1774,18 +1774,29 @@ async def test_session_sidebar_side_prefix():
 
 @pytest.mark.asyncio
 async def test_side_badge_session_switch_linkage():
-    """side-chat 工单02：切会话联动——切到 side 会话徽章显示，切回主线隐藏（同 yolo 联动先例）。"""
-    from src.permissions import side_open
+    """side-chat 工单02 + #50：徽章判据 = pane 显隐判据（主线有 side 开着即亮）。
+
+    #50 后主 pane 恒绑主线 tid（切会话不再把 side tid adopt 进主 pane），
+    旧语义「切回主线即隐藏」失效——改断言：side_open 后徽章亮（主/侧会话均亮），
+    side_close 后才灭（徽章与 50/50 右 pane 显隐同源）。"""
+    from src.permissions import side_close, side_open
 
     app = JarvisApp(None, FakeAgent(), {"default": "ask", "tools": {}})
     async with app.run_test() as pilot:
-        side_open(app.permission_state, "tside", "default")
         badge = pilot.app.query_one("#side_badge", Static)
-        assert not badge.has_class("-active")
+        assert not badge.has_class("-active")  # 无 side 登记
+        side_open(app.permission_state, "tside", "default")
+        app._update_sub_title()
+        await pilot.pause()
+        assert badge.has_class("-active")  # #50：主线有 side 开着即亮（pane 显隐同源）
         app._switch_session("tside")
         await pilot.pause()
         assert badge.has_class("-active")
         app._switch_session("default")
+        await pilot.pause()
+        assert badge.has_class("-active")  # #50：回到主线 side 仍开着 -> 保持亮
+        side_close(app.permission_state, "tside")
+        app._update_sub_title()
         await pilot.pause()
         assert not badge.has_class("-active")
 

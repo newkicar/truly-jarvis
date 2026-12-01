@@ -326,6 +326,53 @@ def test_close_side_rejects_non_side():
     assert "当前不在 side 会话" in text
 
 
+# ---------------------------------------------------------------- #50 主线感知
+
+
+def test_close_side_from_mainline_aware(monkeypatch):
+    """/side close 主线感知（#50）：主线 tid 挂着 side -> 删该 side 并留在主线。"""
+    agent = _SideAgent(_msgs())
+    state = _side_state()
+    calls = []
+
+    def _delete(a, target, current):
+        calls.append((target, current))
+        return f"已删除会话 {target}", None
+
+    monkeypatch.setattr(commands, "delete_session", _delete)
+    text, parent = commands.close_side(agent, "t-main", state)
+    assert calls == [("t-side", "t-main")]
+    assert parent == "t-main"
+    assert "已删除 side 会话并返回主线 t-main" in text
+    assert not side_active(state, "t-side")
+    assert side_parent(state, "t-side") is None
+
+
+def test_close_side_mainline_without_side_still_rejects(monkeypatch):
+    """主线 tid 无 side 登记 -> 维持原拒绝（无 side_child 可寻）。"""
+    agent = _SideAgent(_msgs())
+    calls = []
+
+    def _delete(a, target, current):
+        calls.append((target, current))
+        return f"已删除会话 {target}", None
+
+    monkeypatch.setattr(commands, "delete_session", _delete)
+    text, parent = commands.close_side(agent, "t-main", {})
+    assert parent is None
+    assert "当前不在 side 会话" in text
+    assert calls == []
+
+
+def test_is_side_command():
+    assert commands.is_side_command("/side")
+    assert commands.is_side_command("/side close")
+    assert commands.is_side_command("/side close --discard")
+    assert not commands.is_side_command("/sessions")
+    assert not commands.is_side_command("/SIDE")
+    assert not commands.is_side_command("")
+
+
 # ------------------------------------------------------------ status / helpers
 
 
