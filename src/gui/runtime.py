@@ -567,6 +567,13 @@ class GuiPresenter:
                 self.bridge.notify.emit(f"回合{'完成' if ok else '放弃/取消'}（{time.monotonic() - t0:.1f}s）", tid)
                 self.bridge.turn_done.emit(tid, bool(ok))
             except Exception as exc:  # noqa: BLE001 — worker 边界兜底，错误回主线程展示
+                # #27 触发源 1：回合 fatal error → goal 进 blocked（best-effort，块失败不掩盖原错误）
+                try:
+                    from src import goals as _goals
+
+                    _goals.goal_block(thread_id=tid, reason=f"回合致命错误（{type(exc).__name__}）")
+                except Exception:
+                    pass
                 b.turn_done.emit(tid, False)
                 b.notify.emit(streaming.format_agent_error(exc), tid)
             finally:

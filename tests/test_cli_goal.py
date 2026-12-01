@@ -99,7 +99,7 @@ def test_cli_empty_turns_two_continue_three_stop(goal_store):
     assert goals.goal_status(thread_id="tx").turns_used == 2
     assert m._cli_goal_step("tx", "原始任务", _turn(tools=0), None) is None
     g = goals.goal_status(thread_id="tx")
-    assert g.status == goals.GOAL_ACTIVE
+    assert g.status == goals.GOAL_BLOCKED
     assert g.turns_used == 2
     assert g.last_stop_reason == "3 连空回合（零工具调用）"
 

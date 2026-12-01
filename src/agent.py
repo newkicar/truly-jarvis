@@ -318,6 +318,38 @@ def harness_capabilities(config: Config) -> dict[str, bool]:
     }
 
 
+def _goal_execute_failure_watch():
+    """#27: DoomLoop on_streak 观测器 → goal 触发源 3（3 连同名同参 execute 失败阻断目标）。
+
+    返回传给 DoomLoopMiddleware(on_streak=) 的回调（仅主代理挂载；
+    子代理不挂 DoomLoop，其 execute 失败不计入 #27 范围）：
+    - 非 execute 工具签名 → 忽略（触发源 3 只认 execute）；
+    - 成功（failed=False）→ 清零该 thread×goal×签名 计数；
+    - 无 goal / goal 非 active → 忽略（计数不落盘，goal_id 换代自然失效）；
+    - 第 EXEC_FAILURE_TOLERANCE 次观测到的同名同参失败 → goal_block
+      （GoalError 吞没，观测 best-effort 不扰动工具链）。
+    """
+
+    def on_streak(signature: tuple[str, str], failed: bool, thread_id: str) -> None:
+        if str(signature[0]) != "execute":
+            return
+        from src import goals as g
+
+        tid = str(thread_id)
+        goal = g.goal_status(thread_id=tid)
+        if goal is None or goal.status != g.GOAL_ACTIVE:
+            return
+        sig_key = f"{signature[0]}|{signature[1]}"
+        count = g.note_execute_failure(tid, goal.goal_id, sig_key, failed)
+        if failed and count >= g.EXEC_FAILURE_TOLERANCE:
+            try:
+                g.goal_block(thread_id=tid, reason=g.EXEC_FAILURE_STOP_REASON)
+            except g.GoalError:
+                pass
+
+    return on_streak
+
+
 def build_agent(  # noqa: C901
     config: Config,
     model: BaseChatModel | None = None,
@@ -547,7 +579,7 @@ def build_agent(  # noqa: C901
     middleware.append(StagnationGuardMiddleware())
     # 无进展守卫（结果级：连续 3 次无新信息 -> 软引导 / 第 5 次硬熔断），实例有状态，不共享。
     middleware.append(NoProgressGuardMiddleware())
-    middleware.append(DoomLoopMiddleware())
+    middleware.append(DoomLoopMiddleware(on_streak=_goal_execute_failure_watch()))
     # #08: manual-only skill（disable-model-invocation）不进模型上下文；仅主代理挂 skills 中间件
     from src.jarvis_skills import JarvisSkillsMiddleware
 

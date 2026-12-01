@@ -264,6 +264,13 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
             )
         except Exception as exc:
             print(f"\n错误: {streaming.format_agent_error(exc)}\n")
+            # #27 触发源 1：回合 fatal error → goal 进 blocked（best-effort，块失败不掩盖原错误）
+            try:
+                from src import goals as _goals
+
+                _goals.goal_block(thread_id=thread_id, reason=f"回合致命错误（{type(exc).__name__}）")
+            except Exception:
+                pass
             break
         nxt = _cli_goal_step(thread_id, user_input, turn, permission_state)
         if nxt is None:

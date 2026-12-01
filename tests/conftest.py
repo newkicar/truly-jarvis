@@ -61,3 +61,7 @@ def _clear_empty_turn_counters():
     clear = getattr(_goals, "clear_empty_turns", None)
     if clear is not None:
         clear()
+    # #27: execute 失败计数（thread x goal x 签名）同属模块级内存 dict，一并清空防泄漏
+    clear2 = getattr(_goals, "clear_execute_failures", None)
+    if clear2 is not None:
+        clear2()
