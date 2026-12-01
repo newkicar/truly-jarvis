@@ -306,7 +306,7 @@ def side_child(state: dict, main_tid: str) -> str | None:
     return None
 
 
-def _current_turn_tid(state: dict) -> str:
+def current_turn_tid(state: dict) -> str:
     """工单 #4：当前回合真实 thread_id（门判定双真源收敛）。
 
     门读点（YOLO/proxy/side）优先取 thread-local——streaming.run_agent_turn
@@ -315,9 +315,17 @@ def _current_turn_tid(state: dict) -> str:
     的覆写（覆写会让门落到错误 tid，而 TUI 徽标按显示线程判 → 门/徽标分歧）。
     无 thread-local（GUI 未走 run_agent_turn、测试直调）→ 回落共享键 = 旧行为，
     不回归。jump_in_queue 不 import permissions，函数内惰性 import 无循环依赖。
+    #51 起公开：plan/act 门（plan_mode.PlanModeMiddleware 的 block/_prepare）
+    收敛到同一读法，不再直接消费共享键 state["thread_id"]。
     """
     from src.jump_in_queue import get_current_thread_id
     return str(get_current_thread_id() or state.get("thread_id") or "")
+
+
+def _current_turn_tid(state: dict) -> str:
+    """既有私有读法（工单 #4）：委托 current_turn_tid，旧调用点
+    （proxy_reviewer / 测试）保持可用。"""
+    return current_turn_tid(state)
 
 
 def _action_for_args(state: dict, tool: str, args: dict) -> str:
