@@ -156,6 +156,10 @@ class Config:
     # #18: 裁决层（proxy.review）完整配置 dict（缺键已由 resolve_proxy_review 补齐），
     # 注入共享 permission state 供 #19 LLM 裁决 middleware 消费；缺省 = PROXY_REVIEW_DEFAULTS 深拷贝
     proxy_review: dict = field(default_factory=dict)
+    # #52: 三档判定层用户规则（jarvis.json proxy.safe_rules / proxy.danger_rules，fnmatch 原样透传）
+    # 缺省 None = 仅用 #53 内置两表；非 None 原样传给 judge_command（_normalize_rules 归一）
+    proxy_safe_rules: object = None
+    proxy_danger_rules: object = None
     # #32: 上下文超限反应层（execution.auto_compact_on_overflow / auto_compact_max_attempts）
     # 主代理回合捕获 context_overflow 时自动 /compact 并重放用户输入；缺省开、单回合至多 1 次（0=关闭）
     execution_auto_compact_on_overflow: bool = True
@@ -457,6 +461,9 @@ def load_config(  # noqa: C901
     if not isinstance(proxy_cfg, dict):
         proxy_cfg = {}
     proxy_review = resolve_proxy_review(proxy_cfg.get("review"))
+    # #52: 三档判定用户规则（proxy.safe_rules / proxy.danger_rules，原样透传；缺键 = None = 仅内置表）
+    proxy_safe_rules = proxy_cfg.get("safe_rules")
+    proxy_danger_rules = proxy_cfg.get("danger_rules")
 
     cfg = Config(
         project_root=root,
@@ -487,6 +494,8 @@ def load_config(  # noqa: C901
         goals_token_budget=goals_token_budget,
         share_agent_skills=share_agent_skills,
         proxy_review=proxy_review,
+        proxy_safe_rules=proxy_safe_rules,
+        proxy_danger_rules=proxy_danger_rules,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
         execution_auto_compact_max_attempts=auto_compact_max_attempts,
     )

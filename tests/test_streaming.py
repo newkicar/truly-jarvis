@@ -827,8 +827,8 @@ def test_run_agent_turn_when_predicate_sees_thread_local_tid():
 
     assert ok.ok is True
     assert seen["tid"] == "t8"
-    assert seen["safe"] is False
-    assert seen["danger"] is True
+    assert seen["safe"] is False  # S 档：自动放行，不中断
+    assert seen["danger"] is False  # D 档（#52 三档）：自动拦截（deny 而非 ask），不中断
     assert get_current_thread_id() is None  # finally 成对清理
 
 # ---- #32: 上下文超限自动 /compact 反应层（run_agent_turn 公共接缝）----
