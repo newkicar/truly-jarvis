@@ -107,7 +107,7 @@ def test_gui_continuation_auto_second_turn(bridge, qapp, monkeypatch, goal_store
     assert calls[2].startswith("[目标续跑 2/5]")
     assert calls[3].startswith("[目标续跑 3/5]")
     g = goals.goal_status(thread_id=tid)
-    assert g.turns_used == 3 and g.status == goals.GOAL_ACTIVE
+    assert g.turns_used == 3 and g.status == goals.GOAL_BLOCKED
 
 
 # ---------- ② 预算收尾轮：入队后跑完 → 后置 budget_limited 终态 ----------
@@ -175,7 +175,7 @@ def test_gui_zero_tools_three_stop(bridge, qapp, monkeypatch, goal_store):
     assert p.start_turn(tid, "原始任务") == "started"
     assert wait_until(lambda: len(calls) == 3 and not p.gate.is_running(tid))
     g = goals.goal_status(thread_id=tid)
-    assert g.turns_used == 2 and g.status == goals.GOAL_ACTIVE
+    assert g.turns_used == 2 and g.status == goals.GOAL_BLOCKED
     assert g.last_stop_reason == "3 连空回合（零工具调用）"
 
 

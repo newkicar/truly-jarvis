@@ -1,4 +1,5 @@
 """执行韧性层测试：错误分类、退避重试、步数软着陆、doom-loop 防御、工具异常兜底。"""
+import json
 from unittest.mock import patch
 
 import pytest
@@ -337,6 +338,83 @@ def test_doom_loop_success_clears_hard_break():
     # 锁定的签名持续被拒
     out_again = mw.wrap_tool_call(req, ok_handler)
     assert "harness 拒绝执行" in out_again.content
+
+
+# ---------------------------------------------------------------- #27 on_streak 观测
+
+def test_doom_loop_on_streak_observed_events():
+    """#27: on_streak 只在观测路径发事件——熔断线下失败逐次外发；第 5 次预检硬熔断不外发；成功发清零事件。"""
+    events = []
+    mw = resilience.DoomLoopMiddleware(
+        threshold=3, hard_limit=5,
+        on_streak=lambda sig, failed, tid: events.append((sig, failed, tid)),
+    )
+
+    def failing(req):
+        return ToolMessage(content="boom\n[Command failed with exit code 1]", name="execute", tool_call_id="c1")
+
+    req = _tool_request("execute", {"command": "stuck"})
+    sig = ("execute", json.dumps({"command": "stuck"}, sort_keys=True))
+    for _ in range(4):
+        out = mw.wrap_tool_call(req, failing)
+        assert out.content.startswith("boom")
+    assert events == [(sig, True, "default")] * 4
+    out5 = mw.wrap_tool_call(req, failing)
+    assert out5.status == "error" and "harness 拒绝执行" in out5.content
+    assert len(events) == 4, "预检硬熔断路径不发事件"
+
+    def ok(req):
+        return ToolMessage(content="ok\n[Command succeeded with exit code 0]", name="execute", tool_call_id="c1")
+
+    out_ok = mw.wrap_tool_call(_tool_request("execute", {"command": "fresh"}), ok)
+    assert out_ok.content.startswith("ok")
+    assert events[-1] == (("execute", json.dumps({"command": "fresh"}, sort_keys=True)), False, "default")
+
+
+def test_doom_loop_on_streak_emits_for_any_tool():
+    """#27: 中间件不按工具名过滤——grep 3 连失败（status=error）也发 3 事件；execute 过滤是 goal 层职责。"""
+    events = []
+    mw = resilience.DoomLoopMiddleware(on_streak=lambda sig, failed, tid: events.append((sig, failed, tid)))
+
+    def failing(req):
+        return ToolMessage(content="no matches", name="grep", tool_call_id="c1", status="error")
+
+    req = _tool_request("grep", {"pattern": "x"})
+    for _ in range(3):
+        mw.wrap_tool_call(req, failing)
+    assert len(events) == 3
+    assert all(failed is True for _, failed, _ in events)
+    assert events[0][0] == ("grep", json.dumps({"pattern": "x"}, sort_keys=True))
+
+
+def test_doom_loop_on_streak_callback_exception_swallowed():
+    """#27: on_streak 回调异常吞没（best-effort 观测）——工具链结果原样返回，不逃逸。"""
+    def boom(sig, failed, tid):
+        raise RuntimeError("观测崩了")
+
+    mw = resilience.DoomLoopMiddleware(threshold=3, on_streak=boom)
+
+    def failing(req):
+        return ToolMessage(content="fail", name="execute", tool_call_id="c1", status="error")
+
+    out = mw.wrap_tool_call(_tool_request("execute", {"command": "x"}), failing)
+    assert out.content == "fail"
+
+
+def test_doom_loop_on_streak_thread_scope_from_state():
+    """#27: tid 取自 request.state.configurable.thread_id（对象属性形态）——按归属线程外发。"""
+    events = []
+    mw = resilience.DoomLoopMiddleware(on_streak=lambda sig, failed, tid: events.append((sig, failed, tid)))
+
+    class _Req:
+        tool_call = {"id": "c1", "name": "execute", "args": {"command": "x"}}
+        state = {"configurable": {"thread_id": "tx-1"}}
+
+    def failing(req):
+        return ToolMessage(content="fail", name="execute", tool_call_id="c1", status="error")
+
+    mw.wrap_tool_call(_Req(), failing)
+    assert events and events[0][2] == "tx-1"
 
 
 # ---------------------------------------------------------------- run_agent_turn 重试集成

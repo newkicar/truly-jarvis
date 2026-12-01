@@ -3,7 +3,7 @@
 设计对标（spec Further Notes 锁定）：codex-rs goals/continuation.md + budget_limit.md。
 - 存储：~/.jarvis/goals.json（JARVIS_HOME 可覆盖），顶层 dict 按 thread_id 键，
   原子写（同目录 tmp + rename）；缺文件 / 损坏 / 非 dict → warning + 空 dict（不崩）。
-- 状态机：active / paused / budget_limited / complete（后两者为终态）；
+- 状态机：active / paused / budget_limited / complete / blocked（#27 新增 blocked，非终态，/goal resume 重启并清触发计数；budget_limited / complete 为终态）；
   每会话一个目标（goal_set 遇在途目标拒写）；complete 唯一写路径 = goal_complete。
 - goal_id 乐观版本：每次 set 新建记录 id+1；写操作可携带 expected_goal_id
   （= 调用方所知"磁盘上现存记录的 goal_id"，认为无记录时传 0），不匹配 →
@@ -35,6 +35,7 @@ GOAL_ACTIVE = "active"
 GOAL_PAUSED = "paused"
 GOAL_BUDGET_LIMITED = "budget_limited"
 GOAL_COMPLETE = "complete"
+GOAL_BLOCKED = "blocked"
 TERMINAL_STATUSES = frozenset({GOAL_BUDGET_LIMITED, GOAL_COMPLETE})
 
 # #goal 05: 状态中文标签（CLI/TUI/GUI 共用；TUI 徽章与命令文案同源，
@@ -44,6 +45,7 @@ GOAL_STATUS_CN = {
     GOAL_PAUSED: "已暂停",
     GOAL_COMPLETE: "已完成",
     GOAL_BUDGET_LIMITED: "回合预算耗尽",
+    GOAL_BLOCKED: "已阻断",
 }
 DEFAULT_GOAL_MAX_TURNS = 200
 
@@ -98,6 +100,44 @@ def clear_empty_turns(thread_id: str | None = None) -> None:
 def empty_turn_nudge(count: int) -> str:
     """前 2 空回合续跑提示尾注（精确文案，测试断言依赖字面量）。"""
     return f"{int(count)}/{EMPTY_TURN_TOLERANCE} 连空回合。请继续推进目标。"
+
+
+# #27: 3 连 execute 失败（同名同参）阻断目标（blocked 态非终态，
+# 计数仅内存 NoProgressGuard 同款作用域：thread_id × goal_id × 签名）。
+EXEC_FAILURE_TOLERANCE = 3
+EXEC_FAILURE_STOP_REASON = f"{EXEC_FAILURE_TOLERANCE} 连 execute 失败（同名同参）"
+_EXEC_FAILURE_STREAKS: dict[str, dict[int, dict[str, int]]] = {}
+
+
+def note_execute_failure(thread_id: str, goal_id, signature: str, failed: bool) -> int:
+    """工具调用后更新该 thread×goal×签名 的 execute 失败连击（仅内存，#27）。
+
+    - goal_id 为 None → 返回 0 不写
+    - 成功（failed=False）→ 清零该签名
+    - 失败（failed=True）→ +1
+    返回变更后的计数。
+    """
+    if goal_id is None:
+        return 0
+    by_goal = _EXEC_FAILURE_STREAKS.setdefault(str(thread_id), {})
+    by_sig = by_goal.setdefault(goal_id, {})
+    by_sig[signature] = 0 if not failed else by_sig.get(signature, 0) + 1
+    return by_sig[signature]
+
+
+def execute_failure_count(thread_id: str, goal_id=None, signature: str = "") -> int:
+    """只读当前 execute 失败连击；goal_id 为 None 或 signature 为空 → 0。"""
+    if goal_id is None or not signature:
+        return 0
+    return _EXEC_FAILURE_STREAKS.get(str(thread_id), {}).get(goal_id, {}).get(signature, 0)
+
+
+def clear_execute_failures(thread_id: str | None = None) -> None:
+    """清 execute 失败计数：thread_id=None 全清；否则仅清该线程。用于 /goal resume 重启清零与测试清理。"""
+    if thread_id is None:
+        _EXEC_FAILURE_STREAKS.clear()
+    else:
+        _EXEC_FAILURE_STREAKS.pop(str(thread_id), None)
 
 
 def goal_input_label(text: str | None) -> str | None:
@@ -285,8 +325,8 @@ def goal_set(  # noqa: C901
 ) -> Goal:
     """为该线程创建/新建目标（在途目标不可覆盖，一会话一目标）。
 
-    - 已有记录 status 非终态（动态引用 TERMINAL_STATUSES，active/paused；#27 未来 blocked
-      等状态自动落入拒绝分支，#34）→ GoalExistsError
+    - 已有记录 status 非终态（动态引用 TERMINAL_STATUSES，active/paused/blocked；
+      未知状态护栏自动落入拒绝分支，#34）→ GoalExistsError
     - 已有记录 status ∈ 终态 → TerminalGoalError（须 /goal clear 后重建）
     - goal_id = 旧记录 goal_id + 1（无记录 = 1；clear 后 int 墓碑保持序列，下一次 = 最后 goal_id + 1）；
       expected_goal_id 为"调用方所知现存记录 goal_id"（认为无记录传 0），
@@ -315,7 +355,7 @@ def goal_set(  # noqa: C901
         status = str(prev.get("status", GOAL_ACTIVE))
         _check_version(prev, expected_goal_id)
         if status not in TERMINAL_STATUSES:
-            # #34: 非终态动态引用（含 #27 未来 blocked、未知状态护栏）→ 拒覆盖，
+            # #34: 非终态动态引用（含 #27 blocked、未知状态护栏）→ 拒覆盖，
             # 交 commands.goal_command_text 弹窗确认路由 /goal edit 同 seam（#29）
             raise GoalExistsError(
                 "该会话已有在途目标（status=" + status + "），一会话一目标；/goal edit 变更目标，或先 /goal clear 再新建"
@@ -395,15 +435,47 @@ def goal_edit(
 
 
 def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id: int | None = None) -> Goal:
-    """paused → active；已 active 显式报错；终态 → TerminalGoalError；无记录 → NoGoalError。"""
+    """paused/blocked → active（#27：blocked 亦可重启，清触发计数 + 断链留痕）；
+
+    已 active 显式报错；终态 → TerminalGoalError；无记录 → NoGoalError。
+    重启成功时同一次原子写内 pop last_stop_reason 并清空回合计数 / execute 失败连击，
+    自动续跑链全量重启。
+    """
     goals, rec, target = _require_record(path, thread_id)
     status = str(rec.get("status", GOAL_ACTIVE))
     _check_version(rec, expected_goal_id)
     if status in TERMINAL_STATUSES:
         raise TerminalGoalError("goal 已终态（" + status + "），不可恢复；/goal clear 后重建")
-    if status != GOAL_PAUSED:
+    if status not in (GOAL_PAUSED, GOAL_BLOCKED):
         raise GoalError("goal 已 active，无需 resume")
+    rec.pop("last_stop_reason", None)
+    clear_empty_turns(thread_id)
+    clear_execute_failures(thread_id)
     rec["status"] = GOAL_ACTIVE
+    goals[thread_id] = rec
+    _atomic_write(target, goals)
+    return Goal.from_dict(rec, thread_id)
+
+
+def goal_block(path: Path | None = None, thread_id: str = "", reason: str = "") -> Goal:
+    """active → blocked（#27，非终态；/goal resume 重启并清触发计数）。
+
+    三个触发源：回合 fatal error / 3 连空回合 / 3 连 execute 失败（同名同参）。
+    reason strip 后为空 → GoalError；终态 → TerminalGoalError；
+    非 active（paused/blocked）→ GoalError（指路 resume/clear）；无记录 → NoGoalError。
+    status + last_stop_reason 一次原子写。
+    """
+    reason = str(reason).strip()
+    if not reason:
+        raise GoalError("block reason 为空，不阻断")
+    goals, rec, target = _require_record(path, thread_id)
+    status = str(rec.get("status", GOAL_ACTIVE))
+    if status in TERMINAL_STATUSES:
+        raise TerminalGoalError("goal 已终态（" + status + "），不可阻断；/goal clear 后重建")
+    if status != GOAL_ACTIVE:
+        raise GoalError("goal 非 active（status=" + status + "），无需阻断（/goal resume 重启或 /goal clear）")
+    rec["status"] = GOAL_BLOCKED
+    rec["last_stop_reason"] = reason
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
@@ -697,11 +769,14 @@ class AfterTurnResult:
       其余 None（active=False = 运行环境已收尾：不记账、不出 prompt；预算标记不受其门控）
     - budget_marked: 本轮输入带 [目标预算耗尽] 前缀且 goal_mark_budget_exhausted
       成功置终态（无记录 / 终态等 GoalError 吞没后保持 False）
+    - blocked: #27 本轮 3 连空回合触发源把 goal 升级进 blocked 态成功（True；
+      前端据此 notify；存储 GoalError 吞没后保持 False）
     """
 
     kind: str
     prompt: str | None = None
     budget_marked: bool = False
+    blocked: bool = False
 
 
 def after_turn(  # noqa: C901
@@ -780,7 +855,10 @@ def after_turn(  # noqa: C901
     if budget_marked and decision.kind == "budget" and goal_tokens_exhausted(goal):
         prompt = None
     # diagnosing-bugs /goal 修复：active 但本轮断链（kind=none、非存储/终态类）→ 留痕
-    # （goal_text 带「已停」尾注 + /goal resume 重启手柄读此字段）；存储异常吞没（展示层 best-effort）
+    # （goal_text 带「已停」尾注 + /goal resume 重启手柄读此字段）；存储异常吞没（展示层 best-effort）。
+    # #27：触发源「3 连空回合」升级进 blocked 态（非终态，/goal resume 重启并清计数）；
+    # 其余 none reason（Plan 模式 / 悬挂 HITL / 定时任务线程等）保持留痕-only 不升级。
+    blocked = False
     if (
         decision.kind == "none"
         and active
@@ -789,8 +867,20 @@ def after_turn(  # noqa: C901
         and not goal_turns_exhausted(goal)
         and decision.reason
     ):
-        try:
-            goal_note_stop_reason(thread_id=thread_id, reason=decision.reason)
-        except GoalError:
-            pass
-    return AfterTurnResult(kind=decision.kind, prompt=prompt, budget_marked=budget_marked)
+        if decision.reason == EMPTY_TURN_STOP_REASON:
+            try:
+                goal_block(thread_id=thread_id, reason=decision.reason)
+                blocked = True
+            except GoalError:
+                pass
+        else:
+            try:
+                goal_note_stop_reason(thread_id=thread_id, reason=decision.reason)
+            except GoalError:
+                pass
+    return AfterTurnResult(
+        kind=decision.kind,
+        prompt=prompt,
+        budget_marked=budget_marked,
+        blocked=blocked,
+    )
