@@ -64,6 +64,9 @@ _GOAL_CHANGE_PREFIX = "[目标变更] "
 # 计数仅内存（NoProgressGuard 同款作用域，不落盘）：thread_id × goal_id。
 EMPTY_TURN_TOLERANCE = 3
 EMPTY_TURN_STOP_REASON = f"{EMPTY_TURN_TOLERANCE} 连空回合（零工具调用）"
+# #47: 状态行 3 分支断链文案（源 B 分支经 no_stop_mark 走 pending_approval 标记，不写 last_stop_reason）
+CANCEL_STOP_REASON = "用户取消本轮（Esc），链断开"
+INTERRUPT_PENDING_STOP_REASON = "待审批：该轮以审批未决收尾，该线程下条消息自动续跑"
 _EMPTY_TURN_COUNTS: dict[str, dict[int, int]] = {}
 
 
@@ -206,6 +209,9 @@ class Goal:
     last_stop_reason: str | None = None
     token_budget: int | None = None
     tokens_used: int = 0
+    # #47: 待审批标记（源 B：轮以悬挂 HITL 审批收尾且放弃——被拒/未响应；goal 保持 active，
+    # 状态行带「待审批」尾注，该线程下条用户消息自动续跑；true 时落盘，false 不写键）
+    pending_approval: bool = False
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -225,6 +231,8 @@ class Goal:
         d["tokens_used"] = self.tokens_used
         if self.token_budget is not None:
             d["token_budget"] = self.token_budget
+        if self.pending_approval:
+            d["pending_approval"] = True
         return d
 
     @classmethod
@@ -243,6 +251,7 @@ class Goal:
             if d.get("token_budget") is not None
             else None,
             tokens_used=_as_int(d.get("tokens_used", 0), 0),
+            pending_approval=bool(d.get("pending_approval", False)),
         )
 
 
@@ -449,6 +458,7 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
     if status not in (GOAL_PAUSED, GOAL_BLOCKED):
         raise GoalError("goal 已 active，无需 resume")
     rec.pop("last_stop_reason", None)
+    rec.pop("pending_approval", None)  # #47
     clear_empty_turns(thread_id)
     clear_execute_failures(thread_id)
     rec["status"] = GOAL_ACTIVE
@@ -476,6 +486,7 @@ def goal_block(path: Path | None = None, thread_id: str = "", reason: str = "") 
         raise GoalError("goal 非 active（status=" + status + "），无需阻断（/goal resume 重启或 /goal clear）")
     rec["status"] = GOAL_BLOCKED
     rec["last_stop_reason"] = reason
+    rec.pop("pending_approval", None)  # #47
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
@@ -548,6 +559,7 @@ def goal_note_turn(path: Path | None = None, thread_id: str = "") -> Goal:
     m = _as_int(rec.get("max_turns", DEFAULT_GOAL_MAX_TURNS), DEFAULT_GOAL_MAX_TURNS)
     rec["turns_used"] = _as_int(rec.get("turns_used", 0), 0) + 1 if m == 0 else min(_as_int(rec.get("turns_used", 0), 0) + 1, m)
     rec.pop("last_stop_reason", None)
+    rec.pop("pending_approval", None)  # #47: 续跑链活着 = 待审批注记同样作废
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
@@ -569,6 +581,29 @@ def goal_note_stop_reason(path: Path | None = None, thread_id: str = "", reason:
     if status != GOAL_ACTIVE:
         raise GoalError("goal 非 active（status=" + status + "），无需记录停止原因")
     rec["last_stop_reason"] = reason
+    rec.pop("pending_approval", None)  # #47: 新断链痕取代待审批注记（两标记互斥）
+    goals[thread_id] = rec
+    _atomic_write(target, goals)
+    return Goal.from_dict(rec, thread_id)
+
+
+def goal_note_pending_approval(path: Path | None = None, thread_id: str = "") -> Goal:
+    """#47: 待审批标记（源 B：轮以悬挂 HITL 审批收尾且放弃——被拒/未响应）：pending_approval=True。
+
+    纯追加字段，不改 status/turns_used，也不写 last_stop_reason（goal 保持 active、不算失败）；
+    commands.goal_text 读此字段显示「待审批」尾注，续跑触发器 = 该线程下一条用户消息
+    （不做立即自动重发，防同 gated 调用被拒死循环；continuation_decision 的
+    outcome=abandon × src=interrupt-pending 路由不写断链痕，故自动续跑链不受此门影响）。
+    无记录 → NoGoalError；终态 → TerminalGoalError；非 active → 显式 GoalError（与 goal_note_stop_reason 同门）。
+    """
+    goals, rec, target = _require_record(path, thread_id)
+    status = str(rec.get("status", GOAL_ACTIVE))
+    if status in TERMINAL_STATUSES:
+        raise TerminalGoalError("goal 已终态（" + status + "），不再记录待审批")
+    if status != GOAL_ACTIVE:
+        raise GoalError("goal 非 active（status=" + status + "），无需记录待审批")
+    rec["pending_approval"] = True
+    rec.pop("last_stop_reason", None)  # #47: 待审批注记取代旧断链痕（两标记互斥）
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
@@ -619,6 +654,8 @@ class ContinuationDecision:
     prompt: str | None = None
     reason: str | None = None
     new_turns_used: int | None = None
+    # #47: 断链不写 last_stop_reason 失败痕（源 B 待审批改走 goal_note_pending_approval）
+    no_stop_mark: bool = False
 
 
 def goal_turns_exhausted(goal: Goal | None) -> bool:
@@ -642,12 +679,13 @@ def goal_max_turns_label(max_turns: int) -> str:
     return "∞" if int(max_turns) == 0 else str(max_turns)
 
 
-def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
+def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:  # noqa: C901
     """该回合结束后是否自动续跑（全满足才续）：
 
     goal 非 None 且 status==active 且 turns_used<max_turns（max_turns=0 不限恒过）且
     tokens_used<token_budget（token_budget=0/None 不限恒过，#24）且
-    outcome ∉ (cancel, abandon) 且 空回合容忍未满（3 连空回合才断链，#25）且
+    不断链：outcome=cancel 断链；outcome=abandon 仅 termination_source≠step-cap（#47 源 B 待审批/旧式轮）时断链，
+    步数封顶落到后续各门 且 空回合容忍未满（3 连空回合才断链，#25）且
     非 Plan 模式 且 无悬挂 HITL interrupt 且 非 sched-* 线程。
     turn 鸭子类型（.outcome/.tool_calls_count）；ctx 约定见模块 docstring。
     """
@@ -659,8 +697,13 @@ def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:
         return False
     if goal_tokens_exhausted(goal):
         return False
-    if getattr(turn, "outcome", None) in ("cancel", "abandon"):
+    src = getattr(turn, "termination_source", None)
+    if getattr(turn, "outcome", None) == "cancel":
         return False
+    if getattr(turn, "outcome", None) == "abandon":
+        # #47: 仅源 A（step-cap）落到后续各门；源 B（interrupt-pending）/ 旧式轮不断链
+        if src != "step-cap":
+            return False
     ctx = ctx or {}
     if ctx.get("plan_mode"):
         return False
@@ -686,8 +729,17 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
         return ContinuationDecision("none", reason="goal 非 active（status=" + goal.status + "）")
     if goal_turns_exhausted(goal):
         return ContinuationDecision("none", reason="预算已耗尽")
-    if getattr(turn, "outcome", None) in ("cancel", "abandon"):
-        return ContinuationDecision("none", reason="该轮 outcome=" + str(getattr(turn, "outcome", None)))
+    # #47: 断链条件按「轮终止源」分流（源 A 步数封顶 / 源 B 悬挂审批 / Esc 取消）
+    src = getattr(turn, "termination_source", None)
+    if getattr(turn, "outcome", None) == "cancel":
+        return ContinuationDecision("none", reason=CANCEL_STOP_REASON)
+    if getattr(turn, "outcome", None) == "abandon":
+        if src == "interrupt-pending":
+            return ContinuationDecision("none", reason=INTERRUPT_PENDING_STOP_REASON, no_stop_mark=True)
+        if src != "step-cap":
+            # 无终止源信息的旧式鸭子轮保持旧语义（记断链痕 + 不记账）
+            return ContinuationDecision("none", reason="该轮 outcome=abandon")
+        # 源 A（step-cap）落到下方各门：plan_mode / 悬挂 interrupt / sched / 空回合 / 预算
     if ctx.get("plan_mode"):
         return ContinuationDecision("none", reason="Plan 模式不续跑")
     if ctx.get("pending_interrupt"):
@@ -771,6 +823,9 @@ class AfterTurnResult:
       成功置终态（无记录 / 终态等 GoalError 吞没后保持 False）
     - blocked: #27 本轮 3 连空回合触发源把 goal 升级进 blocked 态成功（True；
       前端据此 notify；存储 GoalError 吞没后保持 False）
+    - #47 no_stop_mark 路由：kind=none 且 no_stop_mark=True（源 B 待审批）走
+      goal_note_pending_approval，goal 保持 active 且带 pending_approval 标记（不写
+      last_stop_reason）；blocked=True 仅由 3 连空回合触发源产生
     """
 
     kind: str
@@ -795,9 +850,15 @@ def after_turn(  # noqa: C901
        thread_id / plan_mode / pending_interrupt / empty_turn_count（#25 内存计数），前端不再手拼 ctx）
     2. kind ∈ {continuation, budget} 且 active=True → goal_note_turn 记账
        （GoalError 吞没：存储异常时仍出 prompt，续跑链不断）
+    2b. #47: 空回合计数口径——cancel / 源 B 待审批 / 旧式 abandon 轮不动计数；
+       源 A 步数封顶（outcome=abandon × termination_source=step-cap）做了实际工作，走
+       note_turn_activity 可清零/累计
     3. user_input 以 [目标预算耗尽] 开头 → goal_mark_budget_exhausted 后置终态
        （独立于 kind 门与 active 门；GoalError 吞没——NoGoalError/TerminalGoalError
        同为 GoalError 子类）
+    4. #47: 断链留痕分流——kind=none 且 no_stop_mark=True（源 B 待审批）→
+       goal_note_pending_approval（pending_approval 标记，不写 last_stop_reason）；
+       其余断链 → goal_note_stop_reason；3 连空回合触发源升级 blocked（goal_block）
     入队 / 打印 / 重投等队列语义留在调用方适配器，本函数不碰队列。
     """
     goal = goal_status(thread_id=thread_id)
@@ -805,7 +866,12 @@ def after_turn(  # noqa: C901
     # 其余轮有任一工具调用清零 / 零调用 +1；随 ctx 传入 continuation_decision
     if goal is None:
         empty_count = 0
-    elif getattr(turn, "outcome", None) in ("cancel", "abandon"):
+    elif getattr(turn, "outcome", None) == "cancel" or (
+        getattr(turn, "outcome", None) == "abandon"
+        and getattr(turn, "termination_source", None) in (None, "interrupt-pending")
+    ):
+        # #47: cancel / 旧式 abandon / 源 B 待审批轮不动空回合计数；源 A（step-cap）轮做了实际工作 →
+        # note_turn_activity（有工具调用可清零 / 累加空回合计数）
         empty_count = empty_turn_count(thread_id, goal.goal_id)
     else:
         empty_count = note_turn_activity(
@@ -871,6 +937,12 @@ def after_turn(  # noqa: C901
             try:
                 goal_block(thread_id=thread_id, reason=decision.reason)
                 blocked = True
+            except GoalError:
+                pass
+        elif decision.no_stop_mark:
+            # #47: 源 B 待审批——不记 last_stop_reason 失败痕，改 pending_approval 标记
+            try:
+                goal_note_pending_approval(thread_id=thread_id)
             except GoalError:
                 pass
         else:

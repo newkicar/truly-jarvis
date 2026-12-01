@@ -32,12 +32,18 @@ def _tmp_dir(name="goals"):
 
 
 class _Turn:
-    """should_continue 的鸭子类型 turn（.outcome/.tool_calls_count/.last_usage）。"""
+    """should_continue 的鸭子类型 turn（.outcome/.tool_calls_count/.last_usage/.termination_source #47）。"""
 
-    def __init__(self, outcome="ok", tool_calls_count=1, last_usage=None):
+    def __init__(self, outcome="ok", tool_calls_count=1, last_usage=None, termination_source=None):
         self.outcome = outcome
         self.tool_calls_count = tool_calls_count
         self.last_usage = last_usage
+        self.termination_source = termination_source
+
+
+def _ts(outcome, src, tools=1):
+    """#47: 带轮终止源的鸭子 turn（src ∈ step-cap / interrupt-pending / user-cancel / None）。"""
+    return _Turn(outcome=outcome, tool_calls_count=tools, termination_source=src)
 
 
 CTX = {"thread_id": "t1", "plan_mode": False, "pending_interrupt": False, "empty_turn_count": 0}
@@ -1112,3 +1118,183 @@ def test_after_turn_trigger_isolation_and_blocked_flag(goal_dir, _home):
     assert a3.kind == "none" and a3.blocked is True
     st = g.goal_status(path=goal_dir, thread_id="t1")
     assert st.status == g.GOAL_BLOCKED and st.turns_used == 4
+
+# ---------------------------------------------------------------- #47 断链分流
+@pytest.mark.parametrize(
+    "outcome,src,tools,ctx_overrides,expected",
+    [
+        ("ok", None, 3, {}, ("continuation", None, False)),
+        ("cancel", None, 0, {}, ("none", g.CANCEL_STOP_REASON, False)),
+        ("cancel", "user-cancel", 0, {}, ("none", g.CANCEL_STOP_REASON, False)),
+        ("abandon", "step-cap", 1, {}, ("continuation", None, False)),
+        ("abandon", "step-cap", 1, {"plan_mode": True}, ("none", "Plan 模式不续跑", False)),
+        ("abandon", "step-cap", 1, {"pending_interrupt": True}, ("none", "存在悬挂 HITL interrupt", False)),
+        ("abandon", "step-cap", 1, {"thread_id": "sched-x"}, ("none", "定时任务线程不续跑", False)),
+        ("abandon", "step-cap", 0, {"empty_turn_count": 3}, ("none", g.EMPTY_TURN_STOP_REASON, False)),
+        ("abandon", "interrupt-pending", 1, {}, ("none", g.INTERRUPT_PENDING_STOP_REASON, True)),
+        ("abandon", "interrupt-pending", 1, {"pending_interrupt": True}, ("none", g.INTERRUPT_PENDING_STOP_REASON, True)),
+        ("abandon", None, 1, {}, ("none", "该轮 outcome=abandon", False)),
+    ],
+)
+def test_continuation_decision_termination_source_truth_table(outcome, src, tools, ctx_overrides, expected):
+    """#47: continuation_decision 真值表（outcome × 轮终止源 × 各门）——源 A 落各门 / 源 B 走 no_stop_mark / cancel 断链。"""
+    goal = g.Goal("t47", 1, "o", g.GOAL_ACTIVE, 1, 5)
+    ctx = dict(CTX)
+    ctx.update(ctx_overrides)
+    d = g.continuation_decision(goal, _ts(outcome, src, tools), ctx)
+    kind, reason, no_stop_mark = expected
+    assert d.kind == kind, f"kind={d.kind} 期望 {kind}（{outcome} × {src}）"
+    if kind == "none":
+        assert d.reason == reason
+    assert d.no_stop_mark is no_stop_mark
+
+
+def test_continuation_decision_step_cap_budget_row():
+    """#47: 源 A 步数封顶 + 预算耗尽（4/5）→ kind=budget（收尾交接轮），不断链。"""
+    goal = g.Goal("t47", 1, "o", g.GOAL_ACTIVE, 4, 5)
+    d = g.continuation_decision(goal, _ts("abandon", "step-cap"), dict(CTX))
+    assert d.kind == "budget"
+    assert d.prompt.startswith("[目标预算耗尽 5/5]")
+    assert d.new_turns_used == 5
+
+
+@pytest.mark.parametrize(
+    "outcome,src,tools,ctx_overrides,expected",
+    [
+        ("abandon", "step-cap", 1, {}, True),
+        ("abandon", "step-cap", 0, {}, True),
+        ("abandon", "interrupt-pending", 1, {}, False),
+        ("abandon", None, 1, {}, False),
+        ("cancel", "user-cancel", 0, {}, False),
+        ("abandon", "step-cap", 1, {"plan_mode": True}, False),
+    ],
+)
+def test_should_continue_routing_by_termination_source(outcome, src, tools, ctx_overrides, expected):
+    """#47: should_continue 路由——仅源 A（step-cap）落各门（tools=0 且无空回合计数亦续）；源 B / 旧式 / cancel 断链。"""
+    goal = g.Goal("t47", 1, "o", g.GOAL_ACTIVE, 1, 5)
+    ctx = dict(CTX)
+    ctx.update(ctx_overrides)
+    assert g.should_continue(goal, _ts(outcome, src, tools), ctx) is expected
+
+
+def test_after_turn_step_cap_notes_and_continues(_home):
+    """#47 t47a: 源 A 步数封顶轮记账（turns_used+1）+ 自动续跑，不断链不写断链痕。"""
+    g.goal_set(thread_id="t47a", objective="o", max_turns=5)
+    r = g.after_turn("t47a", _ts("abandon", "step-cap", tools=3), "干活")
+    st = g.goal_status(thread_id="t47a")
+    assert r.kind == "continuation"
+    assert st.turns_used == 1
+    assert st.last_stop_reason is None
+    assert r.prompt.startswith("[目标续跑 1/5]")
+
+
+def test_after_turn_step_cap_empty_turns_three_strike_blocked(_home):
+    """#47 t47b: 源 A 轮零工具调用（空回合口径生效）→ 前 2 连软引导，第 3 连升级 blocked（#25/#27 既有触发源）。"""
+    g.goal_set(thread_id="t47b", objective="o", max_turns=5)
+    r1 = g.after_turn("t47b", _ts("abandon", "step-cap", tools=0), "干活")
+    assert r1.kind == "continuation" and "1/3 连空回合" in r1.prompt
+    r2 = g.after_turn("t47b", _ts("abandon", "step-cap", tools=0), "")
+    assert r2.kind == "continuation" and "2/3 连空回合" in r2.prompt
+    r3 = g.after_turn("t47b", _ts("abandon", "step-cap", tools=0), "")
+    st = g.goal_status(thread_id="t47b")
+    assert r3.kind == "none" and r3.blocked is True
+    assert st.status == g.GOAL_BLOCKED
+    assert st.last_stop_reason == g.EMPTY_TURN_STOP_REASON
+
+
+def test_after_turn_legacy_abandon_keeps_old_semantics(_home):
+    """#47 t47c: 旧式轮（无 termination_source）outcome=abandon → 断链痕 + 不记账（既有语义零漂移）。"""
+    g.goal_set(thread_id="t47c", objective="o", max_turns=5)
+    r = g.after_turn("t47c", _ts("abandon", None), "干活")
+    st = g.goal_status(thread_id="t47c")
+    assert r.kind == "none"
+    assert st.last_stop_reason == "该轮 outcome=abandon"
+    assert st.pending_approval is False
+    assert st.turns_used == 0
+
+
+def test_after_turn_cancel_records_cancel_stop_reason(_home):
+    """#47 t47d: cancel × user-cancel → 断链痕 = CANCEL_STOP_REASON（用户主动取消保持断链语义）。"""
+    g.goal_set(thread_id="t47d", objective="o", max_turns=5)
+    r = g.after_turn("t47d", _ts("cancel", "user-cancel"), "干活")
+    st = g.goal_status(thread_id="t47d")
+    assert r.kind == "none"
+    assert st.last_stop_reason == g.CANCEL_STOP_REASON
+
+
+def test_after_turn_interrupt_pending_marks_pending_approval(_home):
+    """#47 t47e: 源 B 悬挂审批 → kind=none 但 goal 保持 active + pending_approval=True
+    （不写 last_stop_reason 失败痕、turns_used 不涨）；该线程下条消息自动续跑时清标记。"""
+    g.goal_set(thread_id="t47e", objective="o", max_turns=5)
+    r = g.after_turn("t47e", _ts("abandon", "interrupt-pending"), "干活", pending_interrupt=True)
+    st = g.goal_status(thread_id="t47e")
+    assert r.kind == "none" and r.blocked is False
+    assert st.status == g.GOAL_ACTIVE
+    assert st.pending_approval is True
+    assert st.turns_used == 0
+    assert st.last_stop_reason is None
+    r2 = g.after_turn("t47e", _ts("ok", None, tools=1), "继续")
+    assert r2.kind == "continuation"
+    assert g.goal_status(thread_id="t47e").pending_approval is False
+
+
+@pytest.mark.parametrize(
+    "setup,expected_exc",
+    [
+        (None, g.NoGoalError),
+        ("paused", g.GoalError),
+        ("budget_limited", g.TerminalGoalError),
+    ],
+)
+def test_goal_note_pending_approval_status_gates(goal_dir, setup, expected_exc):
+    """#47: 待审批注记状态门（无记录 / 非 active / 终态 → GoalError 族，与 note_stop_reason 同门）。"""
+    if setup is not None:
+        g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+        if setup == "paused":
+            g.goal_pause(path=goal_dir, thread_id="t1")
+        else:
+            g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    with pytest.raises(expected_exc):
+        g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+
+
+def test_goal_note_pending_approval_active_sets_and_pops(goal_dir):
+    """#47: active → 置 True 且清旧断链痕（两标记互斥，goal_note_pending_approval 侧）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_note_stop_reason(path=goal_dir, thread_id="t1", reason="旧断链痕")
+    g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.pending_approval is True
+    assert st.last_stop_reason is None
+
+
+def test_pending_approval_stop_reason_mutual_exclusion(goal_dir):
+    """#47: 互斥反向 + note_turn / resume / block 均清 pending_approval。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+    st = g.goal_note_stop_reason(path=goal_dir, thread_id="t1", reason="r")
+    assert st.pending_approval is False and st.last_stop_reason == "r"
+    g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    assert g.goal_status(path=goal_dir, thread_id="t1").pending_approval is False
+    g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    st = g.goal_resume(path=goal_dir, thread_id="t1")
+    assert st.pending_approval is False
+    g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+    st = g.goal_block(path=goal_dir, thread_id="t1", reason="blocked")
+    assert st.pending_approval is False
+
+
+def test_pending_approval_persistence_round_trip(goal_dir):
+    """#47: to_dict 仅 True 时写键（False 不写）；goals.json 含 "pending_approval": true；from_dict 读回 / 缺省 False。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    assert "pending_approval" not in raw["t1"]
+    g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    assert raw["t1"]["pending_approval"] is True
+    assert g.goal_status(path=goal_dir, thread_id="t1").pending_approval is True
+    rec = dict(raw["t1"])
+    rec.pop("pending_approval")
+    assert g.Goal.from_dict(rec, "t1").pending_approval is False

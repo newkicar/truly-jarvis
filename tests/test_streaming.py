@@ -291,6 +291,7 @@ def test_run_agent_turn_abandon_calls_finalize():
         cmd.finalize_turn = original
 
     assert ok.ok is False
+    assert ok.termination_source == "interrupt-pending"  # #47
     assert agent.finalized is True
 
 
@@ -627,6 +628,7 @@ def test_run_agent_turn_drain_stops_after_single_slow_tool():
     th.join(timeout=5)
     wall = time.monotonic() - t0
     assert ok.ok is False
+    assert ok.termination_source == "user-cancel"  # #47
     # 判别性断言：旧代码会跑满两轮模型调用（慢工具后还有第二次 LLM 调用    # drain 语义下第二次模型调用不发生。
     # 判别断言：第二次 LLM 调用绝不发生。tui-ux10 看门狗使 drain 瞬间前移，
     # 第一次调用也可能未完成即被取消（0 次），故断言 <= 1。
