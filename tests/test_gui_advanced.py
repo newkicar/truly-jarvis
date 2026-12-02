@@ -127,8 +127,9 @@ def test_yolo_slash_off_resyncs_ui_surfaces(qapp, monkeypatch):
         assert "[YOLO]" in win.mode_badge.text()
         calls = []
         # 同步化 run_command（内联执行 worker fn，queued 信号同线程直连即时生效）
+        # Issue #70：/yolo 改走无锁即时路径 run_command_now；同步化内联执行 _command_worker_now
         monkeypatch.setattr(
-            p, "run_command", lambda fn, tid: calls.append(tid) or p._command_worker(fn, tid)
+            p, "run_command_now", lambda fn, tid: calls.append(tid) or p._command_worker_now(fn, tid)
         )
         win._execute_slash("/yolo off")
         assert calls == ["sess-a"]
@@ -149,8 +150,9 @@ def test_yolo_slash_on_resyncs_ui_surfaces(qapp, monkeypatch):
         state = rt.permission_state
         win._switch_to("sess-a")
         assert not win.yolo_action.isChecked()
+        # Issue #70：/yolo 改走无锁即时路径 run_command_now；同步化内联执行 _command_worker_now
         monkeypatch.setattr(
-            p, "run_command", lambda fn, tid: p._command_worker(fn, tid)
+            p, "run_command_now", lambda fn, tid: p._command_worker_now(fn, tid)
         )
         win._execute_slash("/yolo on")
         assert permissions.yolo_active(state, "sess-a")
@@ -431,7 +433,8 @@ def test_proxy_slash_in_side_slot_registers_main_thread(qapp, monkeypatch):
         win._side_slot_tid = "side-sess"
         win.active_tid = "side-sess"
         permissions.side_open(state, "side-sess", "main-sess")
-        monkeypatch.setattr(p, "run_command", lambda fn, tid: fn())
+        # Issue #70：/proxy 改走无锁即时路径 run_command_now；内联执行 fn（同线程信号投递即时）
+        monkeypatch.setattr(p, "run_command_now", lambda fn, tid: fn())
         assert win._route_slash("/proxy on", "side")
         assert permissions.proxy_active(state, "main-sess")
         assert not permissions.proxy_active(state, "side-sess")
