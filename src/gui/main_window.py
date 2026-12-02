@@ -1285,6 +1285,10 @@ class MainWindow(QMainWindow):
         pres = self._workspace.switch_project(root)
         if pres is None:
             self.refresh_tree()  # ADR-0015：剪枝/拒绝切换 → 刷新左树（陈旧项目消失；空态由 _refresh_empty_hint 提示）
+            # #77/ADR-0020：陈旧行不再静默——controller 失败原因上状态栏（常驻层）
+            reason = self._workspace.switch_failure_reason()
+            if reason:
+                self._slot_set_persistent("main", reason)
             return
         self.presenter = pres
         self._compact_action.setEnabled(True)  # 空态→活跃：恢复自动压缩菜单项

@@ -389,3 +389,97 @@ def test_switch_project_missing_json_in_existing_dir_rebuilds_skeleton():
         assert reg.get(b) is not None
     finally:
         clean()
+
+# ---------------------------------------------------------------- 切项目失败原因（#77 / ADR-0020）
+
+
+def test_switch_failure_reason_success_clears():
+    """成功切项目 → switch_failure_reason() 为 None（失败后再次成功即清零，不残留）。"""
+    d, clean = _home()
+    try:
+        a, b = d / "a", d / "b"
+        a.mkdir()
+        b.mkdir()
+        (a / "jarvis.json").write_text("{}", encoding="utf-8")
+        (b / "jarvis.json").write_text("{}", encoding="utf-8")
+        reg, ctrl, _made, _ = _ctrl(d, a)
+        reg.add(b, now=2.0)
+        assert ctrl.switch_project(b) is not None
+        assert ctrl.switch_failure_reason() is None
+        shutil.rmtree(a)  # 制造一次失败（P4 剪枝路径）
+        assert ctrl.switch_project(a) is None
+        assert ctrl.switch_failure_reason() is not None
+        assert ctrl.switch_project(b) is not None
+        assert ctrl.switch_failure_reason() is None  # 成功清零
+    finally:
+        clean()
+
+
+def test_switch_project_missing_dir_reason_captures_name_pre_prune():
+    """P4+#77：目标目录缺失 → None + 失败原因（项目名在剪枝前捕获，剪掉条目后仍可展示）。"""
+    d, clean = _home()
+    try:
+        a, b = d / "a", d / "b"
+        a.mkdir()
+        b.mkdir()
+        (a / "jarvis.json").write_text("{}", encoding="utf-8")
+        (b / "jarvis.json").write_text("{}", encoding="utf-8")
+        reg, ctrl, _made, _ = _ctrl(d, a)
+        reg.add(b, now=2.0)
+        assert ctrl.switch_project(b) is not None
+        reg.rename(a, "projA")  # 注册表名（剪掉条目后靠提前捕获）
+        shutil.rmtree(a)
+        assert ctrl.switch_project(a) is None
+        reason = ctrl.switch_failure_reason()
+        assert reason is not None
+        assert "projA" in reason  # 名字在 registry.remove 之前捕获
+        assert "目录不存在" in reason
+        assert str(a) in reason
+        assert ctrl.active_root() == b.resolve()  # 停留当前活动项目
+        assert ctrl.switch_project(b) is not None
+        assert ctrl.switch_failure_reason() is None  # 成功清零
+    finally:
+        clean()
+
+
+def test_switch_project_init_oserror_reason_keeps_current(monkeypatch):
+    """OSError 分支（模拟网络盘不可达）→ None + 原因；不重建骨架、停留当前项目；再切换成功清零。"""
+    import src.gui.workspace_controller as wc
+
+    def _boom(_root):
+        raise OSError("模拟：网络盘不可达")
+
+    monkeypatch.setattr(wc, "init_project", _boom)
+    d, clean = _home()
+    try:
+        a, b, c = d / "a", d / "b", d / "c"
+        for r in (a, b, c):
+            r.mkdir()
+            (r / "jarvis.json").write_text("{}", encoding="utf-8")
+        reg, ctrl, _made, _ = _ctrl(d, a)
+        reg.add(b, now=2.0)
+        reg.add(c, now=3.0)
+        assert ctrl.switch_project(b) is not None  # 先成功到 b（初始 _current_root 为 None）
+        (a / "jarvis.json").unlink()  # 目录在、json 不在 → 走 init_project 路径
+        assert ctrl.switch_project(a) is None
+        reason = ctrl.switch_failure_reason()
+        assert reason is not None
+        assert "无法打开项目" in reason
+        assert "模拟：网络盘不可达" in reason
+        assert not (a / "jarvis.json").exists()  # 骨架未重建
+        assert ctrl.active_root() == b.resolve()  # 停留在 b
+        assert ctrl.switch_project(c) is not None
+        assert ctrl.switch_failure_reason() is None  # 成功清零
+    finally:
+        clean()
+
+
+def test_static_workspace_switch_failure_reason_none():
+    """StaticWorkspace 与 WorkspaceController 接口一致：单项目恒 None（无切换、无失败）。"""
+    from types import SimpleNamespace
+
+    from src.gui.workspace_controller import StaticWorkspace
+
+    fake_rt = SimpleNamespace(config=SimpleNamespace(project_root="x"))
+    sw = StaticWorkspace(SimpleNamespace(runtime=fake_rt), object())
+    assert sw.switch_failure_reason() is None

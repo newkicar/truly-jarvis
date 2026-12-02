@@ -7,6 +7,7 @@
   目录在但 jarvis.json 缺 → 用户发起 → 重建骨架后再切（菜单语义）；
 - MainWindow(presenter=None) 空态：构造/刷新/提交/新会话按钮均不崩，输入区禁用；
 - switch_project 返回 None（剪枝/拒绝切换）→ _do_switch_project 刷新项目树（陈旧条目消失）。
+- 切项目失败不再静默（#77/ADR-0020）：controller switch_failure_reason() 非 None → 状态栏常驻层写出失败原因（None = 不写提示）。
 
 纪律：offscreen；不用 tmp_path（pytest-of-uida0712 基目录 WinError 5 中毒），
 目录自建在 .scratch/gui-test-tmp/<uuid>/ 并 finally rmtree。
@@ -117,9 +118,10 @@ def test_pick_launch_all_invalid_returns_none(base: Path):
 class _EmptyFakeWS:
     """空工作区 fake（presenter=None 场景）：接口面与 _FakeMultiWS 对齐。"""
 
-    def __init__(self, bridge):
+    def __init__(self, bridge, switch_failure=None):
         self.presenter = None
         self.bridge = bridge
+        self._switch_failure = switch_failure
 
     def projects(self):
         return []
@@ -135,6 +137,10 @@ class _EmptyFakeWS:
 
     def switch_project(self, root, proceed_if_running=None):
         return None
+
+    def switch_failure_reason(self):
+        """#77/ADR-0020 接口平价：fake 可配置失败原因（None = 不提示）。"""
+        return self._switch_failure
 
     def pick_start(self, root):
         return None
@@ -262,4 +268,30 @@ def test_do_switch_project_none_calls_refresh_tree(qapp):
     win.refresh_tree = _spy
     win._do_switch_project(TEST_ROOT / "no-such-project-xyz")
     assert len(calls) == 1  # 旧代码静默 return（0 次）→ 红
+    win.close()
+
+
+# ---- 7. _do_switch_project：None 分支 + controller 失败原因 → 状态栏常驻提示（#77/ADR-0020）
+
+
+def test_do_switch_project_none_shows_failure_hint(qapp):
+    """None 分支且失败原因非 None → 状态栏常驻层写出原因（#77 不再静默）。"""
+    bridge = UiBridge()
+    reason = "项目「projA」的目录不存在，已从列表移除：D:/gone/projA"
+    ws = _EmptyFakeWS(bridge, switch_failure=reason)
+    win = MainWindow(None, bridge, workspace=ws)
+    win.show()
+    win._do_switch_project(TEST_ROOT / "no-such-project-xyz")
+    assert reason in win.status_label.text()
+    win.close()
+
+
+def test_do_switch_project_none_no_reason_keeps_status(qapp):
+    """None 分支且无失败原因（fake 接口平价）→ 不写失败提示。"""
+    bridge = UiBridge()
+    ws = _EmptyFakeWS(bridge)  # switch_failure=None 默认
+    win = MainWindow(None, bridge, workspace=ws)
+    win.show()
+    win._do_switch_project(TEST_ROOT / "no-such-project-xyz")
+    assert "已从列表移除" not in win.status_label.text()
     win.close()
