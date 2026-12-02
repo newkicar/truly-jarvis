@@ -42,6 +42,17 @@ from src.gui.workspace_controller import StaticWorkspace
 _PROJ_ROLE = Qt.ItemDataRole.UserRole + 100
 _TID_ROLE = Qt.ItemDataRole.UserRole + 101
 
+# Issue #70：非锁敏感命令族 → 无锁即时路径（presenter.run_command_now，不等 per-tid 回合锁）
+# 只读档：/skills /history /snapshots /sessions —— 配置/checkpoint 快照读，输出不随延迟漂移
+# 内存开关档：/yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
+# 与回合边界无关；_run 内既有 b.sync_modes.emit() 使徽标即时刷新
+# 锁敏感命令（/undo /fork /replay /rollback /delete-session /compact /side /dream …）
+# 不在表内 → 继续 run_command 等回合锁（checkpoint/消息层改写与回合并发会产生不一致）
+IMMEDIATE_SLASH = frozenset({
+    "/skills", "/history", "/snapshots", "/sessions",
+    "/yolo", "/proxy",
+})
+
 
 def make_text_dialog(title: str, text: str, parent=None) -> None:
     """长文报告对话框（gui15 G7：/help 等命令输出）——可滚动 + 可拖选，不再压状态栏。"""
@@ -689,6 +700,11 @@ class MainWindow(QMainWindow):
                     self.presenter.start_turn(tid, kick)
             return text or ""
 
+        # Issue #70：非锁敏感命令族走无锁即时路径（回合中不排队）；
+        # 锁敏感命令保持 run_command（取 per-tid 回合锁）
+        if first in IMMEDIATE_SLASH:
+            self.presenter.run_command_now(_run, tid)
+            return
         self.presenter.run_command(_run, tid)
 
     def _on_scheduler_panel(self) -> None:
