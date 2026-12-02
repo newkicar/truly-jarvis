@@ -27,6 +27,7 @@ def _win(qapp, monkeypatch, running: set[str], run_log: list) -> MainWindow:
     win._side_slot_tid = None
     monkeypatch.setattr(p.gate, "is_running", lambda tid: tid in running)
     monkeypatch.setattr(p, "run_command", lambda fn, tid: run_log.append((fn, tid)))
+    monkeypatch.setattr(p, "run_command_now", lambda fn, tid: run_log.append((fn, tid)))
     return win
 
 
