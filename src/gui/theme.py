@@ -224,6 +224,7 @@ QLabel#badge-mode { color: $muted; font-size: 13px; font-weight: bold; backgroun
 QLabel#badge-running { color: $warning; font-size: 12px; font-weight: bold; }
 QWidget#queue-strip { background-color: $control; border: 1px solid $border; border-radius: 6px; padding: 2px; }
 QLabel#queue-chip { color: $text; font-size: 12px; }
+QLabel#queue-hint { color: $warning; font-size: 11px; }
 QPushButton#btn-ghost { color: $muted; background-color: transparent; border: 1px solid $border; border-radius: 4px; padding: 1px 8px; font-size: 11px; }
 QPushButton#btn-ghost:hover { background-color: $active; }
 QLabel#hint-note { color: $faint; font-size: 11px; }

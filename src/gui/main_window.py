@@ -260,6 +260,12 @@ class MainWindow(QMainWindow):
         self.queue_strip.pull_out_requested.connect(self._on_queue_pull_out)
         self.queue_strip.jump_requested.connect(self._on_queue_jump)
 
+        # Issue #71：「已排队」提示 chip（回合运行中提交须等锁命令时可见；turn_done 一次清除）
+        self.queue_hint = QLabel("")
+        self.queue_hint.setObjectName("queue-hint")
+        self.queue_hint.hide()
+        ll.addWidget(self.queue_hint)
+
         self.image_strip = ImageStrip()
         ll.addWidget(self.image_strip)
         self.input_bar = InputBar()
@@ -292,6 +298,12 @@ class MainWindow(QMainWindow):
         self.side_queue_strip.pull_out_requested.connect(lambda t: self._on_queue_pull_out(t, side=True))
         self.side_queue_strip.jump_requested.connect(lambda t: self._on_queue_jump(t, side=True))
 
+        # Issue #71：side 槽「已排队」提示 chip（与主槽同机制，按槽 tid 各算各的）
+        self.side_queue_hint = QLabel("")
+        self.side_queue_hint.setObjectName("queue-hint")
+        self.side_queue_hint.hide()
+        rl.addWidget(self.side_queue_hint)
+
         self.side_image_strip = ImageStrip()
         rl.addWidget(self.side_image_strip)
         self.side_input_bar = InputBar()
@@ -312,6 +324,9 @@ class MainWindow(QMainWindow):
         # #7 双层状态行：常驻层（goal 行/会话行/就绪）+ 一次性层（notify 顶出，最高显示优先级）
         self._slot_persistent: dict[str, str] = {"main": "就绪", "side": "就绪"}
         self._slot_oneshot: dict[str, str] = {"main": "", "side": ""}
+        # Issue #71：per-tid「已排队 slash 命令」计数（纯显示层；turn_done 一次清除，
+        # 命令本身仍由命令 worker 等锁释放后执行，零状态变更）
+        self._queued_slash_cmds: dict[str, list[str]] = {}
         self.setCentralWidget(central)
         self.resize(1060, 700)
 
@@ -705,6 +720,11 @@ class MainWindow(QMainWindow):
         if first in IMMEDIATE_SLASH:
             self.presenter.run_command_now(_run, tid)
             return
+        # Issue #71：回合运行中提交须等锁命令 → 立即出「已排队」chip（纯显示层；
+        # 命令仍等锁释放后由命令 worker 执行，时序不变）
+        if self.presenter.gate.is_running(tid):
+            self._queued_slash_cmds.setdefault(tid, []).append(raw)
+            self._refresh_queue_hint()
         self.presenter.run_command(_run, tid)
 
     def _on_scheduler_panel(self) -> None:
@@ -1140,6 +1160,7 @@ class MainWindow(QMainWindow):
         bar, _ = self._slot_input_widgets(self._slot_of_tid(tid))
         bar.edit.setFocus()
         self._refresh_queue_strip()
+        self._refresh_queue_hint()  # Issue #71：切会话重渲染各槽「已排队」chip
         note = "（回合进行中，切走不影响执行）" if self.presenter.gate.is_running(tid) else ""
         # 打开该会话/项目 → 消费其完成标记
         arn = self._workspace.active_root()
@@ -2082,6 +2103,9 @@ class MainWindow(QMainWindow):
         self.side_input_bar.set_cancel_enabled(bool(self._side_slot_tid) and gate.is_running(self._side_slot_tid))
         self.refresh_sessions()
         self._refresh_queue_strip()
+        # Issue #71：回合结束 → 该 tid「已排队」chip 一次清除（排队命令随锁释放依次执行）
+        if self._queued_slash_cmds.pop(tid, None):
+            self._refresh_queue_hint()
         self._refresh_running_badge()
         if not self._tid_owned(tid):  # #43：外部 goal 行不得写当前视图常驻层（切回 A 时 _switch_to 重渲染）
             return
@@ -2137,6 +2161,21 @@ class MainWindow(QMainWindow):
         if not (self.presenter and tid):
             return []
         return self.presenter.gate.queued_texts(tid)
+
+    def _refresh_queue_hint(self) -> None:
+        """Issue #71：逐槽「已排队 slash 命令」提示 chip（纯显示层，per-tid 计数）。"""
+        for slot_tid, hint in (
+            (self._main_slot_tid, self.queue_hint),
+            (self._side_slot_tid, self.side_queue_hint),
+        ):
+            texts = self._queued_slash_cmds.get(slot_tid, []) if slot_tid else []
+            n = len(texts)
+            hint.setVisible(bool(n))
+            if n:
+                hint.setText(f"已排队 {n} 条命令，回合结束后生效")
+                hint.setToolTip("\n".join(texts))
+            else:
+                hint.setText("")
 
     def _refresh_queue_strip(self) -> None:
         self.queue_strip.set_items(self._slot_queued_items("main"))
