@@ -141,7 +141,7 @@ class Config:
     dream: dict[str, object] = field(default_factory=dict)
     # gui15 G2: 自动压缩上下文阈值（token）；>0 时启用 LangChain SummarizationMiddleware
     auto_compaction: int = 0
-    # gui 任务完成三通道通知配置（notifications 段：sound/voice/email/email_cfg，缺省 sound=True 其余关闭）
+    # gui 任务完成三通道通知配置（notifications 段：sound/voice/email/email_cfg，缺省 sound=True 其余关闭；#81 扩展 completionSoundPath/fallbackSoundPath 两 wav 路径 + playCount 播放次数（缺省 ""/""/1，夹取 0-10））
     notifications: dict = field(default_factory=dict)
     # dotdir: LLM 模型上下文上限（token）；>0 时 deepagents 自带压缩按 fraction 触发（0.85/0.10），0=不启用
     context_limit: int = 0

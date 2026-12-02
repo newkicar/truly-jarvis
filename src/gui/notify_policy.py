@@ -33,6 +33,12 @@ class TaskDoneEvent:
             return f"定时任务 {task_id} {ok_word}"
         return f"会话回合{ok_word}"
 
+@dataclass
+class ApprovalEvent:
+    """审批音事件（#81）：HITL 审批 UI 展示时由主线程构造；sound-only 快速路径。"""
+
+    thread_id: str = ""
+
 
 @dataclass
 class NotificationPolicy:
@@ -42,6 +48,10 @@ class NotificationPolicy:
     voice: bool = False
     email: bool = False
     email_cfg: dict = field(default_factory=dict)
+    # #81: 完成音/审批音 wav 路径（缺省 "" = 系统 MessageBeep）+ 播放次数（夹取 0-10）
+    completion_sound_path: str = ""
+    fallback_sound_path: str = ""
+    play_count: int = 1
 
     @classmethod
     def from_config(cls, raw) -> "NotificationPolicy":
@@ -56,7 +66,17 @@ class NotificationPolicy:
             voice=bool(raw.get("voice", False)),
             email=bool(raw.get("email", False)),
             email_cfg=email_cfg,
+            completion_sound_path=str(raw.get("completionSoundPath") or ""),
+            fallback_sound_path=str(raw.get("fallbackSoundPath") or ""),
+            play_count=_coerce_play_count(raw.get("playCount")),
         )
+
+
+def _coerce_play_count(raw) -> int:
+    """playCount 缺省 1；int（非 bool）夹取 0-10；其余类型回落 1。"""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return max(0, min(raw, 10))
+    return 1
 
 
 def voice_text(ev: TaskDoneEvent) -> str:
@@ -107,11 +127,15 @@ class TaskNotifier:
 
     def fire(self, ev: TaskDoneEvent) -> "dict[str, str]":
         pol = self.policy or NotificationPolicy()
+        if isinstance(ev, ApprovalEvent):  # #81 审批音：sound-only 快速路径（不走 voice/email）
+            if not pol.sound:
+                return {"sound": "disabled"}
+            return {"sound": self._invoke("sound", (pol.fallback_sound_path, pol.play_count))}
         result: dict[str, str] = {}
         if not pol.sound:
             result["sound"] = "disabled"
         else:
-            result["sound"] = self._invoke("sound", ())
+            result["sound"] = self._invoke("sound", (pol.completion_sound_path, pol.play_count))
         if not pol.voice:
             result["voice"] = "disabled"
         else:

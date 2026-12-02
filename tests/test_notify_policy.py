@@ -3,6 +3,9 @@
 纯内存 + monkeypatch 平台 seam（notify_channels 的 _is_windows / _message_beep /
 _powershell），不触网、不弹窗、不跑真 PowerShell；不用 tmp_path（自建目录纪律）。
 """
+import os
+import tempfile
+
 from src.gui import notify_channels as nc
 from src.gui import notify_policy as npol
 
@@ -115,7 +118,7 @@ def test_fire_all_channels():
     ev = npol.TaskDoneEvent(thread_id="abc", detail="结果：x.md")
     res = n.fire(ev)
     assert res == {"sound": "ok", "voice": "ok", "email": "ok"}
-    assert sound.calls == [()]
+    assert sound.calls == [("", 1)]  # #81：sound hook 带 (completionSoundPath, playCount)
     assert voice.calls == [(npol.voice_text(ev),)]
     assert email.calls == [("a@b.c", npol.email_subject(ev), npol.email_content(ev))]
 
@@ -285,3 +288,90 @@ def test_make_hooks_identity():
     assert h["sound"] is nc.play_sound
     assert h["voice"] is nc.speak
     assert h["email"] is nc.send_outlook_email
+
+
+# ---------- #81 play_sound：wav 路径 + 播放次数（决策表） ----------
+
+
+def _self_dir() -> str:
+    """自建目录纪律（禁 tmp_path）：系统 temp 下唯一命名目录。"""
+    base = os.path.join(tempfile.gettempdir(), f"jarvis_notify_{os.getpid()}")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+def _make_fake_wav(name: str = "ok.wav") -> str:
+    """假 wav = 44 字节合法文件头（RIFF+WAVE+fmt 16B+data 0 长）。"""
+    blob = b"RIFF" + (36).to_bytes(4, "little") + b"WAVE"
+    blob += b"fmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
+    blob += (44100).to_bytes(4, "little") + (88200).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    blob += b"data" + (0).to_bytes(4, "little")
+    assert len(blob) == 44
+    fp = os.path.join(_self_dir(), name)
+    with open(fp, "wb") as f:
+        f.write(blob)
+    return fp
+
+
+def test_play_sound_count_zero_fully_silent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(nc, "_is_windows", lambda: True)
+    monkeypatch.setattr(nc, "_message_beep", lambda: calls.append("beep"))
+    def fake_wav(p, c):
+        calls.append(("wav", p, c))
+
+    monkeypatch.setattr(nc, "play_wav_file", fake_wav)
+    assert nc.play_sound("a.wav", 0) == "silent"
+    assert nc.play_sound("", 0) == "silent"
+    assert calls == []
+
+
+def test_play_sound_empty_path_default_zero_change(monkeypatch):
+    beeps = []
+    monkeypatch.setattr(nc, "_is_windows", lambda: True)
+    monkeypatch.setattr(nc, "_message_beep", lambda: beeps.append(1))
+    assert nc.play_sound() == "ok"
+    assert nc.play_sound("", 3) == "ok"
+    assert beeps == [1, 1]
+
+
+def test_play_sound_missing_file_falls_back_to_beep(monkeypatch):
+    beeps = []
+    monkeypatch.setattr(nc, "_is_windows", lambda: True)
+    monkeypatch.setattr(nc, "_message_beep", lambda: beeps.append(1))
+    r = nc.play_sound(os.path.join(_self_dir(), "not-there.wav"), 2)
+    assert r == "fallback-beep"
+    assert beeps == [1]
+
+
+def test_play_sound_non_wav_falls_back_to_beep(monkeypatch):
+    beeps = []
+    monkeypatch.setattr(nc, "_is_windows", lambda: True)
+    monkeypatch.setattr(nc, "_message_beep", lambda: beeps.append(1))
+    mp3 = os.path.join(_self_dir(), "music.mp3")
+    with open(mp3, "wb") as f:
+        f.write(b"\x49D3")
+    assert nc.play_sound(mp3, 1) == "fallback-beep"
+    assert beeps == [1]
+
+
+def test_play_sound_wav_spawns_daemon_thread(monkeypatch):
+    wav = _make_fake_wav("ok.wav")
+    recorded = []
+    monkeypatch.setattr(nc, "_is_windows", lambda: True)
+    monkeypatch.setattr(nc, "play_wav_file", lambda p, c: recorded.append((p, c)))
+    assert nc.play_sound(wav, 3) == "ok"
+    nc.join_sound_threads()
+    assert recorded == [(wav, 3)]
+
+
+def test_play_wav_file_serial_breaks_on_failed_play(monkeypatch):
+    played = []
+
+    def fake_once(path):
+        played.append(path)
+        return 0 if len(played) == 3 else 1
+
+    monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
+    nc.play_wav_file("x.wav", 5)
+    assert len(played) == 3
