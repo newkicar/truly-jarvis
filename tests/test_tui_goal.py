@@ -29,6 +29,9 @@ def goal_store(monkeypatch):
 
     target = Path(base) / "goals.json"
     monkeypatch.setattr(goals, "goals_path", lambda: target)
+    # #72: JARVIS_HOME 隔离（monkeypatch 自动清理）——真 app 路径 load_config 读不到本机
+    # 真实 ~/.jarvis/jarvis.json（本机 goals.max_turns: 0 会泄漏 1/∞）；base 无 jarvis.json → 回落默认 200。
+    monkeypatch.setenv("JARVIS_HOME", str(base))
     try:
         yield Path(base)
     finally:
