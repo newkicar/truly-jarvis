@@ -508,6 +508,10 @@ def test_continuation_prompt_renders_discipline():
     # #26 保真禁令：续跑不得缩小目标、不得更改成功标准
     assert "不得缩小目标" in text
     assert "完成判定以原始 objective 为准" in text
+    # #68 增量核对 + 接棒语义（消除续跑原地打转）
+    assert "只核对未完成条目" in text
+    assert "不重做" in text
+    assert "不要从头再来" in text
 
 
 def test_budget_prompt_renders_handoff():
