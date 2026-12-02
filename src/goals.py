@@ -849,11 +849,12 @@ def continuation_prompt(goal: Goal, next_turns_used: int | None = None) -> str:
     n = goal.turns_used + 1 if next_turns_used is None else int(next_turns_used)
     return (
         "[目标续跑 {0}/{1}] 自动续跑目标「{2}」。纪律：\n"
-        "1) 逐条审计目标：哪些条目已完成（附证据）、哪些未完成；\n"
+        "1) 只核对未完成条目：哪些还没完成、现在停在什么状态；已完成并确认的工作不重做；\n"
         "2) 对未完成部分继续执行——微调参数≠换方案；harness 拦截只拦本次，参数实质变化即自动恢复；不做目标外工作；\n"
         "3) 全部条目达成后必须调用 complete_goal 并附审计证据（命令输出/测试结果/文件变更清单），无证据不得标记完成；\n"
         "4) 若确实没有可执行动作则本轮不发起工具调用（自动续跑链自然终止）；\n"
-        "5) 续跑不得缩小目标或更改成功标准；完成判定以原始 objective 为准。".format(
+        "5) 续跑不得缩小目标或更改成功标准；完成判定以原始 objective 为准；\n"
+        "6) 不要从头再来：上一轮汇报里留了「下一步」的，就从那里接着做；没有留建议或已不适用的，直接换新路径继续。".format(
             n, goal_max_turns_label(goal.max_turns), goal.objective
         )
     )
