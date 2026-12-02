@@ -1,7 +1,7 @@
 """gui 任务完成通知平台通道（gui bgnotify；Windows 实现，非 Win 返回 skipped）。
 
 三通道（纯 stdlib，无 Qt 依赖）：
-- sound: ctypes MessageBeep（系统提示音）
+- sound: ctypes MessageBeep（系统提示音）/ winmm PlaySound（#81 自定义 wav × N 次）
 - voice: PowerShell + System.Speech (SAPI) 语音播报
 - email: Outlook COM（CreateItem(0) + Send，非交互直发；Outlook 未装 → error 状态串）
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import os
 import subprocess
+import threading
 
 _PS_TIMEOUT_S = 120
 
@@ -25,6 +26,12 @@ def _message_beep() -> None:
     import ctypes
 
     ctypes.windll.winmm.MessageBeep(0x40)
+
+def _winmm_play_once(path: str) -> bool:
+    """winmm PlaySound 阻塞播一次 wav（独立 seam 便于测试 fake）。"""
+    import ctypes
+
+    return bool(ctypes.windll.winmm.PlaySound(path, 0, 0x00020000))  # SND_FILENAME 阻塞播放
 
 
 def _powershell(script: str) -> str:
@@ -46,12 +53,44 @@ def _ps_literal(value) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def play_sound() -> str:
-    """通道：提示音。非 Windows → skipped 状态串（不崩）。"""
+def play_wav_file(path: str, count: int) -> None:
+    """串行播 N 次（daemon 线程体；阻塞式 PlaySound，SND_ASYNC 无法循环故手工连播）。"""
+    for _ in range(max(0, count)):
+        if not _winmm_play_once(path):
+            break
+
+
+_sound_threads: list[threading.Thread] = []  # #81 在途播放线程登记（测试可 join）
+
+
+def join_sound_threads(timeout: float = 10.0) -> None:
+    """join 全部在途播放线程（测试/收尾用；超时不抛）。"""
+    for t in _sound_threads:
+        t.join(timeout)
+
+
+def play_sound(path: str = "", count: int = 1) -> str:
+    """通道：提示音（#81 wav + 次数升级）。非 Windows → skipped 状态串（不崩）。
+
+    决策表：count<=0 完全静默；路径空 → 系统 beep（缺省零变化）；非 .wav/
+    文件缺失 → beep 兜底 + fallback-beep；可播 wav → daemon 线程串行播 N 次。
+    """
     if not _is_windows():
         return "skipped-non-windows"
+    _sound_threads[:] = [t for t in _sound_threads if t.is_alive()]
     try:
-        _message_beep()
+        if count <= 0:
+            return "silent"
+        if not path:
+            _message_beep()
+            return "ok"
+        ext = os.path.splitext(path)[1].lower()
+        if ext != ".wav" or not os.path.isfile(path):
+            _message_beep()  # 缺失/非 wav → 系统 beep 兜底
+            return "fallback-beep"
+        t = threading.Thread(target=play_wav_file, args=(path, count), name="jarvis-sound", daemon=True)
+        _sound_threads.append(t)
+        t.start()
         return "ok"
     except Exception as exc:  # noqa: BLE001
         return f"error:{exc}"

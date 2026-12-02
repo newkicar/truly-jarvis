@@ -6,6 +6,7 @@ voice_text / email_subject / email_content / TaskNotifier.fire（fake hooks，�
 import types
 
 from src.gui.notify_policy import (
+    ApprovalEvent,
     NotificationPolicy,
     TaskDoneEvent,
     TaskNotifier,
@@ -129,7 +130,7 @@ def test_fire_all_on_three_invocations():
     assert r == {"sound": "ok", "voice": "ok", "email": "ok"}
     assert [c[0] for c in calls] == ["sound", "voice", "email"]
     by_kind = dict(calls)
-    assert by_kind["sound"] == ()
+    assert by_kind["sound"] == ("", 1)  # #81：(completionSoundPath 缺省 "", playCount 缺省 1)
     assert by_kind["voice"] == (voice_text(ev),)
     assert by_kind["email"] == ("a@b", email_subject(ev), email_content(ev))
 
@@ -185,3 +186,63 @@ def test_notifier_without_policy_defaults_sound_only():
     n = TaskNotifier(_capture_hooks(calls), policy=None)
     assert n.fire(TaskDoneEvent()) == {"sound": "ok", "voice": "disabled", "email": "disabled"}
     assert [c[0] for c in calls] == ["sound"]
+
+
+# ---------------------------------------------------------------- #81 通知音配置（wav 路径 + 播放次数）
+def test_from_config_sound_keys_defaults():
+    p = NotificationPolicy.from_config(None)
+    assert (p.completion_sound_path, p.fallback_sound_path, p.play_count) == ("", "", 1)
+    p2 = NotificationPolicy.from_config({})
+    assert (p2.completion_sound_path, p2.fallback_sound_path, p2.play_count) == ("", "", 1)
+
+
+def test_from_config_explicit_sound_keys():
+    p = NotificationPolicy.from_config({"completionSoundPath": "C:\\Windows\\Media\\Alarm02.wav", "fallbackSoundPath": "C:\\Windows\\Media\\Alarm10.wav", "playCount": 4})
+    assert p.completion_sound_path == "C:\\Windows\\Media\\Alarm02.wav"
+    assert p.fallback_sound_path == "C:\\Windows\\Media\\Alarm10.wav"
+    assert p.play_count == 4
+
+
+def test_from_config_play_count_clamped_0_to_10():
+    for raw, want in ((11, 10), (-2, 0), (0, 0), (10, 10), (7, 7)):
+        assert NotificationPolicy.from_config({"playCount": raw}).play_count == want
+
+
+def test_from_config_play_count_non_int_falls_back_to_one():
+    for raw in (None, "x", 3.7, [1], True, False):
+        assert NotificationPolicy.from_config({"playCount": raw}).play_count == 1
+
+
+# ---------------------------------------------------------------- #81 审批音事件（ApprovalEvent：sound-only 快速路径）
+def test_fire_approval_event_sound_only():
+    calls = []
+    pol = NotificationPolicy(
+        sound=True, voice=True, email=True, email_cfg={"to": "a@b"},
+        fallback_sound_path="f.wav", play_count=2,
+    )
+    r = TaskNotifier(_capture_hooks(calls), pol).fire(ApprovalEvent(thread_id="t9"))
+    assert r == {"sound": "ok"}
+    assert calls == [("sound", ("f.wav", 2))]  # voice/email 零调用
+
+
+def test_fire_approval_event_sound_disabled():
+    calls = []
+    hooks = _capture_hooks(calls)
+    r = TaskNotifier(hooks, NotificationPolicy(sound=False)).fire(ApprovalEvent())
+    assert r == {"sound": "disabled"}
+    assert calls == []
+
+
+def test_fire_task_done_custom_completion_path_and_count():
+    calls = []
+    pol = NotificationPolicy(sound=True, completion_sound_path="c.wav", play_count=2)
+    r = TaskNotifier(_capture_hooks(calls), pol).fire(TaskDoneEvent(thread_id="t1"))
+    assert r["sound"] == "ok"
+    assert calls[0] == ("sound", ("c.wav", 2))
+    assert [c[0] for c in calls] == ["sound"]  # 缺省策略 voice/email 关
+
+
+def test_fire_task_done_default_policy_zero_count_args():
+    calls = []
+    TaskNotifier(_capture_hooks(calls), NotificationPolicy()).fire(TaskDoneEvent())
+    assert calls == [("sound", ("", 1))]

@@ -31,7 +31,7 @@ from src.gui.image_strip import build_image_submit, save_clipboard_image_to_temp
 from src.gui.image_widgets import ImageStrip
 from src.gui.input_bar import InputBar
 from src.gui.notify_channels import make_hooks
-from src.gui.notify_policy import TaskNotifier
+from src.gui.notify_policy import ApprovalEvent, TaskNotifier
 from src.gui.pane import RENDER_BATCH_MS, ChatPane
 from src.gui.queue_strip import QueueStrip
 from src.gui.runtime import GuiPresenter
@@ -41,6 +41,17 @@ from src.gui.workspace_controller import StaticWorkspace
 
 _PROJ_ROLE = Qt.ItemDataRole.UserRole + 100
 _TID_ROLE = Qt.ItemDataRole.UserRole + 101
+
+# Issue #70：非锁敏感命令族 → 无锁即时路径（presenter.run_command_now，不等 per-tid 回合锁）
+# 只读档：/skills /history /snapshots /sessions —— 配置/checkpoint 快照读，输出不随延迟漂移
+# 内存开关档：/yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
+# 与回合边界无关；_run 内既有 b.sync_modes.emit() 使徽标即时刷新
+# 锁敏感命令（/undo /fork /replay /rollback /delete-session /compact /side /dream …）
+# 不在表内 → 继续 run_command 等回合锁（checkpoint/消息层改写与回合并发会产生不一致）
+IMMEDIATE_SLASH = frozenset({
+    "/skills", "/history", "/snapshots", "/sessions",
+    "/yolo", "/proxy",
+})
 
 
 def make_text_dialog(title: str, text: str, parent=None) -> None:
@@ -704,6 +715,11 @@ class MainWindow(QMainWindow):
                     self.presenter.start_turn(tid, kick)
             return text or ""
 
+        # Issue #70：非锁敏感命令族走无锁即时路径（回合中不排队）；
+        # 锁敏感命令保持 run_command（取 per-tid 回合锁）
+        if first in IMMEDIATE_SLASH:
+            self.presenter.run_command_now(_run, tid)
+            return
         # Issue #71：回合运行中提交须等锁命令 → 立即出「已排队」chip（纯显示层；
         # 命令仍等锁释放后由命令 worker 执行，时序不变）
         if self.presenter.gate.is_running(tid):
@@ -1181,7 +1197,12 @@ class MainWindow(QMainWindow):
 
     # ---- 项目树（工单 04：项目→会话；点项目名=切换，+/−=展开；右键各自菜单）
     def _active_session_rows(self) -> list[tuple[str, bool]]:
-        """活动项目的会话行：置顶优先 + 归档过滤（同旧平铺逻辑）。返回 [(tid, is_active)]。"""
+        """活动项目的会话行：置顶优先 + 归档过滤（同旧平铺逻辑）。返回 [(tid, is_active)]。
+
+        #80/ADR-0023：active_tid 不在会话列表（新会话未落库/已删/残留）时不再置顶幽灵行——
+        陈旧会话不渲染为树叶子；点陈旧行的兜底在点击路径（_on_tree_item_clicked），
+        避免早退路径剪掉项目注册表、用户静默停留当前项目。
+        """
         reg = self.presenter.session_registry
         tids = self.presenter.session_ids()
         pinned: list[str] = []
@@ -1191,9 +1212,18 @@ class MainWindow(QMainWindow):
                 continue
             (pinned if reg.is_pinned(tid) else others).append(tid)
         ordered = pinned + others
-        if self.active_tid and self.active_tid not in ordered:
-            ordered = [self.active_tid] + ordered
         return [(tid, tid == self.active_tid) for tid in ordered]
+
+    def _tid_known(self, tid: str, pres=None) -> bool:
+        """#80/ADR-0023：会话是否仍在（指定或当前）presenter 的会话列表（checkpoint DB）中。
+
+        点击路径兜底判据：陈旧行（残留/已删/未落库新会话）不切换，且不把陈旧 tid 写回
+        last-active（越点越钉的放大效应）；_do_switch_project 成功路径传 pres=目标项目
+        presenter（切换后旧 presenter 已关）。"""
+        p = pres if pres is not None else self.presenter
+        if p is None or not tid:
+            return False
+        return tid in p.session_ids()
 
     def _session_row_label(self, tid: str, active: bool, reg, gate, done_mark: str = "") -> str:
         mark = "▸ " if active else "   "
@@ -1301,11 +1331,20 @@ class MainWindow(QMainWindow):
         self._proj_done.pop(rp_norm, None)
         if self._workspace.active_root() is not None and root == Path(str(self._workspace.active_root())):
             if focus_tid:
-                self._switch_to(focus_tid)
+                if self._tid_known(focus_tid):
+                    self._switch_to(focus_tid)
+                else:  # #80：同项目陈旧行 → 跳过切换 + 常驻提示（不写回 last-active）
+                    self._slot_set_persistent(
+                        "main", f"会话 {focus_tid} 已不在会话列表（可能已删除），已跳过切换"
+                    )
             return
         pres = self._workspace.switch_project(root)
         if pres is None:
             self.refresh_tree()  # ADR-0015：剪枝/拒绝切换 → 刷新左树（陈旧项目消失；空态由 _refresh_empty_hint 提示）
+            # #77/ADR-0020：陈旧行不再静默——controller 失败原因上状态栏（常驻层）
+            reason = self._workspace.switch_failure_reason()
+            if reason:
+                self._slot_set_persistent("main", reason)
             return
         self.presenter = pres
         self._compact_action.setEnabled(True)  # 空态→活跃：恢复自动压缩菜单项
@@ -1315,9 +1354,29 @@ class MainWindow(QMainWindow):
         self.input_bar.btn_send.setEnabled(True)
         self._teardown_panes()
         self._update_title()
-        target = focus_tid or self._workspace.pick_start(root) or pres.new_session_id()
+        # #80/ADR-0023：focus_tid 仅当仍属目标项目会话列表才信任；否则回退新会话 + 提示
+        #（pick_start 已自校验 last-active 存活；new_session_id 为新会话，按定义免校验）
+        focus = focus_tid
+        if focus is not None and not self._tid_known(focus, pres):
+            self._slot_set_persistent(
+                "main", f"会话 {focus} 已不在会话列表（可能已删除），已打开新会话"
+            )
+            focus = None
+        auto_created = False
+        target = focus or self._workspace.pick_start(root)
+        if target is None:
+            target = pres.new_session_id()
+            auto_created = True
         self._switch_to(target)
         self.refresh_tree()
+        if auto_created:
+            # #78 认知提示：切到无既有会话的项目、自动新建会话时，明确告知会话归属当前项目，
+            # 消除“他项目任务在本项目里建了对话”的误读（DB 隔离已由 probe2 证否，见 issue #78）
+            self._slot_set_persistent(
+                "main",
+                f"已为「{self._workspace.project_name(root)}」创建新会话"
+                "（该项目无既有会话，切换时自动新建）",
+            )
 
     def _on_tree_item_clicked(self, item, _col: int) -> None:
         if item.parent() is None:  # 项目节点 = 目的地
@@ -1327,8 +1386,13 @@ class MainWindow(QMainWindow):
             proj = item.parent().data(0, _PROJ_ROLE)
             if Path(str(proj)) != Path(str(self._workspace.active_root())):
                 self._do_switch_project(proj, focus_tid=tid)
-            else:
+            elif self._tid_known(tid):
                 self._switch_to(tid)
+            else:  # #80：防御性兜底——活动项目下的陈旧行（渲染后被删/残留）→ 提示，不切换
+                self._slot_set_persistent(
+                    "main",
+                    f"会话 {tid} 已不在会话列表（可能已删除或属于其他项目），已跳过切换",
+                )
 
     def _on_tree_item_double_clicked(self, item, _col: int) -> None:
         # 项目节点：单击已是「切进」目的地，双击不再重复/改名（改名走右键）
@@ -1958,7 +2022,12 @@ class MainWindow(QMainWindow):
             p = self._ensure_pane(tid)
         p.append_card(card_widget_from_payload(payload))
         p.awaiting_card = True
+        self._fire_approval_sound(tid)  # #81 审批音：HITL 审批 UI 展示即播（yolo/allow 上游短路，不会走到这里）
         self._refresh_running_badge()
+
+    def _fire_approval_sound(self, tid: str) -> None:
+        """#81 审批音触发点：fire 绝不外抛（通道异常→状态串），主线程直接调用安全。"""
+        self._notifier.fire(ApprovalEvent(thread_id=tid))
 
     def _on_focus_input(self, tid: str) -> None:
         if not self._tid_owned(tid):  # #43：外部项目焦点事件不得抢当前视图键盘焦点

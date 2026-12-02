@@ -703,6 +703,30 @@ class GuiPresenter:
             finally:
                 b.refresh_sessions.emit()
 
+    # ---- 无锁即时命令 worker（Issue #70：只读档/内存开关档不抢 per-tid 锁，回合中不排队）
+    def run_command_now(self, fn: Callable[[], str], tid: str) -> None:
+        """无锁即时命令：不触碰回合状态的命令（只读档 checkpoint 快照读、
+        内存开关档 permission_state 单键写）——契约同 run_command（结果 notify
+        按 tid 路由、refresh_sessions 收尾），但不取 per-tid 回合锁，
+        回合进行中即时执行即时输出。锁敏感命令必须继续走 run_command。"""
+        th = Thread(
+            target=self._command_worker_now, args=(fn, tid),
+            daemon=True, name=f"jarvis-gui-immediate-{tid[:10]}",
+        )
+        th.start()
+
+    def _command_worker_now(self, fn: Callable[[], str], tid: str) -> None:
+        b = self.bridge
+        try:
+            result = fn()
+            # #7：空结果零 notify；非空按 tid 路由主/侧槽
+            if result:
+                b.notify.emit(result, tid)
+        except Exception as exc:  # noqa: BLE001
+            b.notify.emit(f"命令失败: {exc}", tid)
+        finally:
+            b.refresh_sessions.emit()
+
     # ---- 会话（ticket 05）
     def new_session_id(self) -> str:
         return f"session-{uuid.uuid4().hex[:8]}"

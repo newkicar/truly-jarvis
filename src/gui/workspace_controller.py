@@ -35,6 +35,7 @@ class StaticWorkspace:
         self._presenter = presenter
         self._bridge = bridge
         self._root = Path(presenter.runtime.config.project_root)
+        self._switch_failure: str | None = None  # #77/ADR-0020 接口一致（单项目恒 None）
 
     @property
     def presenter(self):
@@ -62,6 +63,10 @@ class StaticWorkspace:
     def switch_project(self, root: Any, *, proceed_if_running=None) -> Any:
         """单项目：返回同一 presenter（MainWindow 见 `presenter is current` 即 no-op）。"""
         return self._presenter
+
+    def switch_failure_reason(self) -> str | None:
+        """#77/ADR-0020：单项目恒 None（单项目无切失败；与 WorkspaceController 接口一致）。"""
+        return None
 
     def pick_start(self, root: Any) -> str | None:
         return None
@@ -138,6 +143,7 @@ class WorkspaceController:
         self._manager = WorkspaceManager(registry, self._runtime_factory)  # ADR-0010：每项目 entry 后台续跑
         self._yolo_ledger = YoloLedger()  # app 级跨项目 YOLO 台账（纯内存、不落盘）
         self._current_root: Path | None = None
+        self._switch_failure: str | None = None  # #77/ADR-0020：最近一次切项目失败原因（成功即清）
 
 
     def _has_running(self) -> bool:
@@ -149,6 +155,10 @@ class WorkspaceController:
 
     def active_root(self):
         return self._current_root
+
+    def switch_failure_reason(self) -> str | None:
+        """#77/ADR-0020：最近一次 switch_project 失败原因（目录缺失剪枝 / OSError 拒切 / 内部无 entry）；None = 成功或无失败。"""
+        return self._switch_failure
 
     # ---- 数据（MainWindow 读）
     def projects(self) -> list[tuple[Path, str, bool]]:
@@ -195,11 +205,16 @@ class WorkspaceController:
         if jarvis_project_root_of(root) is None:
             d = Path(str(root)).expanduser()
             if not d.is_dir():
+                # 剪枝前取名（registry 条目 remove 后即失；project_name 取注册表 name，回落目录名）
+                self._switch_failure = (
+                    f"项目「{self.project_name(root)}」的目录不存在，已从列表移除：{d}"
+                )
                 self.registry.remove(root)  # 剪枝陈旧条目（remove 幂等，条目本就不在则 no-op）
                 return None
             try:
                 init_project(d)
-            except OSError:
+            except OSError as exc:
+                self._switch_failure = f"无法打开项目（读取/权限失败）：{d}（{exc}）"
                 return None
         # ADR-0010：切走不再取消后台（busy runtime 保留），switch_to 恒返回目标 runtime；
         # proceed_if_running kwarg 遗留（新实现忽略）。
@@ -218,10 +233,17 @@ class WorkspaceController:
         self._current_root = Path(e.root) if e is not None else None
         if e is not None and not getattr(e.runtime, "closed", False):
             self._yolo_ledger.apply_to(e.root, getattr(e.runtime, "permission_state", None))
+        # #77/ADR-0020：成功切换清零；defensive「无 entry」分支同样给原因（不再静默）
+        self._switch_failure = None if e is not None else f"无法打开项目（内部错误）：{Path(str(root))}"
         return self._presenter
 
     def set_last_active(self, root: Any, tid: str) -> None:
+        # #79/ADR-0021：写 last-active 只在最近一次切项目完全成功后落盘：_switch_failure 非 None
+        #（最近一次 switch_project 失败/早退）= 切换流程未完成，跳过写最近活跃（不触碰持久化状态，
+        # 断 #76 第 3 条「越点越钉」自增强环）；下次成功切换清零后重新放行。
         if root is None:
+            return
+        if self._switch_failure is not None:
             return
         self.registry.set_last_active_thread(Path(str(root)), tid)
 
