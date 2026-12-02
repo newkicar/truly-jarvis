@@ -328,17 +328,31 @@ class TurnPresenter:
                 )
                 if result.prompt:
                     self.app.call_from_thread(self.app._queue.push, turn_thread_id, result.prompt)
-                # #27 触发源 2：3 连空回合升级 blocked 时即时 notify（badge 由 _update_sub_title 联动）
-                if result.blocked:
-                    st = goals.goal_status(turn_thread_id)
-                    reason = (st.last_stop_reason if st else "") or "执行受阻"
-                    self.app.call_from_thread(
-                        self.app.notify,
-                        f"目标已阻断（{reason}）；/goal resume 重启",
-                        timeout=5,
-                    )
+                # #27/#66: goal 转 blocked / 自动 paused 时即时 notify（badge 由 _update_sub_title 联动）
+                self._notify_goal_turn_result(result, turn_thread_id)
             self.app.call_from_thread(self.app._update_sub_title)
             # tui-ux7 #02: finally 恒执行 → 异常路径也释放本 thread 的回合门；
             # 若收尾期已排队，_release_turn_gate 经 UI 线程重投队首（FIFO）。
             self.app.call_from_thread(self.app._release_turn_gate, turn_thread_id)
             self.write_line("")
+
+    def _notify_goal_turn_result(self, result, turn_thread_id: str) -> None:
+        """#27/#66: 回合收尾时 goal 转 blocked / 自动 paused 的即时 notify（badge 由 _update_sub_title 联动）。"""
+        # #27 触发源 2：3 连空回合升级 blocked 时即时 notify
+        if result.blocked:
+            st = goals.goal_status(turn_thread_id)
+            reason = (st.last_stop_reason if st else "") or "执行受阻"
+            self.app.call_from_thread(
+                self.app.notify,
+                f"目标已阻断（{reason}）；/goal resume 重启",
+                timeout=5,
+            )
+        # #66: harness 拦截信号（同名同参拦截连击）自动暂停时即时 notify
+        if result.paused:
+            st = goals.goal_status(turn_thread_id)
+            reason = (st.last_stop_reason if st else "") or goals.DOOM_PAUSE_STOP_REASON
+            self.app.call_from_thread(
+                self.app.notify,
+                f"目标已暂停（{reason}）；/goal resume 续跑",
+                timeout=5,
+            )

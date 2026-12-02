@@ -469,7 +469,7 @@ def test_harness_suffix_has_adversarial_clauses():
     assert "必须真的调用工具" in JARVIS_HARNESS_SUFFIX, "光说不做条款"
     assert "报错原文里写着根因" in JARVIS_HARNESS_SUFFIX, "读报错条款"
     assert "方法类别" in JARVIS_HARNESS_SUFFIX, "换方案=换类别条款"
-    assert "harness 熔断" in JARVIS_HARNESS_SUFFIX, "熔断配合条款"
+    assert "harness 拦截" in JARVIS_HARNESS_SUFFIX, "拦截配合条款"
     assert "禁止" in JARVIS_HARNESS_SUFFIX and "虚拟前缀" in JARVIS_HARNESS_SUFFIX, "shell 路径条款"
 
 

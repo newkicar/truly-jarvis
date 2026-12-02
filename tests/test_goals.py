@@ -1368,3 +1368,86 @@ def test_goal_update_status_normalized(goal_dir, _home):
     g.goal_set(path=goal_dir, thread_id="t1", objective="o")
     out = g.goal_update(path=goal_dir, thread_id="t1", status=" BLOCKED ", reason="  外部依赖缺失  ")
     assert out.status == g.GOAL_BLOCKED and out.last_stop_reason == "外部依赖缺失"
+
+
+# ---------------------------------------------------------------- #66 harness 拦截信号 → 目标自动暂停
+
+
+def test_note_doom_pause_none_goal_noop():
+    g.clear_doom_pause()
+    try:
+        g.note_doom_pause("t1", None)
+        assert g.doom_pause_flag("t1", 1) is False
+        g.note_doom_pause("t1")
+        assert g.doom_pause_flag("t1", 3) is False
+    finally:
+        g.clear_doom_pause()
+
+
+def test_doom_pause_flag_exact_match_and_none_goal():
+    g.clear_doom_pause()
+    try:
+        g.note_doom_pause("t1", 5)
+        assert g.doom_pause_flag("t1", 5) is True
+        assert g.doom_pause_flag("t1", 6) is False
+        assert g.doom_pause_flag("t2", 5) is False
+        assert g.doom_pause_flag("t1") is False
+        assert g.doom_pause_flag("t1", None) is False
+    finally:
+        g.clear_doom_pause()
+
+
+def test_clear_doom_pause_scoped_and_global():
+    g.clear_doom_pause()
+    try:
+        g.note_doom_pause("t1", 1)
+        g.note_doom_pause("t2", 2)
+        g.clear_doom_pause("t1")
+        assert g.doom_pause_flag("t1", 1) is False
+        assert g.doom_pause_flag("t2", 2) is True
+        g.clear_doom_pause()
+        assert g.doom_pause_flag("t2", 2) is False
+    finally:
+        g.clear_doom_pause()
+
+
+def test_after_turn_doom_pause_pauses_goal_once(goal_dir, _home):
+    g.clear_doom_pause()
+    goal = g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    g.note_doom_pause("t1", goal.goal_id)
+    out = g.after_turn("t1", _Turn(), "干活")
+    try:
+        assert out.paused is True
+        st = g.goal_status(path=goal_dir, thread_id="t1")
+        assert st.status == g.GOAL_PAUSED
+        assert st.last_stop_reason == g.DOOM_PAUSE_STOP_REASON
+        assert g.doom_pause_flag("t1", goal.goal_id) is False
+    finally:
+        g.clear_doom_pause()
+    out2 = g.after_turn("t1", _Turn(), "继续")
+    assert out2.paused is False
+
+
+def test_goal_resume_clears_doom_pause_flag(goal_dir, _home):
+    g.clear_doom_pause()
+    goal = g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    g.note_doom_pause("t1", goal.goal_id)
+    try:
+        g.goal_pause(path=goal_dir, thread_id="t1")
+        assert g.doom_pause_flag("t1", goal.goal_id) is True
+        st = g.goal_resume(path=goal_dir, thread_id="t1")
+        assert st.status == g.GOAL_ACTIVE
+        assert g.doom_pause_flag("t1", goal.goal_id) is False
+    finally:
+        g.clear_doom_pause()
+
+
+def test_goal_pause_stop_reason_pops_pending_approval(goal_dir, _home):
+    g.clear_doom_pause()
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    g.goal_note_pending_approval(path=goal_dir, thread_id="t1")
+    st = g.goal_pause(path=goal_dir, thread_id="t1", stop_reason=g.DOOM_PAUSE_STOP_REASON)
+    assert st.status == g.GOAL_PAUSED
+    assert st.last_stop_reason == g.DOOM_PAUSE_STOP_REASON
+    assert st.pending_approval is False
+

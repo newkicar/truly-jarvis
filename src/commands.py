@@ -1485,7 +1485,7 @@ def yolo_command_text(permission_state: dict | None, thread_id: str, raw_command
     """tui-ux12: /yolo on | off | 裸查询——线程级 YOLO 开关（本会话免审批）。
 
     YOLO 只短路 permissions 层 _action_for_args 的 ask/deny 判定（hooks 亦 bypass）；
-    vault 写保护、步数预算、doom-loop 熔断不受影响（正交性断言见 test_vault_guard）。
+    vault 写保护、步数预算、doom-loop 拦截（拦本次 + 自动恢复）不受影响（正交性断言见 test_vault_guard）。
     幂等：重复 on/off 各回对应短文案；裸 /yolo 只查询不改状态。
     permission_state 为 None 时报错不崩。
     """
@@ -1500,8 +1500,8 @@ def yolo_command_text(permission_state: dict | None, thread_id: str, raw_command
         was_proxy = proxy_active(permission_state, thread_id)  # Issue #9：互斥，开 YOLO 自动关 proxy
         yolo_on(permission_state, thread_id)
         if active:
-            return "YOLO 已开启（本会话免审批；vault 写保护、步数预算与熔断仍生效）"
-        base = "YOLO 已开启：本会话所有动作免审批（vault 写保护与步数/熔断仍生效，/yolo off 关闭）"
+            return "YOLO 已开启（本会话免审批；vault 写保护、步数预算与 harness 拦截仍生效）"
+        base = "YOLO 已开启：本会话所有动作免审批（vault 写保护与步数/harness 拦截仍生效，/yolo off 关闭）"
         return base + "，替我审批已随之关闭" if was_proxy else base
     if arg == "off":
         yolo_off(permission_state, thread_id)

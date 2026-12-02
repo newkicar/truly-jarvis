@@ -1181,12 +1181,12 @@ def test_dispatch_yolo_query_on_off_full_cycle():
     assert not yolo_active(state, "ty")  # 裸查询不改状态
 
     text, _, _ = commands.dispatch_command(agent, "ty", "/yolo on", permission_state=state)
-    assert text == "YOLO 已开启：本会话所有动作免审批（vault 写保护与步数/熔断仍生效，/yolo off 关闭）"
+    assert text == "YOLO 已开启：本会话所有动作免审批（vault 写保护与步数/harness 拦截仍生效，/yolo off 关闭）"
     assert yolo_active(state, "ty")
 
     # 幂等：重复 on 回「已开启」短文案
     text, _, _ = commands.dispatch_command(agent, "ty", "/yolo on", permission_state=state)
-    assert text == "YOLO 已开启（本会话免审批；vault 写保护、步数预算与熔断仍生效）"
+    assert text == "YOLO 已开启（本会话免审批；vault 写保护、步数预算与 harness 拦截仍生效）"
     assert yolo_active(state, "ty")
 
     text, _, _ = commands.dispatch_command(agent, "ty", "/yolo off", permission_state=state)

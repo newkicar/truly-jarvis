@@ -207,6 +207,10 @@ def _cli_goal_step(thread_id: str, user_input, turn, permission_state: dict | No
     result = goals.after_turn(thread_id, turn, user_input, plan_mode=plan_mode)
     if result.prompt:
         print(commands.goal_text(thread_id))
+    if result.paused:
+        status = goals.goal_status(thread_id)
+        reason = (status.last_stop_reason if status else "") or goals.DOOM_PAUSE_STOP_REASON
+        print(f"\n  [目标已暂停] {reason}；/goal resume 续跑")
     return result.prompt
 
 
