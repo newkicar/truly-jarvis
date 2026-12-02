@@ -1325,9 +1325,21 @@ class MainWindow(QMainWindow):
                 "main", f"会话 {focus} 已不在会话列表（可能已删除），已打开新会话"
             )
             focus = None
-        target = focus or self._workspace.pick_start(root) or pres.new_session_id()
+        auto_created = False
+        target = focus or self._workspace.pick_start(root)
+        if target is None:
+            target = pres.new_session_id()
+            auto_created = True
         self._switch_to(target)
         self.refresh_tree()
+        if auto_created:
+            # #78 认知提示：切到无既有会话的项目、自动新建会话时，明确告知会话归属当前项目，
+            # 消除“他项目任务在本项目里建了对话”的误读（DB 隔离已由 probe2 证否，见 issue #78）
+            self._slot_set_persistent(
+                "main",
+                f"已为「{self._workspace.project_name(root)}」创建新会话"
+                "（该项目无既有会话，切换时自动新建）",
+            )
 
     def _on_tree_item_clicked(self, item, _col: int) -> None:
         if item.parent() is None:  # 项目节点 = 目的地
