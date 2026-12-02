@@ -238,7 +238,12 @@ class WorkspaceController:
         return self._presenter
 
     def set_last_active(self, root: Any, tid: str) -> None:
+        # #79/ADR-0021：写 last-active 只在最近一次切项目完全成功后落盘：_switch_failure 非 None
+        #（最近一次 switch_project 失败/早退）= 切换流程未完成，跳过写最近活跃（不触碰持久化状态，
+        # 断 #76 第 3 条「越点越钉」自增强环）；下次成功切换清零后重新放行。
         if root is None:
+            return
+        if self._switch_failure is not None:
             return
         self.registry.set_last_active_thread(Path(str(root)), tid)
 

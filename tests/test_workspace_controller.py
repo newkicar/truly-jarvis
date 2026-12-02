@@ -483,3 +483,105 @@ def test_static_workspace_switch_failure_reason_none():
     fake_rt = SimpleNamespace(config=SimpleNamespace(project_root="x"))
     sw = StaticWorkspace(SimpleNamespace(runtime=fake_rt), object())
     assert sw.switch_failure_reason() is None
+
+
+# ---------------------------------------------------------------- last-active write gating (#79 / ADR-0021)
+
+
+def _last_active_file(reg_dir):
+    return reg_dir / "projects.json"
+
+
+def test_set_last_active_persists_after_success():
+    """#79 回归护栏：切换成功后 set_last_active 照常落盘（既有行为不变）。"""
+    d, clean = _home()
+    try:
+        a, b = d / "a", d / "b"
+        a.mkdir()
+        b.mkdir()
+        (a / "jarvis.json").write_text("{}", encoding="utf-8")
+        (b / "jarvis.json").write_text("{}", encoding="utf-8")
+        reg, ctrl, _made, _ = _ctrl(d, a)
+        reg.add(b, now=2.0)
+        assert ctrl.switch_project(b) is not None
+        ctrl.set_last_active(b, "t1")
+        assert reg.last_active_thread(b) == "t1"
+        assert "t1" in _last_active_file(d).read_text(encoding="utf-8")
+    finally:
+        clean()
+
+
+def test_set_last_active_suppressed_after_early_return():
+    """#79 验收①②：早退（目录缺失→剪枝）后写 last-active 被抑制：剪枝重写只删条目，last-active 旧值原样保留。"""
+    d, clean = _home()
+    try:
+        a, b = d / "a", d / "b"
+        a.mkdir()
+        b.mkdir()
+        (a / "jarvis.json").write_text("{}", encoding="utf-8")
+        (b / "jarvis.json").write_text("{}", encoding="utf-8")
+        reg, ctrl, _made, _ = _ctrl(d, a)
+        reg.add(b, now=2.0)
+        assert ctrl.switch_project(b) is not None
+        ctrl.set_last_active(b, "t1")  # 成功路径落盘
+        shutil.rmtree(a)
+        assert ctrl.switch_project(a) is None  # 早退（剪枝 + 置失败标志）
+        ctrl.set_last_active(b, "t2")  # #79：被抑制
+        # 剪枝（registry.remove）自身合法重写文件（删 a 条目）；#79 守护的是 last-active 值不被触碰
+        after = _last_active_file(d).read_text(encoding="utf-8")
+        assert "t2" not in after  # 被抑制的写未落盘
+        assert '"last_active_thread": "t1"' in after  # 成功路径的旧值原样保留
+        assert reg.last_active_thread(b) == "t1"  # 旧值未改
+    finally:
+        clean()
+
+
+def test_set_last_active_rearmed_after_next_success():
+    """#79 语义：失败标志随下次成功切换清零 → last-active 写重新放行（不永久粘滞）。"""
+    d, clean = _home()
+    try:
+        a, b, c = d / "a", d / "b", d / "c"
+        for r in (a, b, c):
+            r.mkdir()
+            (r / "jarvis.json").write_text("{}", encoding="utf-8")
+        reg, ctrl, _made, _ = _ctrl(d, a)
+        reg.add(b, now=2.0)
+        reg.add(c, now=3.0)
+        assert ctrl.switch_project(b) is not None
+        ctrl.set_last_active(b, "t1")
+        shutil.rmtree(a)
+        assert ctrl.switch_project(a) is None  # 失败（剪枝）
+        assert ctrl.switch_project(c) is not None  # 成功清零
+        ctrl.set_last_active(c, "t2")
+        assert reg.last_active_thread(c) == "t2"
+    finally:
+        clean()
+
+
+def test_set_last_active_suppressed_on_init_oserror(monkeypatch):
+    """#79 验收②：OSError 早退（模拟网络盘不可达）→ last-active 写同样被抑制、持久化状态不动。"""
+    import src.gui.workspace_controller as wc
+
+    def _boom(_root):
+        raise OSError("模拟：网络盘不可达")
+
+    monkeypatch.setattr(wc, "init_project", _boom)
+    d, clean = _home()
+    try:
+        a, b = d / "a", d / "b"
+        a.mkdir()
+        b.mkdir()
+        (a / "jarvis.json").write_text("{}", encoding="utf-8")
+        (b / "jarvis.json").write_text("{}", encoding="utf-8")
+        reg, ctrl, _made, _ = _ctrl(d, a)
+        reg.add(b, now=2.0)
+        assert ctrl.switch_project(b) is not None
+        ctrl.set_last_active(b, "t1")
+        before = _last_active_file(d).read_bytes()
+        (a / "jarvis.json").unlink()  # 目录在、json 缺失 → 走 init_project 路径 → OSError 早退
+        assert ctrl.switch_project(a) is None
+        ctrl.set_last_active(b, "t2")  # #79：被抑制
+        assert _last_active_file(d).read_bytes() == before
+        assert reg.last_active_thread(b) == "t1"
+    finally:
+        clean()
