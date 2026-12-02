@@ -85,6 +85,10 @@ class _FakeTwoPresWS:
         self._active = str(Path(root))
         return self._pres.get(self._active)
 
+    def switch_failure_reason(self):
+        """#77/ADR-0020 接口平价：本 fake 已知根恒返回 presenter，None 分支不可达（防未来改 fake 炸 MainWindow）。"""
+        return None
+
     def pick_start(self, root):
         r = str(Path(root))
         last = self._last_active.get(r)

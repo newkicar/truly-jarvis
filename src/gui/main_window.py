@@ -1160,7 +1160,12 @@ class MainWindow(QMainWindow):
 
     # ---- 项目树（工单 04：项目→会话；点项目名=切换，+/−=展开；右键各自菜单）
     def _active_session_rows(self) -> list[tuple[str, bool]]:
-        """活动项目的会话行：置顶优先 + 归档过滤（同旧平铺逻辑）。返回 [(tid, is_active)]。"""
+        """活动项目的会话行：置顶优先 + 归档过滤（同旧平铺逻辑）。返回 [(tid, is_active)]。
+
+        #80/ADR-0023：active_tid 不在会话列表（新会话未落库/已删/残留）时不再置顶幽灵行——
+        陈旧会话不渲染为树叶子；点陈旧行的兜底在点击路径（_on_tree_item_clicked），
+        避免早退路径剪掉项目注册表、用户静默停留当前项目。
+        """
         reg = self.presenter.session_registry
         tids = self.presenter.session_ids()
         pinned: list[str] = []
@@ -1170,9 +1175,18 @@ class MainWindow(QMainWindow):
                 continue
             (pinned if reg.is_pinned(tid) else others).append(tid)
         ordered = pinned + others
-        if self.active_tid and self.active_tid not in ordered:
-            ordered = [self.active_tid] + ordered
         return [(tid, tid == self.active_tid) for tid in ordered]
+
+    def _tid_known(self, tid: str, pres=None) -> bool:
+        """#80/ADR-0023：会话是否仍在（指定或当前）presenter 的会话列表（checkpoint DB）中。
+
+        点击路径兜底判据：陈旧行（残留/已删/未落库新会话）不切换，且不把陈旧 tid 写回
+        last-active（越点越钉的放大效应）；_do_switch_project 成功路径传 pres=目标项目
+        presenter（切换后旧 presenter 已关）。"""
+        p = pres if pres is not None else self.presenter
+        if p is None or not tid:
+            return False
+        return tid in p.session_ids()
 
     def _session_row_label(self, tid: str, active: bool, reg, gate, done_mark: str = "") -> str:
         mark = "▸ " if active else "   "
@@ -1280,11 +1294,20 @@ class MainWindow(QMainWindow):
         self._proj_done.pop(rp_norm, None)
         if self._workspace.active_root() is not None and root == Path(str(self._workspace.active_root())):
             if focus_tid:
-                self._switch_to(focus_tid)
+                if self._tid_known(focus_tid):
+                    self._switch_to(focus_tid)
+                else:  # #80：同项目陈旧行 → 跳过切换 + 常驻提示（不写回 last-active）
+                    self._slot_set_persistent(
+                        "main", f"会话 {focus_tid} 已不在会话列表（可能已删除），已跳过切换"
+                    )
             return
         pres = self._workspace.switch_project(root)
         if pres is None:
             self.refresh_tree()  # ADR-0015：剪枝/拒绝切换 → 刷新左树（陈旧项目消失；空态由 _refresh_empty_hint 提示）
+            # #77/ADR-0020：陈旧行不再静默——controller 失败原因上状态栏（常驻层）
+            reason = self._workspace.switch_failure_reason()
+            if reason:
+                self._slot_set_persistent("main", reason)
             return
         self.presenter = pres
         self._compact_action.setEnabled(True)  # 空态→活跃：恢复自动压缩菜单项
@@ -1294,7 +1317,15 @@ class MainWindow(QMainWindow):
         self.input_bar.btn_send.setEnabled(True)
         self._teardown_panes()
         self._update_title()
-        target = focus_tid or self._workspace.pick_start(root) or pres.new_session_id()
+        # #80/ADR-0023：focus_tid 仅当仍属目标项目会话列表才信任；否则回退新会话 + 提示
+        #（pick_start 已自校验 last-active 存活；new_session_id 为新会话，按定义免校验）
+        focus = focus_tid
+        if focus is not None and not self._tid_known(focus, pres):
+            self._slot_set_persistent(
+                "main", f"会话 {focus} 已不在会话列表（可能已删除），已打开新会话"
+            )
+            focus = None
+        target = focus or self._workspace.pick_start(root) or pres.new_session_id()
         self._switch_to(target)
         self.refresh_tree()
 
@@ -1306,8 +1337,13 @@ class MainWindow(QMainWindow):
             proj = item.parent().data(0, _PROJ_ROLE)
             if Path(str(proj)) != Path(str(self._workspace.active_root())):
                 self._do_switch_project(proj, focus_tid=tid)
-            else:
+            elif self._tid_known(tid):
                 self._switch_to(tid)
+            else:  # #80：防御性兜底——活动项目下的陈旧行（渲染后被删/残留）→ 提示，不切换
+                self._slot_set_persistent(
+                    "main",
+                    f"会话 {tid} 已不在会话列表（可能已删除或属于其他项目），已跳过切换",
+                )
 
     def _on_tree_item_double_clicked(self, item, _col: int) -> None:
         # 项目节点：单击已是「切进」目的地，双击不再重复/改名（改名走右键）
