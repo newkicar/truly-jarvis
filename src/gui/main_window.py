@@ -31,7 +31,7 @@ from src.gui.image_strip import build_image_submit, save_clipboard_image_to_temp
 from src.gui.image_widgets import ImageStrip
 from src.gui.input_bar import InputBar
 from src.gui.notify_channels import make_hooks
-from src.gui.notify_policy import TaskNotifier
+from src.gui.notify_policy import ApprovalEvent, TaskNotifier
 from src.gui.pane import RENDER_BATCH_MS, ChatPane
 from src.gui.queue_strip import QueueStrip
 from src.gui.runtime import GuiPresenter
@@ -1985,7 +1985,12 @@ class MainWindow(QMainWindow):
             p = self._ensure_pane(tid)
         p.append_card(card_widget_from_payload(payload))
         p.awaiting_card = True
+        self._fire_approval_sound(tid)  # #81 审批音：HITL 审批 UI 展示即播（yolo/allow 上游短路，不会走到这里）
         self._refresh_running_badge()
+
+    def _fire_approval_sound(self, tid: str) -> None:
+        """#81 审批音触发点：fire 绝不外抛（通道异常→状态串），主线程直接调用安全。"""
+        self._notifier.fire(ApprovalEvent(thread_id=tid))
 
     def _on_focus_input(self, tid: str) -> None:
         if not self._tid_owned(tid):  # #43：外部项目焦点事件不得抢当前视图键盘焦点
