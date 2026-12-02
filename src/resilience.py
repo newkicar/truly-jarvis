@@ -223,7 +223,13 @@ class StepBudgetMiddleware(AgentMiddleware):
 
 
 DOOM_LOOP_THRESHOLD = 3
-DOOM_LOOP_HARD_LIMIT = 5
+# 软引导阈值：同名/近似参数连续 N 次失败，第 N 次起在失败结果尾部追加「禁止原样重试」。
+DOOM_BLOCK_AT = 4
+# 拦「本次」阈值：S >= 4（即已连续 4 次失败）且本次参数与上次执行近似 -> 不执行本次调用。
+DOOM_LOOP_JACCARD = 0.5
+# 参数近似判定阈值（token 集 Jaccard）：>= 视为「同/近似参数」，< 视为实质变化（自动恢复）。
+DOOM_PAUSE_AT = 8
+# 同名同参被拦截连击 C >= 8：拦截结果追加 harness 暂停信号，活动目标由 goals 自动暂停。
 
 DOOM_LOOP_GUIDANCE = (
     "\n\n[系统提示] 该调用已连续 {n} 次以相同参数失败。禁止原样重试。"
@@ -231,11 +237,24 @@ DOOM_LOOP_GUIDANCE = (
     "若连续换方案仍失败，停下向用户报告已尝试清单与卡点。"
 )
 
-DOOM_LOOP_HARD_BREAK = (
-    "[harness 拒绝执行] 该调用已连续 {n} 次以相同参数失败，本次调用在执行前已被 harness 拦截。"
-    "同名同参的后续调用同样会被拒绝——继续原样重试只会得到本消息。\n"
-    "必须换方法类别（换工具 / 换路径形态 / 换入口；微调参数或引号不算），"
-    "或立即停下向用户报告「已尝试清单 + 报错原文 + 卡点」。"
+DOOM_BLOCK_GUIDANCE = (
+    "[harness 拦截本次] 该工具已连续 {n} 次以相同/近似参数失败，本次调用未执行。"
+    "拦截只针对本次，工具不会被永久锁定：一旦参数发生实质变化（换工具 / 换方法类别 / "
+    "换入口；微调参数或引号不算），下一次调用会自动恢复执行。"
+    "请先诊断根因（读报错信息、检查前置条件），换一种方法类别再试；"
+    "仍无进展则停下向用户报告「已尝试清单 + 报错原文 + 卡点」。"
+)
+
+DOOM_BLOCK_ESCALATION = (
+    "\n这是第 {b} 次被拦截——说明原方案已连续多轮失败。请不要再逐词微调参数，"
+    "必须换方法类别（换工具 / 换数据源 / 换入口）；若已连续多方案仍失败，"
+    "立即停下向用户报告「已尝试清单 + 报错原文 + 卡点」。"
+)
+
+DOOM_PAUSE_SIGNAL = (
+    "\n[harness 暂停信号] 已连续 {n} 次同名同参调用被拦截。若当前有活动目标，"
+    "harness 将自动暂停该目标（/goal resume 可续跑），避免弱模型空转烧预算；"
+    "续跑前请先确认已换方法类别。"
 )
 
 TOOL_ERROR_GUIDANCE = (
@@ -296,21 +315,28 @@ class ToolErrorBoundaryMiddleware(AgentMiddleware):
 
 
 class DoomLoopMiddleware(AgentMiddleware):
-    """复读机防御（对标 opencode doom_loop）：同名同参且失败连续 N 次 → 注入引导。
+    """复读机防御（对标 opencode doom_loop）：同名/近似参数连续 N 次失败 -> 软引导；
+    第 4 次连发拦截「本次」调用，参数实质变化即自动恢复，工具永不锁定。
 
-    检测器保持愚蠢：只认「完全相同的失败调用」；成功或参数变化即清零，
-    不误伤合法轮询。
-
-    两级处置（0006 课原则：提示词是建议，代码才是边界）：
-    - threshold（默认 3）：软引导——失败结果后附加换方案提示；
-    - hard_limit（默认 5）：硬熔断——**不再执行工具**，直接返回 error ToolMessage，
-      物理切断原样重试路径。弱模型无视软引导时由代码强制刹车。
+    原则「提示词是建议，代码才是边界」——但边界只锁「本次」调用，不锁工具本身。
+    检测器保持愚蠢：参数 token 集（只取值；点号 id 作为一个 token；JSON 键不参与）
+    做 Jaccard 相似度，三档处置：
+    - threshold（默认 3）：软引导——连续 3 次失败，失败结果尾部附加「禁止原样重试」提示；
+    - block_at（默认 4）：拦本次——第 5 次调用时若 S>=4 且参数与上次**执行**的调用近似
+      （Jaccard >= DOOM_LOOP_JACCARD），不执行工具、返回 error ToolMessage；
+      下一次调用参数实质变化（与上次执行的参数明显不同、低于阈值）即自动恢复执行，
+      工具不会被永久锁定；
+    - 同名同参被拦截连击 C >= DOOM_PAUSE_AT：拦截结果追加 harness 暂停信号，
+      消费方（goals.after_turn）对活动目标自动暂停，/goal resume 可续跑。
 
     失败判定有两类信号：
     - ToolMessage.status == "error"（工具层错误）；
     - execute 类工具的 exit code（deepagents execute 失败时 status 仍是
       success，退出码体现在内容尾部状态行
       "[Command failed with exit code N]" / "[Command succeeded with exit code 0]"）。
+
+    作用域 = thread_id × 工具名；S/C/B 计数与「上次执行」基线按会话各自存储
+    （全新实例 / 会话隔离，互不影响）。
     """
 
     _CMD_STATUS_RE = re.compile(r"\[Command (succeeded|failed) with exit code (\d+)\]")
@@ -318,17 +344,25 @@ class DoomLoopMiddleware(AgentMiddleware):
     def __init__(
         self,
         threshold: int = DOOM_LOOP_THRESHOLD,
-        hard_limit: int = DOOM_LOOP_HARD_LIMIT,
+        block_at: int = DOOM_BLOCK_AT,
+        jaccard: float = DOOM_LOOP_JACCARD,
         on_streak: Callable[[tuple[str, str], bool, str], None] | None = None,
+        on_block: Callable[[tuple[str, str], str, int, bool], None] | None = None,
     ):
         super().__init__()
         self.threshold = max(2, int(threshold))
-        self.hard_limit = max(self.threshold + 1, int(hard_limit))
-        self._streaks: dict[tuple[str, str], int] = {}
-        # #27: 可选连击回调（signature, failed, thread_id）——仅观测路径触发
-        # （wrap 预检硬熔断 / 结果替换硬兜底均不触发，无观测不算事件）；
+        self.block_at = max(self.threshold + 1, int(block_at))
+        self.jaccard = float(jaccard)
+        # 按 thread × 工具名：S=失败连击、C=同名同参连发计数（执行+拦截）、
+        # B=本次拦截累计、L_canon/L_tokens=上次**执行**的调用参数（恢复判定基线）。
+        self._state: dict[tuple[str, str], dict] = {}
+        # #27: 可选连击回调 (signature, failed, thread_id)——仅观测路径触发
+        # （只有工具实际执行过；拦截路径不触发 on_streak，无观测不算事件）；
         # best-effort：回调异常吞没（logging.warning），不扰动工具链。
         self._on_streak = on_streak
+        # 拦截事件回调 (signature, thread_id, 连发计数 C, 是否严格同参)；
+        # best-effort：异常吞没，不扰动工具链。
+        self._on_block = on_block
 
     @property
     def name(self) -> str:
@@ -347,17 +381,76 @@ class DoomLoopMiddleware(AgentMiddleware):
             return cmd_status == "failed" or code != "0"
         return False
 
-    def _hard_break(self, request):
+    def _entry(self, tool: str, thread_id: str) -> dict:
+        return self._state.setdefault(
+            (tool, thread_id),
+            {"S": 0, "C": 0, "B": 0, "L_canon": "", "L_tokens": frozenset()},
+        )
+
+    @staticmethod
+    def _args_of(request) -> object:
+        tool_call = getattr(request, "tool_call", None) or {}
+        return tool_call.get("args") or {}
+
+    def _pre_check(self, request):
+        """第 5 次调用提前拦「本次」：S>=block_at 且参数近似上次执行 -> 不执行。
+
+        拦截只更新 B/C，**不更新 L_*（自动恢复以「上次执行的调用」为基准，
+        而非被拦截的调用）。命中拦截返回 error ToolMessage，否则 None。
+        """
+        tool, thread_id = _request_scope(request)
+        st = self._entry(tool, thread_id)
+        jacc = token_similarity(arg_tokens(self._args_of(request)), st["L_tokens"])
+        if st["S"] >= self.block_at and jacc >= self.jaccard:
+            sig = _tool_signature(request)
+            exact = sig[1] == st["L_canon"] or not st["L_canon"]
+            st["B"] += 1
+            st["C"] = st["C"] + 1 if exact else 0
+            self._emit_block(request, sig, st, exact)
+            return self._block_message(request, st)
+        return None
+
+    def _block_message(self, request, st: dict):
         from langchain_core.messages import ToolMessage
 
         tool_call = getattr(request, "tool_call", None) or {}
-        sig = _tool_signature(request)
+        content = DOOM_BLOCK_GUIDANCE.format(n=st["S"])
+        if st["B"] >= 2:
+            content += DOOM_BLOCK_ESCALATION.format(b=st["B"])
+        if st["C"] >= DOOM_PAUSE_AT:
+            content += DOOM_PAUSE_SIGNAL.format(n=st["C"])
         return ToolMessage(
-            content=DOOM_LOOP_HARD_BREAK.format(n=self._streaks.get(sig, 0) + 1),
+            content=content,
             name=str(tool_call.get("name", "?")),
             tool_call_id=str(tool_call.get("id", "")),
             status="error",
         )
+
+    def _post(self, request, result):
+        tool, thread_id = _request_scope(request)
+        st = self._entry(tool, thread_id)
+        sig = _tool_signature(request)
+        canon = sig[1]
+        tokens = arg_tokens(self._args_of(request))
+        if not self._is_failure(result):
+            # 成功：全部计数清零，刷新「上次执行」基线。
+            st["S"] = st["C"] = st["B"] = 0
+            st["L_canon"], st["L_tokens"] = canon, tokens
+            self._emit_streak(request, sig, False)
+            return result
+        # 失败：与上次执行近似则 S 累加，实质不同则重新武装（S=1）。
+        j_prev = token_similarity(tokens, st["L_tokens"])
+        st["S"] = st["S"] + 1 if j_prev >= self.jaccard else 1
+        exact = canon == st["L_canon"] or not st["L_canon"]
+        st["C"] = st["C"] + 1 if exact else 0
+        st["B"] = 0
+        st["L_canon"], st["L_tokens"] = canon, tokens
+        self._emit_streak(request, sig, True)
+        if st["S"] >= self.threshold:
+            content = getattr(result, "content", "")
+            if isinstance(content, str):
+                result.content = f"{content}{DOOM_LOOP_GUIDANCE.format(n=st['S'])}"
+        return result
 
     def _emit_streak(self, request, sig: tuple[str, str], failed: bool) -> None:
         """#27: 观测路径连击事件外发（best-effort，异常吞没不扰动工具链）。"""
@@ -369,44 +462,38 @@ class DoomLoopMiddleware(AgentMiddleware):
         except Exception:  # noqa: BLE001 — 观测器故障不得影响执行
             logging.warning("doom-loop on_streak 回调异常（吞没）", exc_info=True)
 
-    def _augment(self, request, result):
-        sig = _tool_signature(request)
-        if not self._is_failure(result):
-            self._streaks.pop(sig, None)
-            self._emit_streak(request, sig, False)
-            return result
-        count = self._streaks.get(sig, 0) + 1
-        self._streaks[sig] = count
-        if count >= self.hard_limit:
-            # 兜底（正常路径在 wrap_tool_call 预检已拦截）：结果替换为硬熔断。
-            # 无观测 → 不发 on_streak（预检路径同理，契约：只有实际执行过的事件外发）。
-            return self._hard_break(request)
-        self._emit_streak(request, sig, True)
-        if count < self.threshold:
-            return result
-        content = getattr(result, "content", "")
-        result.content = f"{content}{DOOM_LOOP_GUIDANCE.format(n=count)}"
-        return result
+    def _emit_block(self, request, sig: tuple[str, str], st: dict, exact: bool) -> None:
+        """拦截事件外发（观测路径，best-effort，异常吞没不扰动工具链）。"""
+        if self._on_block is None:
+            return
+        tid = _request_scope(request)[1]
+        try:
+            self._on_block(sig, tid, st["C"], exact)
+        except Exception:  # noqa: BLE001 — 观测器故障不得影响执行
+            logging.warning("doom-loop on_block 回调异常（吞没）", exc_info=True)
 
     def wrap_tool_call(self, request, handler):
-        # 预检提前一档：第 hard_limit 次尝试在执行前拦截（工具总共最多执行 hard_limit-1 次）。
-        if self._streaks.get(_tool_signature(request), 0) >= self.hard_limit - 1:
-            return self._hard_break(request)
-        return self._augment(request, handler(request))
+        blocked = self._pre_check(request)
+        if blocked is not None:
+            return blocked
+        return self._post(request, handler(request))
 
     async def awrap_tool_call(self, request, handler):
-        if self._streaks.get(_tool_signature(request), 0) >= self.hard_limit - 1:
-            return self._hard_break(request)
-        return self._augment(request, await handler(request))
+        blocked = self._pre_check(request)
+        if blocked is not None:
+            return blocked
+        return self._post(request, await handler(request))
 
     def reset(self) -> None:
-        self._streaks.clear()
+        self._state.clear()
 
 
 STAGNATION_WINDOW = 6
-STAGNATION_SOFT = 3
-STAGNATION_HARD = 6
-STAGNATION_JACCARD = 0.7
+STAGNATION_SOFT = 4
+# 软引导阈值：同一工具近似参数调用连续累积 N 次，第 N 次起在结果尾部追加「换方法类别」提醒；
+# 不拦截（对标 codex：不限制合法调用频率），只提示模型正在原地打转。
+STAGNATION_JACCARD = 0.5
+# 参数近似判定阈值（token 集 Jaccard）：>= 视为「近似参数」（累加），< 视为实质不同（立即清零）。
 
 STAGNATION_SOFT_GUIDANCE = (
     "\n\n[系统提示] {tool} 已连续 {n} 次以高度相似的参数被调用——"
@@ -415,36 +502,48 @@ STAGNATION_SOFT_GUIDANCE = (
     "③ 仍卡住则停下向用户报告「已尝试什么、缺什么、卡点」。"
 )
 
-STAGNATION_HARD_BREAK = (
-    "[harness 拒绝执行] {tool} 已连续 {n} 次以高度相似的参数被调用，"
-    "本次调用在执行前已被 harness 拦截——继续沿此方向不会带来新信息。"
-    "请改用已获取的信息直接作答，或换方法类别（换工具 / 换数据源 / 换入口）；"
-    "仍卡住则向用户报告「已尝试清单 + 缺什么 + 卡点」。"
-)
-
-# 硬熔断 error ToolMessage 的前缀标记（测试 / harness 文桉共用同一出处）。
-STAGNATION_BLOCKED_MARKER = "[harness 拒绝执行]"
-
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+# 点号 id（模块路径 / 包名 / URL 段）整体保留为单个 token，避免拆碎后误判「近似」。
+_DOTTED_ID_RE = re.compile(r"[a-z0-9]+(?:\.[a-z0-9]+)+")
+
+
+def _value_texts(args: object) -> list[str]:
+    """提取参数「值」的文本（JSON 键名不参与；None 跳过；标量转小写字符串）。"""
+    texts: list[str] = []
+    if isinstance(args, dict):
+        for value in args.values():
+            texts.extend(_value_texts(value))
+    elif isinstance(args, (list, tuple, set)):
+        for item in args:
+            texts.extend(_value_texts(item))
+    elif args is None:
+        pass
+    elif isinstance(args, str):
+        texts.append(args.lower())
+    else:
+        texts.append(str(args).lower())
+    return texts
 
 
 def arg_tokens(args: object) -> frozenset[str]:
-    """把工具参数规范化成 token 集（纯 stdlib；CJK 用双字）。
+    """把工具参数「值」规范化成 token 集（纯 stdlib；CJK 用双字）。
 
-    用于「近似重复」的 Jaccard 相似度：ASCII 保留 [a-z0-9]{2,}
-    （避免单数字/符号误判）；CJK 取连续段的字符双字（「长春」相邻 -> ["长春"]，
-    单个 CJK 段贡献该字符本身），让中文查询一字之差仍算高度相似。None/空 -> frozenset()。
+    用于「近似重复」的 Jaccard 相似度：只取参数值分词（JSON 键名不参与——
+    旧实现 json.dumps 整表连键名一起分词，{'a':1} 与 {'b':1} 会因键名差异
+    误判不近似）；点号 id（如 my.tool.sub）作为整体 token；ASCII 其余保留
+    [a-z0-9]{2,}（避免单数字/符号误判）；CJK 取连续段的字符双字（「长春」
+    相邻 -> ["长春"]，单个 CJK 段贡献该字符本身）。None/空 -> frozenset()。
     """
     if args is None:
         return frozenset()
-    try:
-        text = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        text = repr(args)
-    text = text.lower()
-    tokens: list[str] = _ASCII_TOKEN_RE.findall(text)
-    for run in _CJK_RUN_RE.findall(text):
+    text = "\n".join(_value_texts(args))
+    if not text.strip():
+        return frozenset()
+    masked = _DOTTED_ID_RE.sub(" ", text)
+    tokens: list[str] = _DOTTED_ID_RE.findall(text)
+    tokens.extend(_ASCII_TOKEN_RE.findall(masked))
+    for run in _CJK_RUN_RE.findall(masked):
         if len(run) == 1:
             tokens.append(run)
         else:
@@ -480,30 +579,29 @@ def _request_scope(request) -> tuple[str, str]:
 
 
 class StagnationGuardMiddleware(AgentMiddleware):
-    """停滞防御（doom-loop 的泛化）：同一工具以高度相似参数成功 N 次连发 -> 注入引导 / 硬熔断。
+    """停滞防御（doom-loop 的泛化）：同一工具以高度相似参数成功 N 次连发 -> 软引导；不拦截。
 
-    补 DoomLoopMiddleware 的盲区：DoomLoop 只抓「精确重复签名 且 失败」；
+    补 DoomLoopMiddleware 的盲区：DoomLoop 只抓「失败连击」；
     「调用全成功 + 参数每次加一个词」（逐词堆砌式搜索）才是烧穿步数预算的常见
     现实病灶——检测器必须认「成功但不前进」。检测器保持愚蠢：参数 token 集
-    （ASCII 字母数字 + CJK 双字）做 Jaccard，滑窗 STAGNATION_WINDOW、阈值
-    STAGNATION_JACCARD；两级处置同 doom-loop：
-    - STAGNATION_SOFT（3 次）：软引导——成功结果尾部追加换方案提示；
-    - STAGNATION_HARD（6 次）：硬熔断——不执行工具，直接返回 error ToolMessage。
+    （只取值；点号 id 作为一个 token；JSON 键不参与；ASCII 字母数字 + CJK 双字）
+    做 Jaccard，滑窗 STAGNATION_WINDOW、阈值 STAGNATION_JACCARD；
+    不拦截，只软引导（对标 codex：不限制合法调用频率）——
+    第 STAGNATION_SOFT（4）次起在结果尾部追加「换方法类别」提示，工具永远执行。
     作用域 = thread_id，各会话独立计数；不同工具独立计数；
     参数显著不同（相似度 < 阈值）立即清零 streak，合法批量工作 / fan-out 不误伤。
+    实例有状态，不共享（每个 agent 各自构造）。
     """
 
     def __init__(
         self,
         window: int = STAGNATION_WINDOW,
         soft: int = STAGNATION_SOFT,
-        hard: int = STAGNATION_HARD,
         jaccard: float = STAGNATION_JACCARD,
     ):
         super().__init__()
         self.window = max(2, int(window))
         self.soft = max(2, int(soft))
-        self.hard = max(self.soft + 1, int(hard))
         self.jaccard = float(jaccard)
         self._windows: dict[str, dict[str, deque[frozenset[str]]]] = {}
         self._streaks: dict[str, dict[str, int]] = {}
@@ -531,17 +629,6 @@ class StagnationGuardMiddleware(AgentMiddleware):
             tool, deque(maxlen=self.window)
         ).append(tokens)
 
-    def _hard_break(self, request, tool: str, streak: int):
-        from langchain_core.messages import ToolMessage
-
-        tool_call = getattr(request, "tool_call", None) or {}
-        return ToolMessage(
-            content=STAGNATION_HARD_BREAK.format(n=streak, tool=tool),
-            name=tool,
-            tool_call_id=str(tool_call.get("id", "")),
-            status="error",
-        )
-
     def _pre_check(self, request) -> tuple[str, str, frozenset[str], int]:
         tool, scope = _request_scope(request)
         args = (getattr(request, "tool_call", None) or {}).get("args") or {}
@@ -550,9 +637,6 @@ class StagnationGuardMiddleware(AgentMiddleware):
         return tool, scope, tokens, streak
 
     def _post(self, request, tool, scope, tokens, streak, result):
-        if streak >= self.hard:
-            # 兜底（正常路径已在 wrap/awrap 预检拦截）：不执行，返回 error。
-            return self._hard_break(request, tool, streak)
         self._record(scope, tool, tokens)
         if streak >= self.soft:
             content = getattr(result, "content", "")
@@ -562,14 +646,10 @@ class StagnationGuardMiddleware(AgentMiddleware):
 
     def wrap_tool_call(self, request, handler):
         tool, scope, tokens, streak = self._pre_check(request)
-        if streak >= self.hard:
-            return self._hard_break(request, tool, streak)
         return self._post(request, tool, scope, tokens, streak, handler(request))
 
     async def awrap_tool_call(self, request, handler):
         tool, scope, tokens, streak = self._pre_check(request)
-        if streak >= self.hard:
-            return self._hard_break(request, tool, streak)
         return self._post(request, tool, scope, tokens, streak, await handler(request))
 
     def reset(self) -> None:
@@ -581,8 +661,9 @@ class StagnationGuardMiddleware(AgentMiddleware):
 # 无进展守卫（执行韧性四期，结果级检测）
 # ---------------------------------------------------------------------------
 
-NO_PROGRESS_SOFT = 3
-NO_PROGRESS_HARD = 5
+NO_PROGRESS_SOFT = 10
+# 软引导阈值：同一工具结果连续 N 次未带来新信息，第 N 次起在结果尾部追加「换方法类别」提醒；
+# 不拦截（对标 codex：不限制合法调用频率）——连到 10 次只提醒，工具永远执行。
 NO_PROGRESS_NO_OUTPUT = "<no output>"
 
 NO_PROGRESS_SOFT_GUIDANCE = (
@@ -591,15 +672,6 @@ NO_PROGRESS_SOFT_GUIDANCE = (
     "注意：微调参数不是换方案。请换方法类别"
     "（换工具 / 换数据源 / 脚本落盘再执行 / 直接用已有信息作答）；"
     "仍不行则向用户报告「已尝试清单 + 缺什么 + 卡点」。"
-)
-
-NO_PROGRESS_HARD_BREAK = (
-    STAGNATION_BLOCKED_MARKER
-    + " {tool} 已连续 {n} 次工具调用未带来新信息（空白或与前次相同）。"
-    "本次调用在执行前已被 harness 拦截——继续沿此方向不会带来新信息。"
-    "请改用已获取的信息直接作答，或换方法类别"
-    "（换工具 / 换数据源 / 脚本落盘再执行 / 直接用已有信息作答）；"
-    "仍卡住则向用户报告「已尝试清单 + 缺什么 + 卡点」。"
 )
 
 
@@ -629,40 +701,28 @@ def is_no_progress(prev_fp: str | None, fp: str, content: object) -> bool:
     return False
 
 class NoProgressGuardMiddleware(AgentMiddleware):
-    """无进展守卫（结果级，执行韧性四期）：连续 3 次结果无新信息 -> 软引导 / 第 5 次硬熔断。
+    """无进展守卫（结果级，执行韧性四期）：连续 10 次结果无新信息 -> 软引导；不拦截。
 
     补 DoomLoop / Stagnation 的盲区：二者看「参数」（精确重复 / 近似重复），
     不看「结果」——同一类命令靠微调参数连续成功、或 cmd 多行截断的
     空输出（exit 0 + <no output>，甚至不算失败）都能穿过参数级检测器。
-    检测器保持愚蠢：结果内容指纹 + 空输出标记，两级处置：
-    - NO_PROGRESS_SOFT（3 次）：软引导——结果尾部追加「换方法类别」提示；
-    - NO_PROGRESS_HARD（5 次）：预检硬熔断——不执行工具，直接返回 error ToolMessage。
+    检测器保持愚蠢：结果内容指纹 + 空输出标记；
+    不拦截，只软引导（对标 codex：不限制合法调用频率）——
+    第 NO_PROGRESS_SOFT（10）次起在结果尾部追加「换方法类别」提示，工具永远执行。
     作用域 = thread_id × 工具名（各会话 / 各工具独立计数）；有进展立即清零 streak，
     合法批量工作（每次结果不同的 grep / 翻页类调用）不误伤。
     实例有状态，不共享（每个 agent 各自构造）；见 AGENTS.md 执行韧性四期。
     """
 
-    def __init__(self, soft: int = NO_PROGRESS_SOFT, hard: int = NO_PROGRESS_HARD):
+    def __init__(self, soft: int = NO_PROGRESS_SOFT):
         super().__init__()
         self.soft = max(2, int(soft))
-        self.hard = max(self.soft + 1, int(hard))
         self._streaks: dict[str, dict[str, int]] = {}
         self._last_fp: dict[str, dict[str, str]] = {}
 
     @property
     def name(self) -> str:
         return "no-progress-guard"
-
-    def _hard_break(self, request, tool: str, streak: int):
-        from langchain_core.messages import ToolMessage
-
-        tool_call = getattr(request, "tool_call", None) or {}
-        return ToolMessage(
-            content=NO_PROGRESS_HARD_BREAK.format(n=streak, tool=tool),
-            name=tool,
-            tool_call_id=str(tool_call.get("id", "")),
-            status="error",
-        )
 
     def _post(self, request, tool: str, scope: str, result):
         content = getattr(result, "content", "")
@@ -674,9 +734,6 @@ class NoProgressGuardMiddleware(AgentMiddleware):
         if is_no_progress(prev, fp, content):
             streak = streaks.get(tool, 0) + 1
             streaks[tool] = streak
-            if streak >= self.hard:
-                # 兜底（正常路径已在 wrap/awrap 预检拦截）：不执行，返回 error。
-                return self._hard_break(request, tool, streak)
             if streak >= self.soft and isinstance(content, str):
                 result.content = content + NO_PROGRESS_SOFT_GUIDANCE.format(
                     n=streak, tool=tool
@@ -685,24 +742,20 @@ class NoProgressGuardMiddleware(AgentMiddleware):
             streaks[tool] = 0
         return result
 
-    def _pre_check(self, request) -> tuple[str, str, int]:
+    def _pre_check(self, request) -> tuple[str, str]:
         tool, scope = _request_scope(request)
-        streak = self._streaks.get(scope, {}).get(tool, 0)
-        return tool, scope, streak
+        return tool, scope
 
     def wrap_tool_call(self, request, handler):
-        tool, scope, streak = self._pre_check(request)
-        if streak >= self.hard - 1:
-            return self._hard_break(request, tool, streak)
-        return self._post(request, tool, scope, handler(request))
+        tool, scope = self._pre_check(request)
+        result = handler(request)
+        return self._post(request, tool, scope, result)
 
     async def awrap_tool_call(self, request, handler):
-        tool, scope, streak = self._pre_check(request)
-        if streak >= self.hard - 1:
-            return self._hard_break(request, tool, streak)
-        return self._post(request, tool, scope, await handler(request))
+        tool, scope = self._pre_check(request)
+        result = await handler(request)
+        return self._post(request, tool, scope, result)
 
     def reset(self) -> None:
         self._streaks.clear()
         self._last_fp.clear()
-

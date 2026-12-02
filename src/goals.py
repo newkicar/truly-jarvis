@@ -15,7 +15,7 @@
 - 收口：after_turn（文件尾「回合后收口」区）把 判定→记账→预算终态标记
   序列统一成单一入口（CLI/TUI/GUI 三前端只做薄适配：入队/打印/重投留在
   适配器），active 门控记账+出 prompt，预算终态标记无门控。
-- 纪律（双 prompt）：微调参数≠换方案；harness 拦截的命令不许重发；complete
+- 纪律（双 prompt）：微调参数≠换方案；harness 拦截只拦本次、参数实质变化即自动恢复；complete
   必须附审计证据；预算耗尽轮 = 收尾交接轮（禁开新工作）。
 """
 from __future__ import annotations
@@ -144,6 +144,35 @@ def clear_execute_failures(thread_id: str | None = None) -> None:
         _EXEC_FAILURE_STREAKS.clear()
     else:
         _EXEC_FAILURE_STREAKS.pop(str(thread_id), None)
+
+
+# #66: harness 拦截信号（DoomLoop on_block 精确参数命中）连击 pending → 目标自动暂停。
+# 仅内存 flag，作用域同 #27：thread_id × goal_id；after_turn 消费即清，goal_resume 清旗。
+DOOM_PAUSE_TOLERANCE = 8
+DOOM_PAUSE_STOP_REASON = "harness 拦截信号（同名同参拦截连击）"
+_DOOM_PAUSE_FLAGS: dict[str, dict[int, bool]] = {}
+
+
+def note_doom_pause(thread_id: str, goal_id=None) -> None:
+    """goal 拦截后记 pending doom 暂停 flag（仅内存；after_turn 消费即清）。goal_id None → no-op。"""
+    if goal_id is None:
+        return
+    _DOOM_PAUSE_FLAGS.setdefault(str(thread_id), {})[goal_id] = True
+
+
+def doom_pause_flag(thread_id: str, goal_id=None) -> bool:
+    """只读当前 doom 暂停 pending flag；goal_id None → False。"""
+    if goal_id is None:
+        return False
+    return bool(_DOOM_PAUSE_FLAGS.get(str(thread_id), {}).get(goal_id, False))
+
+
+def clear_doom_pause(thread_id: str | None = None) -> None:
+    """清 doom 暂停 flag：thread_id=None 全清；否则仅清该线程。用于 after_turn 消费后 / goal_resume 重启与测试清理。"""
+    if thread_id is None:
+        _DOOM_PAUSE_FLAGS.clear()
+    else:
+        _DOOM_PAUSE_FLAGS.pop(str(thread_id), None)
 
 
 def goal_input_label(text: str | None) -> str | None:
@@ -402,8 +431,17 @@ def goal_set(  # noqa: C901
     return goal
 
 
-def goal_pause(path: Path | None = None, thread_id: str = "", expected_goal_id: int | None = None) -> Goal:
-    """active → paused；已 paused 显式报错；终态 → TerminalGoalError；无记录 → NoGoalError。"""
+def goal_pause(
+    path: Path | None = None,
+    thread_id: str = "",
+    expected_goal_id: int | None = None,
+    stop_reason: str = "",
+) -> Goal:
+    """active → paused；已 paused 显式报错；终态 → TerminalGoalError；无记录 → NoGoalError。
+
+    stop_reason 非空（#66）→ 同一次原子写内 last_stop_reason 落痕 + pop pending_approval
+    （/goal resume 重启手柄可读原因，#27 blocked 同款留痕方式）。
+    """
     goals, rec, target = _require_record(path, thread_id)
     status = str(rec.get("status", GOAL_ACTIVE))
     _check_version(rec, expected_goal_id)
@@ -411,6 +449,10 @@ def goal_pause(path: Path | None = None, thread_id: str = "", expected_goal_id: 
         raise TerminalGoalError("goal 已终态（" + status + "），不可暂停；/goal clear 后重建")
     if status != GOAL_ACTIVE:
         raise GoalError("goal 已暂停，无需再 pause；继续请 /goal resume")
+    stop_reason = str(stop_reason).strip()
+    if stop_reason:
+        rec["last_stop_reason"] = stop_reason
+        rec.pop("pending_approval", None)
     rec["status"] = GOAL_PAUSED
     goals[thread_id] = rec
     _atomic_write(target, goals)
@@ -464,6 +506,7 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
     rec.pop("pending_approval", None)  # #47
     clear_empty_turns(thread_id)
     clear_execute_failures(thread_id)
+    clear_doom_pause(thread_id)  # #66: harness 拦截自动暂停 pending flag
     rec["status"] = GOAL_ACTIVE
     goals[thread_id] = rec
     _atomic_write(target, goals)
@@ -807,7 +850,7 @@ def continuation_prompt(goal: Goal, next_turns_used: int | None = None) -> str:
     return (
         "[目标续跑 {0}/{1}] 自动续跑目标「{2}」。纪律：\n"
         "1) 逐条审计目标：哪些条目已完成（附证据）、哪些未完成；\n"
-        "2) 对未完成部分继续执行——微调参数≠换方案，harness 拦截的命令不许重发；不做目标外工作；\n"
+        "2) 对未完成部分继续执行——微调参数≠换方案；harness 拦截只拦本次，参数实质变化即自动恢复；不做目标外工作；\n"
         "3) 全部条目达成后必须调用 complete_goal 并附审计证据（命令输出/测试结果/文件变更清单），无证据不得标记完成；\n"
         "4) 若确实没有可执行动作则本轮不发起工具调用（自动续跑链自然终止）；\n"
         "5) 续跑不得缩小目标或更改成功标准；完成判定以原始 objective 为准。".format(
@@ -868,12 +911,16 @@ class AfterTurnResult:
     - #47 no_stop_mark 路由：kind=none 且 no_stop_mark=True（源 B 待审批）走
       goal_note_pending_approval，goal 保持 active 且带 pending_approval 标记（不写
       last_stop_reason）；blocked=True 仅由 3 连空回合触发源产生
+    - #66 paused: 本轮 harness 拦截信号（同名同参拦截连击达 DOOM_PAUSE_TOLERANCE）把 goal
+      成功升级进 paused（True；前端据此 notify /goal resume 续跑）；存储 GoalError
+      吞没后保持 False
     """
 
     kind: str
     prompt: str | None = None
     budget_marked: bool = False
     blocked: bool = False
+    paused: bool = False
 
 
 def after_turn(  # noqa: C901
@@ -901,6 +948,9 @@ def after_turn(  # noqa: C901
     4. #47: 断链留痕分流——kind=none 且 no_stop_mark=True（源 B 待审批）→
        goal_note_pending_approval（pending_approval 标记，不写 last_stop_reason）；
        其余断链 → goal_note_stop_reason；3 连空回合触发源升级 blocked（goal_block）
+    4b. #66: 内存 harness 拦截 pending flag（doom_pause_flag）active 且 goal active →
+         goal_pause(stop_reason=DOOM_PAUSE_STOP_REASON) 自动暂停 + 清 flag（消费一次
+         语义）；goal_pause 已写 last_stop_reason，本断链留痕跳过
     入队 / 打印 / 重投等队列语义留在调用方适配器，本函数不碰队列。
     """
     goal = goal_status(thread_id=thread_id)
@@ -962,6 +1012,22 @@ def after_turn(  # noqa: C901
     # 不构成循环（仅 token 预算门驱动的 budget 决定需压制）
     if budget_marked and decision.kind == "budget" and goal_tokens_exhausted(goal):
         prompt = None
+    # #66: harness 拦截信号（DoomLoop on_block 精确命中连击达 DOOM_PAUSE_TOLERANCE）pending →
+    # 目标自动暂停（内存 flag，本轮消费即清；goal_resume 重启清旗）。goal_pause 已写
+    # last_stop_reason，存储异常吞没（前端展示 best-effort）。
+    paused = False
+    if (
+        active
+        and goal is not None
+        and goal.status == GOAL_ACTIVE
+        and doom_pause_flag(thread_id, goal.goal_id)
+    ):
+        try:
+            goal_pause(thread_id=thread_id, stop_reason=DOOM_PAUSE_STOP_REASON)
+            paused = True
+        except GoalError:
+            pass
+        clear_doom_pause(thread_id)
     # diagnosing-bugs /goal 修复：active 但本轮断链（kind=none、非存储/终态类）→ 留痕
     # （goal_text 带「已停」尾注 + /goal resume 重启手柄读此字段）；存储异常吞没（展示层 best-effort）。
     # #27：触发源「3 连空回合」升级进 blocked 态（非终态，/goal resume 重启并清计数）；
@@ -970,6 +1036,7 @@ def after_turn(  # noqa: C901
     if (
         decision.kind == "none"
         and active
+        and not paused
         and goal is not None
         and goal.status == GOAL_ACTIVE
         and not goal_turns_exhausted(goal)
@@ -997,4 +1064,5 @@ def after_turn(  # noqa: C901
         prompt=prompt,
         budget_marked=budget_marked,
         blocked=blocked,
+        paused=paused,
     )
