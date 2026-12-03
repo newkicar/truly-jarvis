@@ -1,7 +1,9 @@
 """tui-ux14 #04: JumpInRegistry + MessageQueueJumpInMiddleware 纯逻辑单测（无 UI、无 tmp_path）。"""
 
 import asyncio
+import contextvars
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from langchain_core.messages import HumanMessage
@@ -236,3 +238,62 @@ def test_middleware_abefore_model_same_semantics():
     out = asyncio.run(mw.abefore_model(None, None))
     assert [m.content for m in out["messages"]] == ["m"]
     assert asyncio.run(mw.abefore_model(None, None)) is None
+
+
+# ---------- #89: Pregel 线程池 seam——turn tid 必须传进 pool 线程 ----------
+# 根因（工单 #89）：_tls = threading.local() 按 OS 线程隔离，Pregel
+# BackgroundExecutor 的 pool 线程看不到 turn 线程 set 的值 → 门判定/插队
+# 回落共享键 state["thread_id"]，被并发 side/sched 回合覆写 → 徽标亮但门
+# 不生效。langgraph BackgroundExecutor.submit 对每个 pool 任务执行
+# ctx = copy_context(); executor.submit(ctx.run, fn, ...)，ContextVar 随
+# ctx.run 传入 pool 线程；threading.local 做不到。
+
+
+def test_pregel_seam_pool_thread_sees_turn_tid():
+    """turn 线程 set tid 后，copy_context + pool.submit(ctx.run) 的 pool
+    线程必须读到同一 tid（Pregel BackgroundExecutor 的逐任务提交方式）。"""
+    set_current_thread_id("main-line")
+    try:
+        ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert pool.submit(ctx.run, get_current_thread_id).result() == "main-line"
+    finally:
+        set_current_thread_id(None)
+
+
+def test_pregel_seam_pool_worker_reuse_reads_fresh_context():
+    """同一 pool worker 线程被复用（先 side-1 后 main-line）：每次提交
+    各自 ctx.run，pool 线程必须读各自回合的 tid——threading.local 会把
+    复用工线程锁死在首个见过的值上，这正是 #89 门判错 thread 的同源根因。"""
+    set_current_thread_id("main-line")
+    ctx_main = contextvars.copy_context()
+    set_current_thread_id("side-1")
+    ctx_side = contextvars.copy_context()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(ctx_side.run, get_current_thread_id).result() == "side-1"
+            assert pool.submit(ctx_main.run, get_current_thread_id).result() == "main-line"
+            assert pool.submit(ctx_side.run, get_current_thread_id).result() == "side-1"
+    finally:
+        set_current_thread_id(None)
+
+
+def test_middleware_pool_thread_drains_turn_tid_not_shared_key():
+    """#89 验收 #1/#4 内核层：before_model 在 pool 线程执行时，必须 drain
+    当前回合 thread 的插队缓存（turn 上下文），不得回落共享键 thread 的
+    缓存（并发 side/sched 回合覆写共享键后的旧值 = 排错线程）。"""
+    reg = JumpInRegistry()
+    reg.push("main-line", "jump")
+    reg.push("shared", "stale")
+    mw = MessageQueueJumpInMiddleware(reg, {"thread_id": "shared"})
+    set_current_thread_id("main-line")
+    try:
+        ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            out = pool.submit(ctx.run, mw.before_model, None, None).result()
+    finally:
+        set_current_thread_id(None)
+    assert out is not None
+    assert [m.content for m in out["messages"]] == ["jump"]
+    # 共享键 thread 的缓存不得被误 drain（threading.local 实现下会排它）
+    assert reg.items("shared") == ["stale"]
