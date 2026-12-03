@@ -305,11 +305,13 @@ def side_child(state: dict, main_tid: str) -> str | None:
 def current_turn_tid(state: dict) -> str:
     """工单 #4：当前回合真实 thread_id（门判定双真源收敛）。
 
-    门读点（YOLO/proxy/side）优先取 thread-local——streaming.run_agent_turn
-    在 worker 线程入口 set_current_thread_id（finally 成对清理）；thread-local
-    按 OS 线程天然隔离，免疫并发 side/sched 回合对共享键 state["thread_id"]
-    的覆写（覆写会让门落到错误 tid，而 TUI 徽标按显示线程判 → 门/徽标分歧）。
-    无 thread-local（GUI 未走 run_agent_turn、测试直调）→ 回落共享键 = 旧行为，
+    门读点（YOLO/proxy/side）优先取 turn 线程上下文——streaming.run_agent_turn
+    在 worker 线程入口 set_current_thread_id（finally 成对清理）；#89 起用
+    ContextVar 而非 threading.local：Pregel BackgroundExecutor 对每个 pool 任务
+    执行 copy_context().run，turn tid 随 context 传进 pool 线程（before_model/
+    门判定钩子所在），免疫并发 side/sched 回合对共享键 state["thread_id"] 的
+    覆写（覆写会让门落到错误 tid，而 TUI 徽标按显示线程判 → 门/徽标分歧）。
+    无 turn 上下文（GUI 未走 run_agent_turn、测试直调）→ 回落共享键 = 旧行为，
     不回归。jump_in_queue 不 import permissions，函数内惰性 import 无循环依赖。
     #51 起公开：plan/act 门（plan_mode.PlanModeMiddleware 的 block/_prepare）
     收敛到同一读法，不再直接消费共享键 state["thread_id"]。

@@ -6,11 +6,13 @@ MessageQueueJumpInMiddleware 挂主代理：每次模型调用前（before_model
 thread 的缓存并整批注入 HumanMessage——用户在 agent 执行中途输入的插队消息，
 模型下一步即可读到；空缓存零开销（返回 None）。
 
-已知边界（记录不解决）：thread-local 与共享 permission_state["thread_id"] 的
-并发覆写（fail-safe 方向）；registry 回调在锁外执行，UI 刷新回调异常被吞
-（防 worker 线程被 UI 状态带崩）。
+已知边界（记录不解决）：无 turn 上下文（GUI 未走 run_agent_turn、测试直调）
+时回落共享 permission_state["thread_id"]，并发 side/sched 回合覆写该键仍可能
+判错 thread（fail-safe 方向，#89 后 Pregel pool 线程路径不再命中此回落）；
+registry 回调在锁外执行，UI 刷新回调异常被吞（防 worker 线程被 UI 状态带崩）。
 """
 
+import contextvars
 import threading
 from collections import deque
 from typing import Optional
@@ -118,16 +120,25 @@ class JumpInRegistry:
                 pass
 
 
-_tls = threading.local()
+# #89: 由 threading.local 换成 ContextVar——Pregel BackgroundExecutor 对每个
+# pool 任务执行 ctx = copy_context(); executor.submit(ctx.run, fn, ...)，turn
+# 线程入口 set 的 tid 随 ctx.run 传进 pool 线程（before_model 等钩子所在）；
+# threading.local 按 OS 线程隔离，pool 线程看不到 → 门判定/插队回落共享键
+# state["thread_id"]，被并发 side/sched 回合覆写（徽标亮但门不生效）。
+_tls = contextvars.ContextVar("jarvis_current_turn_tid", default=None)
 
 
 def set_current_thread_id(tid: Optional[str]) -> None:
-    """本线程当前对话 thread（threading.local，set/清 成对）。"""
-    _tls.thread_id = tid
+    """当前 turn 线程的对话 thread（ContextVar，set/清 成对）。
+
+    值存于当前 context：Pregel pool 任务经 copy_context().run 提交时继承
+    （#89）；3.14 默认新裸线程空 context → 读 None 回落共享键（旧行为）。
+    """
+    _tls.set(tid)
 
 
 def get_current_thread_id() -> Optional[str]:
-    return getattr(_tls, "thread_id", None)
+    return _tls.get()
 
 
 class MessageQueueJumpInMiddleware(AgentMiddleware):
