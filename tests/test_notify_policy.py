@@ -5,6 +5,9 @@ _powershell），不触网、不弹窗、不跑真 PowerShell；不用 tmp_path�
 """
 import os
 import tempfile
+import threading
+import time
+import types
 
 from src.gui import notify_channels as nc
 from src.gui import notify_policy as npol
@@ -373,5 +376,89 @@ def test_play_wav_file_serial_breaks_on_failed_play(monkeypatch):
         return 0 if len(played) == 3 else 1
 
     monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
+    monkeypatch.setattr(nc, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: None))
     nc.play_wav_file("x.wav", 5)
     assert len(played) == 3
+
+
+def test_wav_duration_real_file():
+    import wave
+
+    fp = os.path.join(_self_dir(), "real.wav")
+    with wave.open(fp, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(b"\x00\x00" * 44100)
+    assert 0.99 <= nc._wav_duration_seconds(fp) <= 1.01
+
+
+def test_wav_duration_missing_or_garbage_zero():
+    assert nc._wav_duration_seconds(os.path.join(_self_dir(), "nope.wav")) == 0.0
+    gp = os.path.join(_self_dir(), "garbage.wav")
+    with open(gp, "wb") as f:
+        f.write(b"RIFF-garbage-not-a-wav")
+    assert nc._wav_duration_seconds(gp) == 0.0
+
+
+def _fake_clock():
+    state = {"now": 0.0, "sleeps": []}
+
+    def monotonic():
+        return state["now"]
+
+    def sleep(sec):
+        state["sleeps"].append(sec)
+
+    return state, types.SimpleNamespace(monotonic=monotonic, sleep=sleep)
+
+
+def test_play_wav_file_tail_sleep_after_early_return(monkeypatch):
+    state, fake_time = _fake_clock()
+    monkeypatch.setattr(nc, "time", fake_time)
+    monkeypatch.setattr(nc, "_wav_duration_seconds", lambda p: 4.0)
+
+    def fake_once(path):
+        state["now"] += 1.0  # 模拟 PlaySound 早退（只占 1s 就返回）
+        return 1
+
+    monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
+    nc.play_wav_file("x.wav", 2)
+    assert state["sleeps"] == [3.1, 3.1]  # 4.0 - 1.0 + 0.1
+
+
+def test_play_wav_file_full_play_only_grace(monkeypatch):
+    state, fake_time = _fake_clock()
+    monkeypatch.setattr(nc, "time", fake_time)
+    monkeypatch.setattr(nc, "_wav_duration_seconds", lambda p: 4.0)
+
+    def fake_once(path):
+        state["now"] += 4.0  # 足额播完
+        return 1
+
+    monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
+    nc.play_wav_file("x.wav", 1)
+    assert state["sleeps"] == [0.1]
+
+
+def test_play_wav_file_cross_thread_serialized(monkeypatch):
+    state, fake_time = _fake_clock()
+    monkeypatch.setattr(nc, "time", fake_time)
+    monkeypatch.setattr(nc, "_wav_duration_seconds", lambda p: 4.0)
+
+    def fake_once(path):
+        state["now"] += 4.0
+        return 1
+
+    monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
+
+    with nc._play_lock:  # 主线程占住锁（模拟前一段通知在播）
+        th = threading.Thread(target=nc.play_wav_file, args=("x.wav", 1), daemon=True)
+        th.start()
+        th.join(timeout=1.0)
+        assert th.is_alive()  # 被 _play_lock 挡住，未起播
+        assert state["sleeps"] == []
+    th.join(timeout=2.0)  # 释放锁后跑完
+    assert not th.is_alive()
+    assert state["sleeps"] == [0.1]
+
