@@ -1,7 +1,7 @@
 """gui 任务完成通知平台通道（gui bgnotify；Windows 实现，非 Win 返回 skipped）。
 
 三通道（纯 stdlib，无 Qt 依赖）：
-- sound: ctypes MessageBeep（系统提示音）/ winmm PlaySound（#81 自定义 wav × N 次）
+- sound: ctypes MessageBeep（系统提示音）/ winmm PlaySound（#81 自定义 wav × N 次；#87 尾音补偿 sleep + 跨线程串行化，修连播截断）
 - voice: PowerShell + System.Speech (SAPI) 语音播报
 - email: Outlook COM（CreateItem(0) + Send，非交互直发；Outlook 未装 → error 状态串）
 
@@ -13,6 +13,7 @@ import base64
 import os
 import subprocess
 import threading
+import time
 
 _PS_TIMEOUT_S = 120
 
@@ -34,6 +35,16 @@ def _winmm_play_once(path: str) -> bool:
     return bool(ctypes.windll.winmm.PlaySound(path, 0, 0x00020000))  # SND_FILENAME 阻塞播放
 
 
+def _wav_duration_seconds(path: str) -> float:
+    """wav 时长（秒），stdlib wave 读文件头；文件缺失/解析失败 → 0.0（跳过补偿 sleep，不崩）。"""
+    import wave
+    try:
+        with wave.open(path, "rb") as w:
+            return w.getnframes() / max(1, w.getframerate())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _powershell(script: str) -> str:
     """跑 -EncodedCommand（UTF-16LE base64，中文值安全）；rc≠0 抛 RuntimeError。"""
     b64 = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
@@ -53,14 +64,26 @@ def _ps_literal(value) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def play_wav_file(path: str, count: int) -> None:
-    """串行播 N 次（daemon 线程体；阻塞式 PlaySound，SND_ASYNC 无法循环故手工连播）。"""
-    for _ in range(max(0, count)):
-        if not _winmm_play_once(path):
-            break
-
-
 _sound_threads: list[threading.Thread] = []  # #81 在途播放线程登记（测试可 join）
+_play_lock = threading.Lock()  # #87 跨线程串行 winmm 连播（每条通知各起一个 daemon 线程，锁住整段播放序列防掐尾）
+
+
+def play_wav_file(path: str, count: int) -> None:
+    """串行播 N 次（daemon 线程体；阻塞式 PlaySound，SND_ASYNC 无法循环故手工连播）。
+
+    #87 连播截断修复：winmm 阻塞 PlaySound 实测早退（4.03s 文件 2.69s 返回，rc=1），
+    尾音留在声卡继续放，下一次 PlaySound 调用把它抢走 → 只听到碎片。两层防御：
+    ① 每次播放成功后补偿 sleep 至尾音自然播完（+0.1s 安全余量，时长由 wave 读头）；
+    ② 模块级 _play_lock 串行化跨线程背靠背播放（完成音 → 审批音各起一线程），
+       后一线程必须等前一段完整播完（含尾音）才起播。
+    """
+    with _play_lock:
+        dur = _wav_duration_seconds(path)
+        for _ in range(max(0, count)):
+            t0 = time.monotonic()
+            if not _winmm_play_once(path):
+                break
+            time.sleep(max(0.0, dur - (time.monotonic() - t0)) + 0.1)
 
 
 def join_sound_threads(timeout: float = 10.0) -> None:
