@@ -304,7 +304,7 @@ def wrap_subagents_with_hitl(
     if checkpointer is None:
         out.extend(raw)
         return out
-    names = {s.get("name") for s in raw}
+    names = {s.get("name") for s in (specs or []) if isinstance(s, dict)}  # 全部 spec 名（含已编译 GP），避免重复 GP 条目
     for spec in raw:
         out.append(
             _compile_wrapped_spec(
