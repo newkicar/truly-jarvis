@@ -47,6 +47,7 @@ from src.permissions import (
 from src.rag import make_semantic_search_tool
 from src.skill_discovery import manual_only_skill_names
 from src.skill_paths import skill_backend_routes, skill_virtual_sources
+from src.subagent_hitl import wrap_subagents_with_hitl
 from src.subagents import build_knowledge_keeper, build_researcher
 from src.tools import make_deep_search_tool, make_quick_search_tool, make_search_tool
 from src.vault_guard import VaultWriteGuardMiddleware
@@ -662,7 +663,15 @@ def build_agent(  # noqa: C901
     compiled = create_deep_agent(
         model=model,
         backend=backend,
-        subagents=[researcher, knowledge_keeper, *config_subagents],  # type: ignore[list-item]
+        subagents=wrap_subagents_with_hitl(
+            model=model,
+            specs=[researcher, knowledge_keeper, *config_subagents],
+            interrupt_on=interrupt_on,
+            checkpointer=checkpointer,
+            permission_state=permission_state,
+            default_tools=main_tools,
+            backend=backend,
+        ),  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
         system_prompt=system_prompt,
         tools=main_tools,
         middleware=middleware,  # type: ignore[list-item]
