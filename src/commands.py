@@ -1096,6 +1096,12 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     # 只读由 side 成员身份驱动（plan_mode.effective_mode，对标 codex）：
     # 全局 mode 键不碰——主线模式全程不受 side 开/关影响。
     side_open(state, new_tid, thread_id)
+    # #92 侧线程初始态显式分片：plan=Act（线程分片不继承主线；yolo/proxy 天然
+    # 按线程键控、无登记即关；goals 按 thread_id 键控、侧线程无 goal 记录）。
+    # side_active 强制只读不受此分片影响（effective_mode 先判 side 成员）。
+    from src.plan_mode import set_mode
+
+    set_mode(state, "act", new_tid)
     return (
         f"已开 side 会话 {new_tid}（继承主线历史，只读；主线模式不受影响）；"
         "/side close 返回主线（side 会话即删除，不留存）",

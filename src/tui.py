@@ -2433,12 +2433,17 @@ class JarvisApp(App):
         self._switch_mode(-1)
 
     def _switch_mode(self, direction: int) -> None:
-        """Tab 切换 Plan/Act（补全活跃时由 on_key 拦截，不会走到这里）。"""
-        from src.plan_mode import MODES, current_mode, set_mode
+        """Tab 切换 Plan/Act（补全活跃时由 on_key 拦截，不会走到这里）。
 
-        idx = MODES.index(current_mode(self.permission_state))
+        #92：按当前线程分片读/写（thread_modes），不再动全局 "mode" 键——
+        并行会话（side/sched）互不影响，徽标/门判读点本就按 thread_id 分片。
+        """
+        from src.plan_mode import MODES, set_mode, thread_mode
+
+        tid = str(self.thread_id or "")
+        idx = MODES.index(thread_mode(self.permission_state, tid))
         next_mode = MODES[(idx + direction) % len(MODES)]
-        set_mode(self.permission_state, next_mode)
+        set_mode(self.permission_state, next_mode, tid)
         self._refresh_mode_indicator()
         frame = self.query_one("#editor_frame")
         if next_mode == "plan":

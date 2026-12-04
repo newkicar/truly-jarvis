@@ -27,13 +27,14 @@ def test_plan_mode_toggle_sets_state_and_badge(qapp):
     try:
         state = rt.permission_state
         win._switch_to("sess-plan")
-        assert plan_mode.current_mode(state) == "act"
+        # #92：plan 按线程分片——_switch_to 后 _mode_tid()="sess-plan"，开关写该线程分片
+        assert plan_mode.thread_mode(state, "sess-plan") == "act"
         win.plan_action.setChecked(True)  # 触发 _on_plan_toggled
-        assert plan_mode.current_mode(state) == "plan"
+        assert plan_mode.thread_mode(state, "sess-plan") == "plan"
         assert win.plan_action.isChecked()
         assert "[Plan]" in win.mode_badge.text()
         win.plan_action.setChecked(False)
-        assert plan_mode.current_mode(state) == "act"
+        assert plan_mode.thread_mode(state, "sess-plan") == "act"
         assert "[Act]" in win.mode_badge.text()
     finally:
         cleanup_home(home)

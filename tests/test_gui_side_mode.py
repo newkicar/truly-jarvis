@@ -85,14 +85,14 @@ def test_yolo_toggle_while_side_focused_writes_main(qapp):
 
 def test_global_plan_on_shows_plan_badge_regardless_of_focus(qapp):
     """全局 plan 开着时：side 聚焦徽标仍显 [Plan]（修前因 side 强制 plan 也绿，
-    修后走主线 tid → 全局键——钉住修复没有矫枉过正成 [Act]）。"""
+    修后走主线 tid → 线程分片（#92）——钉住修复没有矫枉过正成 [Act]）。"""
     win, p, rt = _win(qapp)
     try:
         state = rt.permission_state
         permissions.side_open(state, "side-1", "main-1")
         win._switch_to("main-1")
-        win.plan_action.setChecked(True)  # 全局 plan（写全局键，与焦点无关）
-        assert plan_mode.current_mode(state) == "plan"
+        win.plan_action.setChecked(True)  # 主线 plan（#92：写主线 tid 线程分片，与焦点无关）
+        assert plan_mode.thread_mode(state, "main-1") == "plan"
         win._switch_to("side-1")
         assert "[Plan]" in win.mode_badge.text()
         assert win.plan_action.isChecked()

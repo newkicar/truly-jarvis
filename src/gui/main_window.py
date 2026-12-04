@@ -422,14 +422,16 @@ class MainWindow(QMainWindow):
             return
         self._switch_to(self.presenter.new_session_id())
 
-    # ---- 工单 08：高级模式（Plan/Act 全局 · YOLO 线程级 · 撤回消息层）
+    # ---- 工单 08 / #92：高级模式（Plan/Act 线程分片 · YOLO 线程级 · 撤回消息层）
     def _on_plan_toggled(self, on: bool) -> None:
         from src import plan_mode
 
         if self.presenter is None:
             self.plan_action.setChecked(False)
             return
-        plan_mode.set_mode(self.presenter.runtime.permission_state, "plan" if on else "act")
+        # #92：写当前线程分片（空态 tid="" 走 legacy 全局键，旧行为不变），不再动全局单值
+        tid = self._mode_tid() or ""
+        plan_mode.set_mode(self.presenter.runtime.permission_state, "plan" if on else "act", tid)
         self._refresh_mode_badges()
 
     def _on_yolo_toggled(self, on: bool) -> None:
@@ -904,9 +906,10 @@ class MainWindow(QMainWindow):
             html += (f' <span style="color: {tok["ok"]}; font-weight: bold;">'
                      f'[GOAL] {g.turns_used}/{g.max_turns} {_goals.GOAL_STATUS_CN.get(g.status, g.status)}</span>')
         self.mode_badge.setText(html)
-        # 菜单勾选态与真实状态同步（全局模式面随主线会话；side 聚焦/切换不污染）
+        # 菜单勾选态与真实状态同步（#92 线程分片：随 _mode_tid() 主线会话读分片，缺失回落全局；
+        # side 聚焦/切换不污染）
         self.plan_action.blockSignals(True)
-        self.plan_action.setChecked(plan_mode.current_mode(state) == "plan")
+        self.plan_action.setChecked(plan_mode.thread_mode(state, tid) == "plan")
         self.plan_action.blockSignals(False)
         self.yolo_action.blockSignals(True)
         self.yolo_action.setChecked(yolo)
@@ -1044,7 +1047,8 @@ class MainWindow(QMainWindow):
 
     def _mode_tid(self) -> str | None:
         """全局模式面（徽标/菜单勾选态/YOLO 写）跟随的主线会话 tid：side 聚焦时
-        仍是主线 tid（plan 为全局键、side 强制只读不持有 YOLO）；空态回落 active_tid。"""
+        仍是主线 tid（#92 起 plan 按线程分片、缺失回落全局键；side 强制只读不持有 YOLO）；
+        空态回落 active_tid。"""
         return self._main_slot_tid or self.active_tid
 
     def _cancel_slot(self, slot: str) -> None:

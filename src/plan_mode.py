@@ -15,6 +15,9 @@ Plan 模式两道闸：
 4. #51 门读法收敛：block/_prepare 经 permissions.current_turn_tid 判定当轮真实
    tid（thread-local 优先、共享键兜底）——并发 side/sched 回合 clobber 共享键不再
    把 side 只读身份泄漏进主线 plan/act 门。
+5. #92 线程分片：plan 迁到按线程 id 键控的 permission_state["thread_modes"]
+   （根治 #89 族审批态泄漏的最后一片：yolo/proxy/goals/side 早已线程级，
+   唯 plan 是全局单值）；legacy "mode" 键保留，thread_mode 分片缺失回落全局。
 """
 from __future__ import annotations
 
@@ -22,6 +25,10 @@ from src.guard import GuardMiddleware
 from src.tool_call import ToolCallView
 
 MODE_KEY = "mode"
+# #92 线程分片：per-thread 模式存于 permission_state["thread_modes"]（{tid: "act"|"plan"}）。
+# legacy 全局 "mode" 键保留为空态/旧调用点回落；读取经 thread_mode(state, tid)
+# 分片优先、缺失回落全局——旧行为零回归。
+THREAD_MODES_KEY = "thread_modes"
 MODES = ("act", "plan")
 # 只拦写操作；execute 不拦——只读探索由 agent 通过 execute + Python 命令完成，
 # 禁止修改状态的行为靠提示词约束（不拆命令，命令级白名单不可维护）。
@@ -43,10 +50,24 @@ def current_mode(state: dict) -> str:
     return str((state or {}).get(MODE_KEY) or "act")
 
 
-def set_mode(state: dict, mode: str) -> None:
+def thread_mode(state: dict, thread_id: str | None) -> str:
+    """#92 线程分片读取：分片命中取分片值，缺失回落 legacy 全局键（零回归）。"""
+    tid = str(thread_id or "")
+    shard = (state or {}).get(THREAD_MODES_KEY)
+    val = shard.get(tid) if isinstance(shard, dict) else None
+    if isinstance(val, str) and val in MODES:
+        return val
+    return current_mode(state)
+
+
+def set_mode(state: dict, mode: str, thread_id: str | None = None) -> None:
+    """写模式：带 thread_id 写线程分片（#92）；不带写 legacy 全局键（旧调用不破）。"""
     if mode not in MODES:
         raise ValueError(f"unknown mode: {mode!r}")
-    state[MODE_KEY] = mode
+    if thread_id:
+        state.setdefault(THREAD_MODES_KEY, {})[str(thread_id)] = mode
+    else:
+        state[MODE_KEY] = mode
 
 
 def effective_mode(state: dict, thread_id: str | None) -> str:
@@ -54,12 +75,13 @@ def effective_mode(state: dict, thread_id: str | None) -> str:
 
     side 隔离（对标 codex）：side 会话只读由 side_threads 成员身份驱动，
     全局 state["mode"] 键不因 side 开/关而变——对主线模式零影响。
+    #92 起非 side 线程读线程分片（thread_mode），分片缺失回落全局键。
     """
     from src.permissions import side_active
 
     if side_active(state or {}, str(thread_id or "")):
         return "plan"
-    return current_mode(state)
+    return thread_mode(state, thread_id)
 
 
 class PlanModeMiddleware(GuardMiddleware):
