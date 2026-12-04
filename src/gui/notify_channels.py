@@ -1,7 +1,7 @@
 """gui 任务完成通知平台通道（gui bgnotify；Windows 实现，非 Win 返回 skipped）。
 
 三通道（纯 stdlib，无 Qt 依赖）：
-- sound: ctypes MessageBeep（系统提示音）/ winmm PlaySound（#81 自定义 wav × N 次；#87 尾音补偿 sleep + 跨线程串行化，修连播截断）
+- sound: ctypes MessageBeep（系统提示音）/ winmm PlaySoundW（#81 自定义 wav × N 次；#97 W 版完整阻塞 + 跨线程串行化，修连播截断）
 - voice: PowerShell + System.Speech (SAPI) 语音播报
 - email: Outlook COM（CreateItem(0) + Send，非交互直发；Outlook 未装 → error 状态串）
 
@@ -13,7 +13,6 @@ import base64
 import os
 import subprocess
 import threading
-import time
 
 _PS_TIMEOUT_S = 120
 
@@ -28,21 +27,23 @@ def _message_beep() -> None:
 
     ctypes.windll.winmm.MessageBeep(0x40)
 
+_winmm = None  # #97 惰性初始化：winmm 句柄（W 版 argtypes/restype 只设一次，不每次调用重设）
+
+
 def _winmm_play_once(path: str) -> bool:
-    """winmm PlaySound 阻塞播一次 wav（独立 seam 便于测试 fake）。"""
+    """winmm PlaySoundW 阻塞完整播一次 wav（独立 seam 便于测试 fake）。
+
+    #97：旧 PlaySoundA 解析（无 argtypes）本机实测早退（4.03s 文件 1.82s/2.55s 返回），
+    旋律被截断；W 版 + 显式 argtypes/restype 完整阻塞到播完（实证 4.30s），无需尾音补偿。
+    """
+    global _winmm
     import ctypes
 
-    return bool(ctypes.windll.winmm.PlaySound(path, 0, 0x00020000))  # SND_FILENAME 阻塞播放
-
-
-def _wav_duration_seconds(path: str) -> float:
-    """wav 时长（秒），stdlib wave 读文件头；文件缺失/解析失败 → 0.0（跳过补偿 sleep，不崩）。"""
-    import wave
-    try:
-        with wave.open(path, "rb") as w:
-            return w.getnframes() / max(1, w.getframerate())
-    except Exception:  # noqa: BLE001
-        return 0.0
+    if _winmm is None:
+        _winmm = ctypes.windll.winmm
+        _winmm.PlaySoundW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+        _winmm.PlaySoundW.restype = ctypes.c_int
+    return _winmm.PlaySoundW(path, None, 0x00020000) != 0  # SND_FILENAME 阻塞播放
 
 
 def _powershell(script: str) -> str:
@@ -65,25 +66,20 @@ def _ps_literal(value) -> str:
 
 
 _sound_threads: list[threading.Thread] = []  # #81 在途播放线程登记（测试可 join）
-_play_lock = threading.Lock()  # #87 跨线程串行 winmm 连播（每条通知各起一个 daemon 线程，锁住整段播放序列防掐尾）
+_play_lock = threading.Lock()  # 跨线程串行 winmm 连播（#87 引入，#97 保留：每条通知各起一个 daemon 线程，锁住整段播放序列防掐尾）
 
 
 def play_wav_file(path: str, count: int) -> None:
-    """串行播 N 次（daemon 线程体；阻塞式 PlaySound，SND_ASYNC 无法循环故手工连播）。
+    """串行播 N 次（daemon 线程体；阻塞式 PlaySoundW，SND_ASYNC 无法循环故手工连播）。
 
-    #87 连播截断修复：winmm 阻塞 PlaySound 实测早退（4.03s 文件 2.69s 返回，rc=1），
-    尾音留在声卡继续放，下一次 PlaySound 调用把它抢走 → 只听到碎片。两层防御：
-    ① 每次播放成功后补偿 sleep 至尾音自然播完（+0.1s 安全余量，时长由 wave 读头）；
-    ② 模块级 _play_lock 串行化跨线程背靠背播放（完成音 → 审批音各起一线程），
-       后一线程必须等前一段完整播完（含尾音）才起播。
+    #97：PlaySoundW（显式 argtypes）实测完整阻塞（含尾音），#87 的「补偿 sleep」
+    （wav 时长估算 + 0.1s 余量）已冗余删除；模块级 _play_lock 仍串行化跨线程
+    背靠背播放（完成音/审批音各起一线程），后一线程必须等前一段完整播完才起播。
     """
     with _play_lock:
-        dur = _wav_duration_seconds(path)
         for _ in range(max(0, count)):
-            t0 = time.monotonic()
             if not _winmm_play_once(path):
                 break
-            time.sleep(max(0.0, dur - (time.monotonic() - t0)) + 0.1)
 
 
 def join_sound_threads(timeout: float = 10.0) -> None:

@@ -2,12 +2,13 @@
 
 纯内存 + monkeypatch 平台 seam（notify_channels 的 _is_windows / _message_beep /
 _powershell），不触网、不弹窗、不跑真 PowerShell；不用 tmp_path（自建目录纪律）。
+#97 例外：真 PlaySoundW seam 仅 Windows（skipif）——调用缺失文件，不发声、不写盘。
 """
 import os
 import tempfile
 import threading
-import time
-import types
+
+import pytest
 
 from src.gui import notify_channels as nc
 from src.gui import notify_policy as npol
@@ -376,78 +377,44 @@ def test_play_wav_file_serial_breaks_on_failed_play(monkeypatch):
         return 0 if len(played) == 3 else 1
 
     monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
-    monkeypatch.setattr(nc, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: None))
     nc.play_wav_file("x.wav", 5)
     assert len(played) == 3
 
 
-def test_wav_duration_real_file():
-    import wave
-
-    fp = os.path.join(_self_dir(), "real.wav")
-    with wave.open(fp, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(44100)
-        w.writeframes(b"\x00\x00" * 44100)
-    assert 0.99 <= nc._wav_duration_seconds(fp) <= 1.01
+# ---------- #97：PlaySoundW 完整阻塞（补偿 sleep 删除）+ policy 两路径日志 ----------
 
 
-def test_wav_duration_missing_or_garbage_zero():
-    assert nc._wav_duration_seconds(os.path.join(_self_dir(), "nope.wav")) == 0.0
-    gp = os.path.join(_self_dir(), "garbage.wav")
-    with open(gp, "wb") as f:
-        f.write(b"RIFF-garbage-not-a-wav")
-    assert nc._wav_duration_seconds(gp) == 0.0
-
-
-def _fake_clock():
-    state = {"now": 0.0, "sleeps": []}
-
-    def monotonic():
-        return state["now"]
-
-    def sleep(sec):
-        state["sleeps"].append(sec)
-
-    return state, types.SimpleNamespace(monotonic=monotonic, sleep=sleep)
-
-
-def test_play_wav_file_tail_sleep_after_early_return(monkeypatch):
-    state, fake_time = _fake_clock()
-    monkeypatch.setattr(nc, "time", fake_time)
-    monkeypatch.setattr(nc, "_wav_duration_seconds", lambda p: 4.0)
-
-    def fake_once(path):
-        state["now"] += 1.0  # 模拟 PlaySound 早退（只占 1s 就返回）
-        return 1
-
-    monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
+def test_play_wav_file_sequential_no_compensation(monkeypatch):
+    """#97：PlaySoundW 完整阻塞后无补偿 sleep，按 count 次背靠背串行播放。"""
+    played = []
+    monkeypatch.setattr(nc, "_winmm_play_once", lambda p: played.append(p) or 1)
     nc.play_wav_file("x.wav", 2)
-    assert state["sleeps"] == [3.1, 3.1]  # 4.0 - 1.0 + 0.1
+    assert played == ["x.wav", "x.wav"]
 
 
-def test_play_wav_file_full_play_only_grace(monkeypatch):
-    state, fake_time = _fake_clock()
-    monkeypatch.setattr(nc, "time", fake_time)
-    monkeypatch.setattr(nc, "_wav_duration_seconds", lambda p: 4.0)
+def test_wav_duration_helper_removed():
+    """#97：#87 补偿 sleep 依赖的 _wav_duration_seconds 已随冗余删除。"""
+    assert not hasattr(nc, "_wav_duration_seconds")
 
-    def fake_once(path):
-        state["now"] += 4.0  # 足额播完
-        return 1
 
-    monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
-    nc.play_wav_file("x.wav", 1)
-    assert state["sleeps"] == [0.1]
+@pytest.mark.skipif(os.name != "nt", reason="真 winmm 仅 Windows")
+def test_winmm_play_once_w_argtypes():
+    """#97：真 PlaySoundW seam——缺失文件不崩、返回 bool；argtypes/restype 已按 W 版设置。"""
+    import ctypes
+
+    result = nc._winmm_play_once(os.path.join(_self_dir(), "nope97.wav"))
+    assert isinstance(result, bool)  # 缺失文件不崩、返回 bool（Windows 缺失文件 PlaySoundW 静默返回 1，值不定，不硬断 False）
+    w = ctypes.windll.winmm.PlaySoundW
+    assert list(w.argtypes) == [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+    assert w.restype is ctypes.c_int
 
 
 def test_play_wav_file_cross_thread_serialized(monkeypatch):
-    state, fake_time = _fake_clock()
-    monkeypatch.setattr(nc, "time", fake_time)
-    monkeypatch.setattr(nc, "_wav_duration_seconds", lambda p: 4.0)
+    """#97 保留 #87 锁语义：_play_lock 挡住后续线程，释放后才起播。"""
+    calls = []
 
     def fake_once(path):
-        state["now"] += 4.0
+        calls.append(path)
         return 1
 
     monkeypatch.setattr(nc, "_winmm_play_once", fake_once)
@@ -457,8 +424,27 @@ def test_play_wav_file_cross_thread_serialized(monkeypatch):
         th.start()
         th.join(timeout=1.0)
         assert th.is_alive()  # 被 _play_lock 挡住，未起播
-        assert state["sleeps"] == []
+        assert calls == []
     th.join(timeout=2.0)  # 释放锁后跑完
     assert not th.is_alive()
-    assert state["sleeps"] == [0.1]
+    assert calls == ["x.wav"]
+
+
+def test_policy_log_line_paths():
+    """#97：完成音在、审批音缺失 → 各态文案。"""
+    ok = _make_fake_wav("log-ok.wav")
+    missing = os.path.join(_self_dir(), "log-missing.wav")
+    pol = npol.NotificationPolicy(completion_sound_path=ok, fallback_sound_path=missing)
+    line = npol.policy_log_line(pol)
+    assert line.startswith("[notify-policy]")
+    assert ok in line
+    assert "文件缺失" in line
+
+
+def test_policy_log_line_empty_paths_hint_beep():
+    """#97：两路径均空（缺省）→ 双「系统 beep」提示，无缺失警示。"""
+    line = npol.policy_log_line(npol.NotificationPolicy())
+    assert line.startswith("[notify-policy]")
+    assert line.count("空 → 系统 beep") == 2
+    assert "文件缺失" not in line
 
