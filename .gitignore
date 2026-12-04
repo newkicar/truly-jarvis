@@ -76,6 +76,8 @@ release/
 tests/tmp_phase_a/
 tests/.tmp_cp_router/
 tests/.tmp_side_fork/
+tests/.tmp_subagent_hitl/
+
 
 # 侧会话残留快照目录（side-session 探针输出，不入仓库）
 .gstage_out/

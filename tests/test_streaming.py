@@ -1080,3 +1080,26 @@ def test_run_agent_turn_last_usage_none_without_llm_calls():
 
     assert ok.ok is True
     assert ok.last_usage is None
+
+
+
+
+def test_collect_interrupt_decisions_subagent_abandon_normalizes_reject():
+    from src.streaming import collect_interrupt_decisions
+
+    class _I:
+        def __init__(self, value):
+            self.value = value
+
+    sub = {
+        "action_requests": [{"name": "work", "args": {"n": 1}}, {"name": "work", "args": {"n": 2}}],
+        "requester": {"subagent_name": "bot", "task_desc": "do work"},
+    }
+    main = {"action_requests": [{"name": "execute", "args": {"command": "ls"}}]}
+    expected = {"decisions": [
+        {"type": "reject", "message": "用户放弃本轮"},
+        {"type": "reject", "message": "用户放弃本轮"},
+    ]}
+    assert collect_interrupt_decisions([_I(sub)], lambda inv: None) == expected  # 子代理放弃 → 归一化 reject
+    assert collect_interrupt_decisions([_I(sub)], lambda inv: {"decision": "wat"}) == expected  # 未知决策串同路
+    assert collect_interrupt_decisions([_I(main)], lambda inv: None) is None  # 主代理放弃 → None（回归）
