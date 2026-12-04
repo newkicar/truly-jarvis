@@ -18,11 +18,13 @@ sha1 前 12 位；同名冲突（如 `a.b` 与 `a-b`）逐档加长 hash 后缀�
 
 生命周期：`close()` / 上下文管理器统一释放全部 per-thread 连接；close 后
 `list_thread_ids` / `thread_stats` / `file_path` 仍可做文件扫描型查询。
+#104 一次性迁移：构造时检测 legacy 单文件 checkpoints.sqlite，逐线程搬进各 .db 后归档 .migrated。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -36,6 +38,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 _TABLES = ("checkpoints", "writes")
 _MAX_BASE_LEN = 48
 _HASH_STEPS = (8, 16, 24, 32, 40)
+logger = logging.getLogger(__name__)
 
 
 def _tid_of(config: Any) -> str:
@@ -43,6 +46,74 @@ def _tid_of(config: Any) -> str:
     conf = (config or {}).get("configurable") or {}
     tid = conf.get("thread_id")
     return str(tid) if tid else "default"
+
+
+def scan_checkpoint_file(path: Path) -> tuple[list[str], dict[str, str]]:
+    """只读扫单个 .db 的 distinct thread_ids 及各 tid 最新 checkpoint_id。
+
+    RO-URI 连接（不建 -wal/-shm 侧车、不唤醒外部 WAL）；文件缺失/损坏/不可读
+    → ([], {})，不抛。#104：GUI 会话列表只读枚举（list_sessions_readonly）共用读源。
+    """
+    if not path.exists():
+        return [], {}
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return [], {}
+    try:
+        tids = _scan_tids(conn)
+        stats: dict[str, str] = {}
+        for tid in tids:
+            cp = _scan_max_checkpoint(conn, tid)
+            if cp:
+                stats[tid] = cp
+        return tids, stats
+    except sqlite3.Error:
+        return [], {}
+    finally:
+        conn.close()
+
+
+def scan_checkpoint_dir(dir_path: Path) -> list[tuple[str, list[str]]]:
+    """目录内 *.db 按文件名升序扫描 → [(文件名, 该文件 tids)]（缺目录/空 → []）。"""
+    try:
+        paths = sorted(dir_path.glob("*.db"))
+    except OSError:
+        return []
+    out: list[tuple[str, list[str]]] = []
+    for p in paths:
+        tids, _ = scan_checkpoint_file(p)
+        if tids:
+            out.append((p.name, tids))
+    return out
+
+
+def _scan_tids(conn: sqlite3.Connection) -> list[str]:
+    """收集 checkpoints/writes 的 distinct thread_id；容忍缺表。"""
+    tids: list[str] = []
+    for table in _TABLES:
+        try:
+            for (tid,) in conn.execute(f"SELECT DISTINCT thread_id FROM {table}"):
+                if tid and tid not in tids:
+                    tids.append(tid)
+        except sqlite3.OperationalError:
+            continue  # 表未建（空文件/损坏）→ 容忍
+    return tids
+
+
+def _scan_max_checkpoint(conn: sqlite3.Connection, tid: str) -> str:
+    """该 tid 最大 checkpoint_id；未找到返回空串。"""
+    for table in _TABLES:
+        try:
+            row = conn.execute(
+                f"SELECT MAX(checkpoint_id) FROM {table} WHERE thread_id = ?",
+                (tid,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            continue
+        if row and row[0]:
+            return str(row[0])
+    return ""
 
 
 class RoutingCheckpointer(BaseCheckpointSaver):
@@ -59,7 +130,108 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         self._file_map: dict[str, str] = {}             # tid → 文件名（close 后仍保留）
         self._file_owners: dict[str, set[str]] = {}     # 文件名 → 已知 tid 集合
         self._closed = False
+        self._migrate_legacy()
         self._seed_owners()
+
+    # ---- #104 legacy 一次性迁移（单文件 checkpoints.sqlite → 按线程 .db）----
+
+    def _migrate_legacy(self) -> None:
+        """#104 一次性迁移：旧单文件 checkpoints.sqlite 的线程数据搬进各线程 .db。
+
+        - 无 legacy（新项目）→ no-op 零开销；
+        - 逐线程「活数据优先」：该 tid 在既有 .db 已有任意行 → 跳过（不合并）；
+        - 成功后 legacy 归档为 checkpoints.sqlite.migrated（-wal/-shm 侧车尽力归档）；
+        - 连接/复制期 sqlite 错误 → 只告警不动文件，下次启动重试。
+        """
+        legacy = self._dir / "checkpoints.sqlite"
+        if not legacy.exists():
+            return
+        try:
+            con = sqlite3.connect(str(legacy))
+        except sqlite3.DatabaseError as e:
+            logger.warning("legacy checkpoints.sqlite 无法打开，#104 迁移跳过（下次启动重试）：%s", e)
+            return
+        ok = False
+        try:
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # 折叠外部 WAL
+            except sqlite3.OperationalError:
+                pass  # 其它连接持锁 → 读仍走 WAL，不阻塞迁移
+            tids = _scan_tids(con)  # 容忍缺表（旧版本/空库）→ 该表无行
+            for tid in tids:
+                self._copy_legacy_thread(tid)
+            ok = True
+        except sqlite3.Error as e:
+            logger.warning("legacy checkpoints.sqlite 迁移中止（原文件保留，下次启动重试）：%s", e)
+        finally:
+            try:
+                con.close()
+            except Exception:  # noqa: BLE001 — 损坏文件的连接关闭也可能报错
+                pass
+        if ok:
+            self._archive_legacy()
+
+    def _copy_legacy_thread(self, tid: str) -> None:
+        """把 legacy 中 tid 的行搬进其独占 .db；活数据已有该 tid 任意行 → 跳过（活优先，幂等收敛）。"""
+        legacy = self._dir / "checkpoints.sqlite"
+        fname = self._file_name_for(tid, register=True)
+        dst = sqlite3.connect(str(self._dir / fname), check_same_thread=False)
+        try:
+            SqliteSaver(dst, serde=None).setup()
+            live = 0
+            for table in _TABLES:
+                try:
+                    row = dst.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (tid,)
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    continue
+                live += int(row[0] or 0) if row else 0
+            if live > 0:
+                return  # 活数据优先：legacy 行不合并
+            attach = str(legacy).replace("'", "''")
+            dst.execute(f"ATTACH DATABASE '{attach}' AS legacydb")
+            try:
+                for table in _TABLES:
+                    try:
+                        dst_cols = [r[1] for r in dst.execute(f"PRAGMA table_info({table})").fetchall()]
+                        src_cols = {r[1] for r in dst.execute(f"PRAGMA legacydb.table_info({table})").fetchall()}
+                        cols = [c for c in dst_cols if c in src_cols]
+                        if not cols:
+                            continue
+                        dst.execute(
+                            f"INSERT INTO {table} ({', '.join(cols)}) "
+                            f"SELECT {', '.join('s.' + c for c in cols)} "
+                            f"FROM legacydb.{table} AS s WHERE s.thread_id = ?",
+                            (tid,),
+                        )
+                    except sqlite3.OperationalError:
+                        continue  # 源表缺失/无同名列 → 该表无行可搬
+                dst.commit()
+            finally:
+                dst.execute("DETACH DATABASE legacydb")
+        finally:
+            dst.close()
+
+    def _archive_legacy(self) -> None:
+        """legacy 迁移成功 → 归档 checkpoints.sqlite.migrated（侧车尽力，失败仅告警）。
+
+        归档失败（如 Windows 另一进程仍持文件）→ 原文件保留；下次启动重跑迁移，
+        「活数据优先」跳过保证幂等，归档自动重试。
+        """
+        legacy = self._dir / "checkpoints.sqlite"
+        try:
+            legacy.replace(legacy.with_name("checkpoints.sqlite.migrated"))
+        except OSError as e:
+            logger.warning("legacy checkpoints.sqlite 归档失败（数据已迁移进 .db；下次启动重试归档）：%s", e)
+            return
+        for sidecar in ("checkpoints.sqlite-wal", "checkpoints.sqlite-shm"):
+            p = self._dir / sidecar
+            if p.exists():
+                try:
+                    p.replace(p.with_name(sidecar + ".migrated"))
+                except OSError:
+                    pass
 
     # ---- 文件命名与归属恢复 -------------------------------------------------
 
@@ -73,57 +245,6 @@ class RoutingCheckpointer(BaseCheckpointSaver):
             base = base[:_MAX_BASE_LEN] + "_" + hashlib.sha1(tid.encode("utf-8")).hexdigest()[:12]
         return base + ".db"
 
-    @classmethod
-    def _scan_file(cls, path: Path) -> tuple[list[str], dict[str, str]]:
-        """读单个 .db 的 distinct thread_ids 及各 tid 最新 checkpoint_id。
-
-        返回 (tids, {tid: max_checkpoint_id})；损坏/空表文件返回空，不抛。
-        """
-        if not path.exists():
-            return [], {}
-        try:
-            conn = sqlite3.connect(str(path))
-        except sqlite3.DatabaseError:
-            return [], {}
-        try:
-            tids = cls._scan_tids(conn)
-            stats: dict[str, str] = {}
-            for tid in tids:
-                cp = cls._scan_max_checkpoint(conn, tid)
-                if cp:
-                    stats[tid] = cp
-            return tids, stats
-        finally:
-            conn.close()
-
-    @classmethod
-    def _scan_tids(cls, conn: sqlite3.Connection) -> list[str]:
-        """收集 checkpoints/checkpoints_writes 的 distinct thread_id；容忍缺表。"""
-        tids: list[str] = []
-        for table in _TABLES:
-            try:
-                for (tid,) in conn.execute(f"SELECT DISTINCT thread_id FROM {table}"):
-                    if tid and tid not in tids:
-                        tids.append(tid)
-            except sqlite3.OperationalError:
-                continue  # 表未建（空文件/损坏）→ 容忍
-        return tids
-
-    @classmethod
-    def _scan_max_checkpoint(cls, conn: sqlite3.Connection, tid: str) -> str:
-        """该 tid 最大 checkpoint_id；未找到返回空串。"""
-        for table in _TABLES:
-            try:
-                row = conn.execute(
-                    f"SELECT MAX(checkpoint_id) FROM {table} WHERE thread_id = ?",
-                    (tid,),
-                ).fetchone()
-            except sqlite3.OperationalError:
-                continue
-            if row and row[0]:
-                return str(row[0])
-        return ""
-
     def _seed_owners(self) -> None:
         """扫描目录内既有 *.db，还原 tid→文件 归属（跨进程/重启续接）。"""
         discovered = self._discover_all()
@@ -135,12 +256,7 @@ class RoutingCheckpointer(BaseCheckpointSaver):
                     self._file_map.setdefault(tid, fname)
 
     def _discover_all(self) -> list[tuple[str, list[str]]]:
-        out: list[tuple[str, list[str]]] = []
-        for path in sorted(self._dir.glob("*.db")):
-            tids, _ = self._scan_file(path)
-            if tids:
-                out.append((path.name, tids))
-        return out
+        return scan_checkpoint_dir(self._dir)
 
     def _file_name_for(self, tid: str, register: bool) -> str:
         """取（并可选登记）tid 的独占文件名；冲突逐档加长 hash 后缀。"""
@@ -155,7 +271,7 @@ class RoutingCheckpointer(BaseCheckpointSaver):
             for cand in candidates:
                 owners = self._file_owners.get(cand)
                 if owners is None:
-                    tids, _ = self._scan_file(self._dir / cand)
+                    tids, _ = scan_checkpoint_file(self._dir / cand)
                     if tids:
                         owners = self._file_owners.setdefault(cand, set())
                         owners.update(tids)
@@ -326,7 +442,7 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         discovered = self._discover_all()
         entries: list[tuple[str, str]] = []
         for fname, tids in discovered:
-            _tids, stats = self._scan_file(self._dir / fname)
+            _tids, stats = scan_checkpoint_file(self._dir / fname)
             for tid in tids:
                 if exclude_prefix and tid.startswith(exclude_prefix):
                     continue

@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -144,27 +143,19 @@ def new_project(registry, name: str, parent_dir: Any, *, now: float | None = Non
 def list_sessions_readonly(project_root: Any) -> list[tuple[str, str]]:
     """只读列出某（非活动）项目的会话 (thread_id, 短名)，不加载其 runtime。
 
-    thread 清单取自该项目 checkpoint 库（只读连接），短名来自其 sessions.json；
-    DB 缺失/打不开 → 空。非活动项目无其它 runtime 争锁，只读安全。
+    读源 = 按线程拆分的 {thread}.db（#91 RoutingCheckpointer 布局；旧单文件
+    checkpoints.sqlite 已由路由检查点器启动时一次性迁移并归档 #104，此处不再读）。
+    缺目录/不可读 → 空。非活动项目无其它 runtime 争锁，只读安全。
     """
     root = Path(str(project_root)).expanduser().resolve()
+    from src.checkpoint_router import scan_checkpoint_dir
     from src.project_paths import CHECKPOINTS_DIR
 
-    db = root / CHECKPOINTS_DIR / "checkpoints.sqlite"
     tids: list[str] = []
-    if db.exists():
-        try:
-            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
-            try:
-                rows = con.execute(
-                    "SELECT thread_id FROM checkpoints "
-                    "WHERE thread_id NOT LIKE 'sched-%' GROUP BY thread_id"
-                ).fetchall()
-                tids = [str(r[0]) for r in rows]
-            finally:
-                con.close()
-        except sqlite3.Error:
-            tids = []
+    for _fname, file_tids in scan_checkpoint_dir(root / CHECKPOINTS_DIR):
+        for tid in file_tids:
+            if not tid.startswith("sched-") and tid not in tids:
+                tids.append(tid)
     from src.gui.session_registry import SessionRegistry, registry_path
 
     reg = SessionRegistry(registry_path(root))
