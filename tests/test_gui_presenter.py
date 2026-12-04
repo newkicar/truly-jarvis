@@ -236,3 +236,30 @@ def test_close_side_always_deletes(bridge, qapp):
     assert "当前不在 side 会话" in note
     assert p.session_registry.get("t-7") is not None
     assert len(emitted) == 1
+
+# ---------------------------------------------------------------- 侧边会话 worker 门控（#94②③）
+def test_submit_side_open_rejects_running_turn(bridge, qapp, monkeypatch):
+    """#94②③ 回合中 /side：worker 门控快拒（内核不可达），无 switch、不排队。"""
+    import src.commands as commands_mod
+    from src.gui.runtime import GuiPresenter
+
+    p = GuiPresenter(_fake_runtime(), bridge)
+    calls = []
+
+    def boom(a, t, s):
+        calls.append(t)
+        raise AssertionError("回合运行中不得调 open_side 内核")
+
+    monkeypatch.setattr(commands_mod, "open_side", boom)
+    notes = []
+    bridge.notify.connect(lambda s, t="": notes.append(s))
+    sw = []
+    bridge.switch_session.connect(lambda n, x: sw.append(n))
+    assert p.gate.try_start("t1", "回合中") == "started"
+    try:
+        p.submit_side_open("t1")
+        assert wait_until(lambda: any("回合运行中" in n and "被拒绝" in n for n in notes))
+        assert not calls and not sw
+        assert p.gate.queued_count("t1") == 0
+    finally:
+        p.gate.finish("t1")

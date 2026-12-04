@@ -688,6 +688,41 @@ class GuiPresenter:
             finally:
                 b.refresh_sessions.emit()
 
+    # ---- 侧边会话（#94：/side 提交后台 worker，UI 不阻塞 P6；7 步流程）
+    def submit_side_open(self, tid: str) -> None:
+        th = Thread(
+            target=self._side_open_worker,
+            args=(tid,),
+            daemon=True,
+            name=f"jarvis-gui-side-{tid[:10]}",
+        )
+        th.start()
+
+    def _side_open_worker(self, tid: str) -> None:
+        rt = self.runtime
+        b = self.bridge
+        if self.gate.is_running(tid):
+            b.notify.emit("回合运行中，/side 被拒绝；完成当前回合后再开侧边会话", tid)
+            return
+        with self._get_lock(tid):
+            if self.gate.is_running(tid):
+                b.notify.emit("回合运行中，/side 被拒绝；完成当前回合后再开侧边会话", tid)
+                return
+            try:
+                text, new_tid = commands.open_side(rt.agent, tid, rt.permission_state)
+                if new_tid:
+                    title = (self.session_registry.get(tid) or {}).get("title", "").strip()
+                    if not title:
+                        title = commands.session_label(rt.agent, tid)
+                    self.session_registry.rename(new_tid, f"{title}-side", ai_generated=False)
+                    b.switch_session.emit(new_tid, text)  # → _on_switch_session → _switch_to（右槽自动展开）
+                else:
+                    b.notify.emit(text, tid)
+            except Exception as exc:  # noqa: BLE001
+                b.notify.emit(f"开侧边会话失败: {exc}", tid)
+            finally:
+                b.refresh_sessions.emit()
+
     # ---- 命令 worker（undo/compact/snapshot 等消息层操作，ticket 08/09）
     def run_command(self, fn: Callable[[], str], tid: str) -> None:
         th = Thread(target=self._command_worker, args=(fn, tid), daemon=True)

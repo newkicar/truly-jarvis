@@ -504,8 +504,31 @@ def session_thread_ids(agent) -> list[str]:
     return [str(r[0]) for r in rows]
 
 
-def list_sessions(agent) -> str:
+def _split_session_threads(agent) -> tuple[list[str], list[str]]:
+    """把会话列表拆成（主线 tid, 临时侧线程 tid）。
+
+    唯一依据 = fork_meta 侧车（.meta.json，#93/#94）：checkpointer 有
+    fork_meta 能力且对 tid 返回 ephemeral=True 的 dict → 临时侧线程；
+    其余全部按主线。session_thread_ids 本身不动（delete_session 的
+    前缀匹配依赖它）；本函数只做分组。
+    """
     threads = session_thread_ids(agent)
+    cp = getattr(agent, "checkpointer", None)
+    if cp is None or not hasattr(cp, "fork_meta"):
+        return threads, []
+    main_tids: list[str] = []
+    eph_tids: list[str] = []
+    for t in threads:
+        meta = cp.fork_meta(t)
+        if isinstance(meta, dict) and meta.get("ephemeral"):
+            eph_tids.append(t)
+        else:
+            main_tids.append(t)
+    return main_tids, eph_tids
+
+
+def list_sessions(agent) -> str:
+    main_tids, eph_tids = _split_session_threads(agent)
     checkpointer = getattr(agent, "checkpointer", None)
     if checkpointer is None:
         return "（无 checkpointer，无法列出会话）"
@@ -513,13 +536,19 @@ def list_sessions(agent) -> str:
         checkpointer, "conn", None
     ) is None:
         return "（无 checkpointer，无法列出会话）"
-    if not threads:
+    if not main_tids and not eph_tids:
         return "（暂无历史会话）"
     lines = ["历史会话:"]
-    for i, t in enumerate(threads, 1):
+    for i, t in enumerate(main_tids, 1):
         summary = first_human_text(agent, t)
         label = f"{t} — {summary}" if summary and summary != t else t
         lines.append(f"  {i}. {label}")
+    if eph_tids:
+        lines.append("临时侧线程:")
+        for i, t in enumerate(eph_tids, len(main_tids) + 1):
+            summary = first_human_text(agent, t)
+            label = f"{t} — {summary}" if summary and summary != t else t
+            lines.append(f"  {i}. {label}")
     lines.append(
         "删除: /delete-session <序号或 thread_id>（省略 id 删当前；序号见上表）"
     )
@@ -532,11 +561,12 @@ def resolve_session_target(agent, raw: str) -> str | None:
     raw = raw.strip()
     if not raw:
         return None
-    threads = session_thread_ids(agent)
+    main_tids, eph_tids = _split_session_threads(agent)
+    ordered = main_tids + eph_tids
     if raw.isdigit():
         idx = int(raw)
-        if 1 <= idx <= len(threads):
-            return threads[idx - 1]
+        if 1 <= idx <= len(ordered):
+            return ordered[idx - 1]
         return None
     return resolve_thread_id(agent, raw)
 
@@ -1014,38 +1044,48 @@ def fork(agent, thread_id: str, checkpoint_id: str):  # noqa: C901
     return f"已从 {full_id} 分叉（保留原历史），当前会话 {new_thread}", new_thread
 
 
-def _strip_dangling_tool_calls(messages: list) -> list:
-    """剥离 messages 中 AI 消息里没有对应 ToolMessage 的 tool_calls（悬挂 HITL 待批调用）。
+def _find_terminal_checkpoint(agent, base, head):
+    """找 terminal 检查点（codex ThroughTurn 语义）：head 是 terminal 直接用；
+    head 悬挂（HITL pending）时回退历史里最近一个 terminal；
+    无任何 terminal（回合进行中 / 首轮未完成）返回 None。只读，不写源线程 DB。"""
+    if not head.next:
+        return head
+    for s in agent.get_state_history(config=base):
+        if not s.next:
+            return s
+    return None
 
-    open_side fork 悬挂 head 快照（无 terminal 路径）时使用：主线未获批的
-    调用不进入 side 会话，避免 assistant tool_calls 无结果在严格网关 400。
-    纯函数，model_copy 出新对象，原消息零副作用。
-    """
-    from langchain_core.messages import AIMessage, ToolMessage
 
-    answered = {
-        getattr(tm, "tool_call_id", None)
-        for tm in messages
-        if isinstance(tm, ToolMessage) and getattr(tm, "tool_call_id", None)
-    }
-    out = []
-    for m in messages:
-        if isinstance(m, AIMessage) and m.tool_calls:
-            keep = [tc for tc in m.tool_calls if tc.get("id") in answered]
-            if len(keep) != len(m.tool_calls):
-                out.append(m.model_copy(update={"tool_calls": keep, "invalid_tool_calls": []}))
-                continue
-        out.append(m)
-    return out
+def _record_side_fork_meta(cp, new_tid: str, thread_id: str, terminal_checkpoint_id: str) -> None:
+    """(#93) 临时侧线程标记：写 fork_meta 侧车（源线程 / terminal 检查点 /
+    时间戳 / ephemeral=true）；checkpointer 无此能力或写入失败时静默跳过。"""
+    if cp is None or not hasattr(cp, "record_fork_meta"):
+        return
+    try:
+        from datetime import datetime, timezone
+
+        cp.record_fork_meta(
+            new_tid,
+            {
+                "source_tid": thread_id,
+                "terminal_checkpoint_id": terminal_checkpoint_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "ephemeral": True,
+            },
+        )
+    except Exception:
+        pass
 
 
 def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
-    """/side 开侧边会话：fork 当前 thread head（悬挂时回退最近 terminal；
-    无 terminal 则 fork head 快照，任何时候可开），
+    """/side 开侧边会话：只 fork terminal 检查点
+    （codex ThroughTurn 语义：回合进行中 / 无 terminal 检查点时 /side 被拒绝，
+    待当前回合完成后可重试），
     注入 [side] 边界 SystemMessage；只读由 side 成员身份驱动（plan_mode.effective_mode，
     对标 codex），task/execute 由 SideTaskGuard 拦截。不碰全局 mode 键——主线模式零影响。
 
-    门控序（spec）：空会话拒 -> 已在 side 拒 -> 已有 side 拒。
+    门控序（spec）：空会话拒 -> 已在 side 拒 -> 已有 side 拒 -> 无 terminal 检查点拒。
+    fork 对源线程 DB 零写（#91 每线程 .db 路由；open_side 只读源线程）。
     返回 (指引文案, 新 thread_id | None)。
     """
     from src.permissions import side_active, side_open
@@ -1063,19 +1103,22 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     if isinstance(existing, set) and existing:
         return "已有 side 会话，请先关闭再开新的", None
 
-    # 定 fork 点：head terminal 直接 fork；head 悬挂（HITL pending）回退最近 terminal；
-    # 无任何 terminal（新会话首轮进行中，历史尚无已完成检查点）则 fork head 当前快照——
-    # 任何时候可开。fork 悬挂 head 时剥离主线未获批的悬挂 tool_calls
-    #（assistant tool_calls 无对应结果会撞严格网关 400），主线历史不动
-    target = head
-    fork_head_pending = False
-    if head.next:
-        for s in agent.get_state_history(config=base):
-            if not s.next:
-                target = s
-                break
-        else:
-            fork_head_pending = True
+    # 定 fork 点：只 fork terminal 检查点（codex ThroughTurn 语义）。
+    # head terminal 直接用；head 悬挂（HITL pending）回退最近 terminal；
+    # 无任何 terminal（回合进行中 / 首轮未完成）则拒绝开侧会话，
+    # 指引待当前回合完成后重试——live-turn 快照故意不做（codex 先例）。
+    # 源线程 DB 零写。
+    terminal = _find_terminal_checkpoint(agent, base, head)
+    if terminal is None:
+        return (
+            "无 terminal 检查点：回合进行中（或首轮未完成），/side 被拒绝；"
+            "请待当前回合结束后重跑 /side",
+            None,
+        )
+    target = terminal
+    terminal_checkpoint_id = str(
+        (((target.config or {}).get("configurable") or {}).get("checkpoint_id")) or ""
+    )
     # 显式新 tid（同 fork 根因）：update_state 写入 config 里的 thread_id，
     # 真实 LangGraph 原样返回该 tid；必须显式新 tid + thread_config 首写继承
     import uuid
@@ -1097,13 +1140,17 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     # system 头——不动存储，undo / fork / GUI 转录显示均不受影响。
     vals = dict(target.values)
     msgs = list(vals.get("messages") or [])
-    if fork_head_pending:
-        msgs = _strip_dangling_tool_calls(msgs)
     vals["messages"] = [boundary] + msgs
     try:
         agent.update_state(thread_config(new_tid), values=vals, as_node="model")
     except Exception:
         return "side 开侧边会话失败: 无法分叉当前会话历史", None
+
+    # (#93) 临时侧线程标记：写 fork_meta 侧车（源线程 / terminal 检查点 /
+    # 时间戳 / ephemeral=true）；无此能力的 checkpointer 静默跳过。
+    _record_side_fork_meta(
+        getattr(agent, "checkpointer", None), new_tid, thread_id, terminal_checkpoint_id
+    )
 
     # 只读由 side 成员身份驱动（plan_mode.effective_mode，对标 codex）：
     # 全局 mode 键不碰——主线模式全程不受 side 开/关影响。
