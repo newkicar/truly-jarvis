@@ -151,6 +151,55 @@ def test_gp_inserted_at_zero_for_raw_specs():
     assert "runnable" in out[0] and "runnable" in out[1]
 
 
+def test_wrapped_entry_carries_middleware_metadata():
+    """编译条目镜像 spec 自带 middleware 元数据（deepagents 忽略该键，供 agent 侧 spy 读）。"""
+    from langchain.agents.middleware import TodoListMiddleware
+
+    marker = TodoListMiddleware()
+    specs = [dict(_bot_spec())]
+    specs[0]["middleware"] = [marker]
+    out = wrap_subagents_with_hitl(model=make_model(), specs=specs, checkpointer=True, default_tools=[work])
+    bot = next(s for s in out if s["name"] == "bot")
+    assert bot.get("middleware") == [marker]
+    assert "runnable" in bot
+
+
+def test_gp_entry_receives_extra_middleware():
+    """自动补入 GP 条目：extra_middleware 进内部链（wrapper.spec 可见）+ 元数据。"""
+    from langchain.agents.middleware import TodoListMiddleware
+
+    marker = TodoListMiddleware()
+    out = wrap_subagents_with_hitl(
+        model=make_model(),
+        specs=[_bot_spec()],
+        checkpointer=True,
+        default_tools=[work],
+        extra_middleware=[marker],
+    )
+    gp = out[0]
+    assert gp["name"] == "general-purpose"
+    assert gp.get("middleware") == [marker]
+    assert gp["runnable"].spec.get("middleware") == [marker]
+
+
+def test_explicit_raw_gp_spec_keeps_its_own_middleware():
+    """显式 raw GP spec（非自动补入）：自带 middleware 优先，extra_middleware 不覆盖。"""
+    from langchain.agents.middleware import TodoListMiddleware
+
+    m1, m2 = TodoListMiddleware(), TodoListMiddleware()
+    specs = [dict(_bot_spec())]
+    specs[0].update(name="general-purpose", middleware=[m1])
+    out = wrap_subagents_with_hitl(
+        model=make_model(),
+        specs=specs,
+        checkpointer=True,
+        default_tools=[work],
+        extra_middleware=[m2],
+    )
+    assert [s["name"] for s in out] == ["general-purpose"]
+    assert out[0].get("middleware") == [m1]
+
+
 # ---- 图场景（共享 checkpointer，fresh park / approve / reject / 放弃） ----
 
 def test_fresh_park_then_approve_runs_tool_once():

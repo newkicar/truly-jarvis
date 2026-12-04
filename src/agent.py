@@ -671,6 +671,7 @@ def build_agent(  # noqa: C901
             permission_state=permission_state,
             default_tools=main_tools,
             backend=backend,
+            extra_middleware=[deny_middleware],
         ),  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
         system_prompt=system_prompt,
         tools=main_tools,

@@ -274,7 +274,15 @@ def _compile_wrapped_spec(
         checkpointer=checkpointer,
         permission_state=permission_state,
     )
-    return {"name": name, "description": wrapper.description, "runnable": wrapper}
+    return {
+        "name": name,
+        "description": wrapper.description,
+        "runnable": wrapper,
+        # 元数据镜像：spec 自带 middleware 原样保留——deepagents 对含 "runnable"
+        # 的 spec 只取 name/description/runnable（subagents _compile_spec），其余键
+        # 忽略；保留该键供 agent 侧 spy/审计读取（test_agent 契约），不影响图行为。
+        "middleware": list(spec.get("middleware") or []),
+    }
 
 
 def wrap_subagents_with_hitl(
@@ -286,13 +294,17 @@ def wrap_subagents_with_hitl(
     permission_state: dict | None = None,
     default_tools: Any = None,
     backend: Any = None,
+    extra_middleware: list[Any] | None = None,
 ) -> list[dict]:
     """把 raw 子代理 spec 列表包成带共享 checkpointer 的 HITL runnable。
 
     - 已含 ``"runnable"`` 的 CompiledSubAgent 原样透传；
     - ``checkpointer`` 为 None 时整体透传（保留现状行为，不引入回归）；
     - 无任何 spec 名为 general-purpose 时补一个 GP 包装条目（主模型 + 主工具 +
-      默认 GP 提示词），既压制自动 GP，也让 GP 自带 HITL 挂起能力。
+      默认 GP 提示词），既压制自动 GP，也让 GP 自带 HITL 挂起能力；
+      ``extra_middleware``（如 permission deny）只注入自动补入的 GP 条目，
+      内部链 = base3 + extra_middleware + HITL，与 researcher/kk 的 deny 挂载对齐
+      （test_agent 契约：全部子代理条目均挂 deny middleware）。
     """
     out: list[dict] = []
     raw: list[dict] = []
@@ -325,6 +337,8 @@ def wrap_subagents_with_hitl(
             "description": GENERAL_PURPOSE_SUBAGENT["description"],
             "system_prompt": GENERAL_PURPOSE_SUBAGENT["system_prompt"],
         }
+        if extra_middleware:
+            gp_spec["middleware"] = list(extra_middleware)
         out.insert(
             0,
             _compile_wrapped_spec(
