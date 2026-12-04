@@ -151,11 +151,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 print(f"[dotdir] {_note}")
         except Exception:  # 迁移失败不阻塞启动
             pass
+        notif_policy = notify_policy.NotificationPolicy.from_config(cfg.notifications)
+        print(notify_policy.policy_log_line(notif_policy))  # #97 通知两路径日志（防静默错配）
         rt, _gate = build_runtime(
             cfg, model=model, enable_mcp=enable_mcp,
             enable_scheduled=enable_scheduled, label=label or cfg.model_id,
             task_done_hook=_task_done_hook,
-            notifier_policy=notify_policy.NotificationPolicy.from_config(cfg.notifications),
+            notifier_policy=notif_policy,
         )
         return rt
 

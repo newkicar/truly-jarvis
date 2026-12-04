@@ -79,6 +79,25 @@ def _coerce_play_count(raw) -> int:
     return 1
 
 
+def policy_log_line(policy: "NotificationPolicy") -> str:
+    """#97：通知两路径一行启动日志（防静默错配：空路径→系统 beep，缺失文件→静默回落 beep）。"""
+    import os
+
+    def _describe(label: str, path: str) -> str:
+        if not path:
+            return f"{label}=(空 → 系统 beep)"
+        if not os.path.isfile(path):
+            return f"{label}={path}（文件缺失 → 回落系统 beep）"
+        return f"{label}={path}"
+
+    return (
+        "[notify-policy] "
+        + _describe("完成音", policy.completion_sound_path)
+        + "; "
+        + _describe("审批音", policy.fallback_sound_path)
+    )
+
+
 def voice_text(ev: TaskDoneEvent) -> str:
     """语音播报文本 = 标题（＋detail 非空时「，详情：…」）。"""
     text = ev.title or "任务完成"
