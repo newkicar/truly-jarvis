@@ -8,6 +8,7 @@ from src.plan_mode import (
     current_mode,
     effective_mode,
     set_mode,
+    thread_mode,
 )
 
 
@@ -123,16 +124,18 @@ async def test_tab_toggles_mode_and_ui():
         frame = app.query_one("#editor_frame")
         await pilot.press("tab")
         await pilot.pause()
-        assert current_mode(app.permission_state) == "plan"
+        assert thread_mode(app.permission_state, str(app.thread_id or "")) == "plan"
         assert "-plan" in frame.classes
         assert "Plan" in app.sub_title
         await pilot.press("tab")
         await pilot.pause()
-        assert current_mode(app.permission_state) == "act"
+        assert thread_mode(app.permission_state, str(app.thread_id or "")) == "act"
         assert "-plan" not in frame.classes
         await pilot.press("shift+tab")
         await pilot.pause()
-        assert current_mode(app.permission_state) == "plan"
+        assert thread_mode(app.permission_state, str(app.thread_id or "")) == "plan"
+        # #92：plan 按线程分片，全局 "mode" 键未动（旧调用点零回归）
+        assert "mode" not in app.permission_state
 
 
 @pytest.mark.asyncio

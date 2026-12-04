@@ -80,3 +80,6 @@ tests/tmp_phase_a/
 
 # 工程工具链缓存（engineering-kit ruff venv，含 ruff-0.17.6 二进制，不入仓库）
 /.cache/
+
+# 本机 pytest basetemp（绕过 base temp WinError 5 中毒的自建目录）
+/pytest-tmp/
