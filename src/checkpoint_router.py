@@ -22,6 +22,8 @@ sha1 前 12 位；同名冲突（如 `a.b` 与 `a-b`）逐档加长 hash 后缀�
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import sqlite3
 import threading
@@ -238,6 +240,7 @@ class RoutingCheckpointer(BaseCheckpointSaver):
     def delete_thread(self, thread_id: str) -> None:
         """删该线程全部 checkpoints/writes（跨文件 = 在自己 .db 内 DELETE）。"""
         tid = str(thread_id or "default")
+        self._delete_sidecar(tid)
         with self._lock:
             saver = self._savers.get(tid)
             if saver is not None:
@@ -385,6 +388,51 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         with self._lock:
             fname = self._file_map.get(str(tid or "default"))
         return (self._dir / fname) if fname else None
+
+    # ---- fork 元数据 sidecar（.meta.json，#93/#94）---------------------
+
+    def _fork_meta_path(self, tid: str) -> Path:
+        """该线程的 .meta.json 路径（与 .db 同目录同基名：xxx.db → xxx.meta.json）。"""
+        fname = self._file_name_for(str(tid or "default"), register=True)
+        return self._dir / (fname[: -len(".db")] + ".meta.json")
+
+    def record_fork_meta(self, tid: str, meta: dict) -> None:
+        """原子写 fork 元数据 sidecar（tmp + os.replace）；OSError 上抛，
+        由调用方（commands.open_side）按 best-effort 兜底。"""
+        path = self._fork_meta_path(str(tid or "default"))
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(meta, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+
+    def fork_meta(self, tid: str) -> dict | None:
+        """纯读 fork 元数据（不建文件；未知线程 / 无 sidecar / 损坏 JSON → None）。"""
+        with self._lock:
+            fname = self._file_map.get(str(tid or "default"))
+        if not fname:
+            return None
+        path = self._dir / (fname[: -len(".db")] + ".meta.json")
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _delete_sidecar(self, tid: str) -> None:
+        """尽力删除该线程 .meta.json（未知线程 / 缺文件 → no-op，静默）。"""
+        with self._lock:
+            fname = self._file_map.get(str(tid or "default"))
+        if not fname:
+            return
+        path = self._dir / (fname[: -len(".db")] + ".meta.json")
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     # ---- 生命周期 -------------------------------------------------------------
 

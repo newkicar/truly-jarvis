@@ -1648,13 +1648,10 @@ class MainWindow(QMainWindow):
         if was_active:
             self._switch_to(self.presenter.new_session_id())
 
-    # ---- 侧边会话（side-chat 工单 03）
+    # ---- 侧边会话（side-chat 工单 03；#94：开 = 后台 worker）
     def _open_side_session(self, tid: str) -> None:
-        note, new_tid = self.presenter.open_side(tid)
-        self._slot_set_persistent("side", note)
-        if new_tid:
-            self._switch_to(new_tid)
-            self._expand_side_slot()  # gui-ux22 工单 02：右槽展开
+        self._slot_set_persistent("side", "开侧边会话（后台处理中…）")
+        self.presenter.submit_side_open(tid)
 
     def _delete_side_session(self, tid: str) -> None:
         from PySide6.QtWidgets import QMessageBox
@@ -1836,9 +1833,9 @@ class MainWindow(QMainWindow):
             self._on_undo_for(tid)  # gui-ux22 工单 03：按槽 tid（侧槽 /undo 作用于 side tid）
             return True
         if first == '/side':
-            # gui-ux22 双槽路由修复：/side 与 /side close 走主线程直调 presenter
-            #（镜像树右键路径），不再落 worker 跨线程 emit——右槽展开与
-            # pane 重定位同帧完成，消除 slot 归属错位（pill 标错对话）
+            # gui-ux22 双槽路由修复：/side close 走主线程直调 presenter
+            #（镜像树右键路径）；#94：/side 开侧改后台 worker（submit_side_open），
+            # UI 不阻塞，成功后 switch_session emit 自动切换并展开右槽
             parts = stripped.split(None, 1)
             if len(parts) > 1 and parts[1].lower() != 'close':
                 self._slot_set_persistent(slot, '用法: /side 或 /side close')
@@ -1861,11 +1858,8 @@ class MainWindow(QMainWindow):
                 return True
             # /side：从主槽 tid 开侧边会话
             mtid = self._slot_tid('main') or tid
-            note, new_sid = self.presenter.open_side(mtid)
-            self._slot_set_persistent(slot, note)
-            if new_sid:
-                self._switch_to(new_sid)
-                self._expand_side_slot()
+            self._slot_set_persistent(slot, "开侧边会话（后台处理中…）")
+            self.presenter.submit_side_open(mtid)
             return True
         self._execute_slash(payload, tid=tid)  # gui-ux22 工单 03：按槽 tid（缺省回落 active_tid）
         return True
