@@ -6,10 +6,9 @@ CLI 支持 /exit、/sessions、/delete-session、/use、/skills、/history、/re
 """
 import sys
 
-from langgraph.checkpoint.sqlite import SqliteSaver
-
 from src import commands, scheduler, startup, streaming
 from src.agent import build_agent
+from src.checkpoint_router import RoutingCheckpointer
 from src.config import ensure_utf8_stdout, load_config
 from src.mcps import load_mcp_tools
 from src.permissions import build_permission_interrupts
@@ -366,9 +365,7 @@ def main(argv=None) -> int:  # noqa: C901
     config.checkpoint_db.parent.mkdir(parents=True, exist_ok=True)
     mcp_tools = load_mcp_tools(config.mcps)
 
-    with SqliteSaver.from_conn_string(str(config.checkpoint_db)) as checkpointer:
-        checkpointer.setup()  # 确保 checkpoints/writes 表存在（cursor() 内部也会懒触发，但显式调用更安全）
-
+    with RoutingCheckpointer(config.checkpoint_db) as checkpointer:
         # tui-ux14 #04: 插队消息缓存（TUI 与主代理 before_model 注入共用；CLI 无排队 UI 恒空 → 零开销）
         from src.jump_in_queue import JumpInRegistry
 

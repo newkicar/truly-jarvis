@@ -490,6 +490,9 @@ def session_thread_ids(agent) -> list[str]:
     checkpointer = getattr(agent, "checkpointer", None)
     if checkpointer is None:
         return []
+    if hasattr(checkpointer, "list_thread_ids"):
+        # #91 路由检查点器（每线程独立 .db，无全局 cursor）：走文件扫描路径
+        return checkpointer.list_thread_ids(exclude_prefix="sched-")
     with checkpointer.cursor() as cur:
         rows = cur.execute(
             """SELECT thread_id
@@ -504,7 +507,11 @@ def session_thread_ids(agent) -> list[str]:
 def list_sessions(agent) -> str:
     threads = session_thread_ids(agent)
     checkpointer = getattr(agent, "checkpointer", None)
-    if getattr(checkpointer, "conn", None) is None:
+    if checkpointer is None:
+        return "（无 checkpointer，无法列出会话）"
+    if not hasattr(checkpointer, "list_thread_ids") and getattr(
+        checkpointer, "conn", None
+    ) is None:
         return "（无 checkpointer，无法列出会话）"
     if not threads:
         return "（暂无历史会话）"
@@ -739,6 +746,11 @@ def _checkpoint_thread_stats(agent, thread_id: str) -> tuple[int | None, int | N
     checkpointer = getattr(agent, "checkpointer", None)
     if checkpointer is None:
         return None, None
+    if hasattr(checkpointer, "thread_stats"):
+        try:
+            return checkpointer.thread_stats(thread_id)
+        except Exception:
+            return None, None
     try:
         with checkpointer.cursor() as cur:
             row = cur.execute(

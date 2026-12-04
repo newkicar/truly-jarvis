@@ -1,0 +1,412 @@
+"""#91 路由检查点器：按 thread_id 拆分 checkpoint 存储（每线程一个 .db 文件）。
+
+`jarvis.json` 的 `checkpoint_db` 键语义不变（指向原单文件 .sqlite），但运行时以
+`<checkpoint_db>.parent` 为目录：每个 thread_id 路由到独立的
+`{目录}/{thread_id 安全化}.db`（`SqliteSaver` 连接池），原单文件不再新建/写入。
+
+动机：
+- side 线程、定时任务线程（`sched-*`）、replay/fork 与主会话不再共享同一
+  文件与同一组原生 sqlite 连接——跨线程并发写与退出期 GC 共享原生对象的
+  隐患在结构上消除；P1「侧线程操作不得写入源线程文件」由物理分文件保证。
+- 时移四命令 / `/undo` / `/sessions` / 会话删除克隆全部走 `BaseCheckpointSaver`
+  接口，调用点零改动。
+
+命名：thread_id 非字母数字 → `_`；纯符号 tid → `default`；>48 字符截断 +
+sha1 前 12 位；同名冲突（如 `a.b` 与 `a-b`）逐档加长 hash 后缀（8/16/24/32/40），
+保证一线程一文件。进程重启后靠扫描目录内 `*.db` 还原 tid→文件归属
+（`_seed_owners`），跨进程不串档。
+
+生命周期：`close()` / 上下文管理器统一释放全部 per-thread 连接；close 后
+`list_thread_ids` / `thread_stats` / `file_path` 仍可做文件扫描型查询。
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+_TABLES = ("checkpoints", "writes")
+_MAX_BASE_LEN = 48
+_HASH_STEPS = (8, 16, 24, 32, 40)
+
+
+def _tid_of(config: Any) -> str:
+    """config → thread_id（缺省 "default"；与 langgraph 运行时约定一致）。"""
+    conf = (config or {}).get("configurable") or {}
+    tid = conf.get("thread_id")
+    return str(tid) if tid else "default"
+
+
+class RoutingCheckpointer(BaseCheckpointSaver):
+    """按线程路由的 checkpoint 存储门面（实现 BaseCheckpointSaver 全部 8 个接口）。"""
+
+    def __init__(self, checkpoint_db: str | Path) -> None:
+        super().__init__()
+        # 目录 = checkpoint_db 的 parent（生产默认 {root}/data/checkpoints/checkpoints.sqlite
+        # → {root}/data/checkpoints/；原 .sqlite 单文件不再创建）
+        self._dir: Path = Path(checkpoint_db).expanduser().parent.resolve()
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._savers: dict[str, SqliteSaver] = {}      # tid → 存活连接
+        self._file_map: dict[str, str] = {}             # tid → 文件名（close 后仍保留）
+        self._file_owners: dict[str, set[str]] = {}     # 文件名 → 已知 tid 集合
+        self._closed = False
+        self._seed_owners()
+
+    # ---- 文件命名与归属恢复 -------------------------------------------------
+
+    @staticmethod
+    def _sanitize(tid: str) -> str:
+        """tid → 文件名：非字母数字 → `_`；纯符号 → default；>48 截断 + sha1 前缀。"""
+        base = re.sub(r"[^0-9A-Za-z]", "_", tid)
+        if not any(c.isalnum() for c in tid):
+            base = "default"
+        if len(base) > _MAX_BASE_LEN:
+            base = base[:_MAX_BASE_LEN] + "_" + hashlib.sha1(tid.encode("utf-8")).hexdigest()[:12]
+        return base + ".db"
+
+    @classmethod
+    def _scan_file(cls, path: Path) -> tuple[list[str], dict[str, str]]:
+        """读单个 .db 的 distinct thread_ids 及各 tid 最新 checkpoint_id。
+
+        返回 (tids, {tid: max_checkpoint_id})；损坏/空表文件返回空，不抛。
+        """
+        if not path.exists():
+            return [], {}
+        try:
+            conn = sqlite3.connect(str(path))
+        except sqlite3.DatabaseError:
+            return [], {}
+        try:
+            tids = cls._scan_tids(conn)
+            stats: dict[str, str] = {}
+            for tid in tids:
+                cp = cls._scan_max_checkpoint(conn, tid)
+                if cp:
+                    stats[tid] = cp
+            return tids, stats
+        finally:
+            conn.close()
+
+    @classmethod
+    def _scan_tids(cls, conn: sqlite3.Connection) -> list[str]:
+        """收集 checkpoints/checkpoints_writes 的 distinct thread_id；容忍缺表。"""
+        tids: list[str] = []
+        for table in _TABLES:
+            try:
+                for (tid,) in conn.execute(f"SELECT DISTINCT thread_id FROM {table}"):
+                    if tid and tid not in tids:
+                        tids.append(tid)
+            except sqlite3.OperationalError:
+                continue  # 表未建（空文件/损坏）→ 容忍
+        return tids
+
+    @classmethod
+    def _scan_max_checkpoint(cls, conn: sqlite3.Connection, tid: str) -> str:
+        """该 tid 最大 checkpoint_id；未找到返回空串。"""
+        for table in _TABLES:
+            try:
+                row = conn.execute(
+                    f"SELECT MAX(checkpoint_id) FROM {table} WHERE thread_id = ?",
+                    (tid,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            if row and row[0]:
+                return str(row[0])
+        return ""
+
+    def _seed_owners(self) -> None:
+        """扫描目录内既有 *.db，还原 tid→文件 归属（跨进程/重启续接）。"""
+        discovered = self._discover_all()
+        with self._lock:
+            for fname, tids in discovered:
+                owners = self._file_owners.setdefault(fname, set())
+                owners.update(tids)
+                for tid in tids:
+                    self._file_map.setdefault(tid, fname)
+
+    def _discover_all(self) -> list[tuple[str, list[str]]]:
+        out: list[tuple[str, list[str]]] = []
+        for path in sorted(self._dir.glob("*.db")):
+            tids, _ = self._scan_file(path)
+            if tids:
+                out.append((path.name, tids))
+        return out
+
+    def _file_name_for(self, tid: str, register: bool) -> str:
+        """取（并可选登记）tid 的独占文件名；冲突逐档加长 hash 后缀。"""
+        with self._lock:
+            known = self._file_map.get(tid)
+            if known is not None:
+                return known
+            base = self._sanitize(tid)
+            digest = hashlib.sha1(tid.encode("utf-8")).hexdigest()
+            stem = base[: -len(".db")]
+            candidates = [base] + [f"{stem}_{digest[:k]}.db" for k in _HASH_STEPS]
+            for cand in candidates:
+                owners = self._file_owners.get(cand)
+                if owners is None:
+                    tids, _ = self._scan_file(self._dir / cand)
+                    if tids:
+                        owners = self._file_owners.setdefault(cand, set())
+                        owners.update(tids)
+                        for t in tids:
+                            self._file_map.setdefault(t, cand)
+                if owners is None or tid in owners:
+                    if register:
+                        self._file_map.setdefault(tid, cand)
+                        self._file_owners.setdefault(cand, set()).add(tid)
+                    return cand
+        raise RuntimeError(f"thread {tid!r} 无法取得无冲突 .db 文件名")
+
+    def _saver_for(self, tid: str) -> SqliteSaver:
+        """取（并懒建）tid 的活 SqliteSaver；close 后 RuntimeError。"""
+        if self._closed:
+            raise RuntimeError("RoutingCheckpointer is closed")
+        with self._lock:
+            saver = self._savers.get(tid)
+            if saver is None:
+                fname = self._file_name_for(tid, register=True)
+                conn = sqlite3.connect(str(self._dir / fname), check_same_thread=False)
+                saver = SqliteSaver(conn, serde=None)
+                saver.setup()
+                self._savers[tid] = saver
+            return saver
+
+    # ---- BaseCheckpointSaver 同步 8 法 --------------------------------------
+
+    def get_tuple(self, config: Any) -> Any:
+        return self._saver_for(_tid_of(config)).get_tuple(config)
+
+    def put(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
+        return self._saver_for(_tid_of(config)).put(config, checkpoint, metadata, new_versions)
+
+    def put_writes(self, config: Any, writes: Any, task_id: str, task_path: str = "") -> None:
+        self._saver_for(_tid_of(config)).put_writes(config, writes, task_id, task_path)
+
+    def list(
+        self,
+        config: Any = None,
+        *,
+        filter: Any = None,
+        before: Any = None,
+        limit: int | None = None,
+    ) -> Any:
+        tid = _tid_of(config)
+        if not ((config or {}).get("configurable") or {}).get("thread_id"):
+            # 防御：SqliteSaver.list 直接读 config["configurable"]["thread_id"]
+            config = {"configurable": {"thread_id": tid, "checkpoint_ns": ""}}
+        yield from self._saver_for(tid).list(config, filter=filter, before=before, limit=limit)
+
+    # ---- 异步侧（SqliteSaver 的 aio 方法全 NotImplementedError，同步委托）----
+
+    async def aget_tuple(self, config: Any) -> Any:
+        return self.get_tuple(config)
+
+    async def aput(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
+        return self.put(config, checkpoint, metadata, new_versions)
+
+    async def aput_writes(self, config: Any, writes: Any, task_id: str, task_path: str = "") -> None:
+        self.put_writes(config, writes, task_id, task_path)
+
+    async def alist(
+        self,
+        config: Any = None,
+        *,
+        filter: Any = None,
+        before: Any = None,
+        limit: int | None = None,
+    ) -> Any:
+        for item in self.list(config, filter=filter, before=before, limit=limit):
+            yield item
+
+    async def adelete_thread(self, thread_id: str) -> None:
+        self.delete_thread(thread_id)
+
+    async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+        self.copy_thread(source_thread_id, target_thread_id)
+
+    # ---- 线程级操作（跨文件物理实现）----------------------------------------
+
+    def delete_thread(self, thread_id: str) -> None:
+        """删该线程全部 checkpoints/writes（跨文件 = 在自己 .db 内 DELETE）。"""
+        tid = str(thread_id or "default")
+        with self._lock:
+            saver = self._savers.get(tid)
+            if saver is not None:
+                try:
+                    saver.delete_thread(tid)
+                finally:
+                    saver.conn.close()
+                    del self._savers[tid]
+                return
+            fname = self._file_map.get(tid)
+        if fname is None:
+            return  # 从未见过的线程 → 无文件可动（no-op，不新建）
+        path = self._dir / fname
+        if not path.exists():
+            return
+        try:
+            conn = sqlite3.connect(str(path))
+        except sqlite3.DatabaseError:
+            return
+        try:
+            with conn:  # 单事务删两表；表缺失（从未 setup 的空文件）容忍
+                try:
+                    conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (tid,))
+                    conn.execute("DELETE FROM writes WHERE thread_id = ?", (tid,))
+                except sqlite3.OperationalError:
+                    pass
+        finally:
+            conn.close()
+
+    def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+        """源线程整链复制到目标线程（目标同名数据被覆盖；源不变）。
+
+        跨文件 = 目标文件 `setup()` 建表后 `ATTACH` 源文件按列搬行并重写
+        thread_id 列；源未知/缺文件 → no-op（与旧单库语义一致）。
+        """
+        src = str(source_thread_id or "default")
+        dst = str(target_thread_id or "default")
+        if src == dst:
+            return
+        with self._lock:
+            src_fname = self._file_map.get(src)
+            if src_fname is None:
+                return
+            dst_fname = self._file_name_for(dst, register=True)
+        src_path = self._dir / src_fname
+        dst_path = self._dir / dst_fname
+        if not src_path.exists():
+            return
+        dst_conn = sqlite3.connect(str(dst_path), check_same_thread=False)
+        try:
+            SqliteSaver(dst_conn, serde=None).setup()
+            attach_path = str(src_path).replace("'", "''")
+            dst_conn.execute(f"ATTACH DATABASE '{attach_path}' AS srcdb")
+            try:
+                for table in _TABLES:
+                    try:
+                        cols = [
+                            r[1]
+                            for r in dst_conn.execute(f"PRAGMA table_info({table})").fetchall()
+                        ]
+                        rest = [c for c in cols if c != "thread_id"]
+                        sel = ", ".join(f"s.{c}" for c in rest)
+                        ins = ", ".join(cols)
+                        dst_conn.execute(f"DELETE FROM {table} WHERE thread_id = ?", (dst,))
+                        dst_conn.execute(
+                            f"INSERT INTO {table} ({ins}) SELECT ?, {sel} "
+                            f"FROM srcdb.{table} AS s WHERE s.thread_id = ?",
+                            (dst, src),
+                        )
+                    except sqlite3.OperationalError:
+                        continue  # 源表缺失（空文件）→ 该表无行可搬，容忍
+                dst_conn.commit()
+            finally:
+                dst_conn.execute("DETACH DATABASE srcdb")
+        finally:
+            dst_conn.close()
+
+    # ---- 查询辅助（无 cursor()；供 commands.py / GUI 路由）-------------------
+
+    def list_thread_ids(self, exclude_prefix: str | None = None) -> list[str]:
+        """全部已知 thread_id（文件扫描，close 后仍可用），按各线程最新
+        checkpoint_id 降序（与旧 /sessions 排序一致）；exclude_prefix 剔除前缀线程。"""
+        discovered = self._discover_all()
+        entries: list[tuple[str, str]] = []
+        for fname, tids in discovered:
+            _tids, stats = self._scan_file(self._dir / fname)
+            for tid in tids:
+                if exclude_prefix and tid.startswith(exclude_prefix):
+                    continue
+                entries.append((stats.get(tid, ""), tid))
+        entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
+        with self._lock:
+            for fname, tids in discovered:
+                owners = self._file_owners.setdefault(fname, set())
+                owners.update(tids)
+                for tid in tids:
+                    self._file_map.setdefault(tid, fname)
+        return [tid for _max, tid in entries]
+
+    def thread_stats(self, tid: str) -> tuple[int, int]:
+        """(checkpoint 条数, 最大 blob 字节)；未知线程/空表 → (0, 0)。"""
+        tid = str(tid or "default")
+        with self._lock:
+            saver = self._savers.get(tid)
+        row = None
+        if saver is not None:
+            try:
+                with saver.cursor(transaction=False) as cur:
+                    row = cur.execute(
+                        "SELECT COUNT(*), COALESCE(MAX(length(checkpoint)), 0) "
+                        "FROM checkpoints WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()
+            except sqlite3.OperationalError:
+                return 0, 0
+        else:
+            with self._lock:
+                fname = self._file_map.get(tid)
+            if fname is None:
+                return 0, 0
+            path = self._dir / fname
+            if not path.exists():
+                return 0, 0
+            try:
+                conn = sqlite3.connect(str(path))
+            except sqlite3.DatabaseError:
+                return 0, 0
+            try:
+                try:
+                    row = conn.execute(
+                        "SELECT COUNT(*), COALESCE(MAX(length(checkpoint)), 0) "
+                        "FROM checkpoints WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    return 0, 0
+            finally:
+                conn.close()
+        if not row:
+            return 0, 0
+        return int(row[0] or 0), int(row[1] or 0)
+
+    def file_path(self, tid: str) -> Path | None:
+        """该线程的 .db 路径（纯查询不建文件；未知 → None）。"""
+        with self._lock:
+            fname = self._file_map.get(str(tid or "default"))
+        return (self._dir / fname) if fname else None
+
+    # ---- 生命周期 -------------------------------------------------------------
+
+    def setup(self) -> None:
+        """兼容旧调用点（单文件 `SqliteSaver.setup()`）：各线程 .db 首次使用时懒 setup。"""
+
+    def __enter__(self) -> "RoutingCheckpointer":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> bool:
+        self.close()
+        return False
+
+    def close(self) -> None:
+        """统一释放全部 per-thread 连接（幂等）；close 后仅文件扫描型查询可用。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            savers, self._savers = self._savers, {}
+        for saver in savers.values():
+            try:
+                saver.conn.close()
+            except Exception:  # noqa: BLE001 — 释放尽力而为
+                pass

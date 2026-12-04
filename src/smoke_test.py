@@ -28,10 +28,9 @@ from __future__ import annotations
 
 import sys
 
-from langgraph.checkpoint.sqlite import SqliteSaver
-
 from src import scheduler, startup
 from src.agent import build_agent
+from src.checkpoint_router import RoutingCheckpointer
 from src.commands import thread_config
 from src.config import ensure_utf8_stdout, load_config
 from src.mcps import load_mcp_tools
@@ -74,7 +73,7 @@ def main() -> int:
     config = load_config()
     mcp_tools = load_mcp_tools(config.mcps)
 
-    with SqliteSaver.from_conn_string(str(config.checkpoint_db)) as checkpointer:
+    with RoutingCheckpointer(config.checkpoint_db) as checkpointer:
         _, permission_state = build_permission_interrupts(
             config.permissions,
             hooks=config.hooks,

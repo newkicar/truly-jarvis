@@ -1,7 +1,7 @@
 """GUI runtime 装配 + 回合 worker（架构 A：进程内，与 TUI/CLI 同源装配）。
 
 装配时序（对齐 main.py，GUI 差异点见注释）：
-  config → SqliteSaver（连接持有到 app 关闭）→ build_permission_interrupts
+  config → RoutingCheckpointer（每线程独立 .db 文件，close() 统一释放）→ build_permission_interrupts
   → build_agent（主代理 + 子代理 + 中间件栈）→ JumpInRegistry（插队缓存）
   → McpLoader（可选）→ SchedulerGate（可选，默认关）。
 
@@ -18,10 +18,9 @@ from dataclasses import dataclass, field
 from threading import Lock, Thread
 from typing import Any, Callable
 
-from langgraph.checkpoint.sqlite import SqliteSaver
-
 from src import commands, permissions, streaming
 from src.agent import build_agent
+from src.checkpoint_router import RoutingCheckpointer
 from src.config import Config
 from src.gui.events import UiBridge
 from src.gui.session_registry import (
@@ -40,7 +39,7 @@ class GuiRuntime:
 
     config: Config
     agent: Any
-    checkpointer: SqliteSaver
+    checkpointer: Any
     permission_state: dict
     registry: JumpInRegistry
     mcp_tool_count: int = 0
@@ -65,7 +64,13 @@ class GuiRuntime:
         if self.saver_ctx is not None:
             self.saver_ctx.__exit__(None, None, None)
             self.saver_ctx = None
-        # SqliteSaver 无 close()；无 saver_ctx（测试直接构造）时幂等无操作
+        # #91: RoutingCheckpointer 有 close()（幂等）；裸 SqliteSaver 测试直构时上方 saver_ctx.__exit__ 已释放
+        closer = getattr(self.checkpointer, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def build_runtime(
@@ -87,11 +92,9 @@ def build_runtime(
 
         mcp_tools = load_mcp_tools(config.mcps)
 
-    # checkpointer 连接生命周期 = app 生命周期：from_conn_string 是 contextmanager，
-    # 手动 __enter__ 持有（不在 build 内 with——否则返回即关连接），close() 时 __exit__。
-    saver_ctx = SqliteSaver.from_conn_string(str(config.checkpoint_db))
-    checkpointer = saver_ctx.__enter__()
-    checkpointer.setup()
+    # #91: 每线程独立 .db 文件（RoutingCheckpointer 懒建连接；app close() 统一释放），
+    # 单文件 contextmanager 生命周期弃用（无需 __enter__/setup）。
+    checkpointer = RoutingCheckpointer(config.checkpoint_db)
     try:
         _, permission_state = permissions.build_permission_interrupts(
             config.permissions,
@@ -108,7 +111,7 @@ def build_runtime(
             jump_in_registry=registry,
         )
     except Exception:
-        saver_ctx.__exit__(None, None, None)
+        checkpointer.close()
         raise
     runtime = GuiRuntime(
         config=config,
@@ -118,7 +121,7 @@ def build_runtime(
         registry=registry,
         mcp_tool_count=len(mcp_tools or []),
         model_label=label or config.model_id,
-        saver_ctx=saver_ctx,
+        saver_ctx=None,
     )
     runtime.task_done_hook = task_done_hook
     runtime.notifier_policy = notifier_policy
@@ -237,8 +240,8 @@ class GuiPresenter:
         self.session_registry = SessionRegistry(
             registry_path(runtime.config.project_root)
         )
-        # 会话级串行锁（#undo 闪退修复）：同 tid 的图变更 worker（turn/replay/fork/command）
-        # 并发写共享 SqliteSaver → CPython 退出期原生析构 SIGSEGV；按 tid 互斥串行。
+        # 会话级串行锁（#undo 闪退修复）：#91 起每线程独立 .db 文件（路由检查点器），跨 tid
+        # 不再共享文件/连接；按 tid 锁仍保留（图变更 worker 串行：turn/replay/fork/command）。
         self._tid_locks: dict[str, "Lock"] = {}
         self._locks_guard = Lock()
 
