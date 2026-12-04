@@ -1,5 +1,5 @@
-version: 0.1.14
-build-time: 2026-12-03 05:58
+version: 0.1.15
+build-time: 2026-12-04 11:17
 python: Python 3.14.7
 nuitka: 4.3.4
 pyside6-essentials: 6.12.0
