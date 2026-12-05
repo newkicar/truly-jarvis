@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -385,6 +386,52 @@ class RoutingCheckpointer(BaseCheckpointSaver):
                     pass
         finally:
             conn.close()
+
+    def archive_thread(self, thread_id: str, dest_dir: Path | None = None) -> bool:
+        """归档该线程的 .db（移入 archived/ 子目录 = 逻辑停用，非删除）。
+
+        - 未知 tid / 共享文件（该 .db 含 ≠1 个 tid）/ 空或损坏文件 → False（零写）；
+        - 归档 = 移动 .db（+ -wal/-shm 侧车 + .meta.json sidecar）+ 失效内存映射；
+          archived/ 不被顶层 *.db 扫描（scan_checkpoint_dir）枚举，
+          list_thread_ids 等不再见该线程；恢复 = 手动把文件移回目录根；
+        - 存活连接（_savers）先 close 并移除。
+        """
+        tid = str(thread_id or "default")
+        with self._lock:
+            fname = self._file_map.get(tid)
+        if fname is None:
+            return False
+        tids, _ = scan_checkpoint_file(self._dir / fname)
+        if len(tids) != 1:
+            return False  # 共享/空文件 → 拒绝（零写）
+        with self._lock:
+            saver = self._savers.pop(tid, None)
+        if saver is not None:
+            try:
+                saver.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        dest = Path(dest_dir) if dest_dir is not None else self._dir / "archived"
+        dest.mkdir(parents=True, exist_ok=True)
+        base = fname[: -len(".db")]
+        if (dest / fname).exists():
+            main_name = f"{base}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.db"
+        else:
+            main_name = fname
+        mbase = main_name[: -len(".db")]
+        for src_name, dst_name in (
+            (fname, main_name),
+            (f"{fname}-wal", f"{mbase}.db-wal"),
+            (f"{fname}-shm", f"{mbase}.db-shm"),
+            (f"{base}.meta.json", f"{mbase}.meta.json"),
+        ):
+            src = self._dir / src_name
+            if src.exists():
+                src.rename(dest / dst_name)
+        with self._lock:
+            self._file_map.pop(tid, None)
+            self._file_owners.pop(fname, None)
+        return True
 
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         """源线程整链复制到目标线程（目标同名数据被覆盖；源不变）。

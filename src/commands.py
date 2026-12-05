@@ -34,6 +34,9 @@ _HELP_COMMANDS = """\
   /exit           退出
   /sessions       列出历史会话
   /delete-session [thread_id]  删除历史会话（可写序号；省略 id 则删当前）
+  /new  新建会话（当前 UI 清屏，项目配置保留）
+  /resume [序号或 thread_id]  恢复历史会话（无参列出；短 id 前缀唯一匹配）
+  /archive [序号或 thread_id] [--yes]  归档会话（默认需确认）
   /copy-session   复制当前会话 ID 到剪贴板
   /copy           复制最近 AI 回复 / 代码块 / 整段会话到剪贴板（TUI）
   /doctor         诊断配置与会话健康（模型/权限/checkpoint）
@@ -940,6 +943,95 @@ def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str
         new_thread = f"session-{uuid.uuid4().hex[:8]}"
         return f"已删除当前会话 {resolved}，并切换到新会话 {new_thread}{extra_msg}", new_thread
     return f"已删除会话 {resolved}{extra_msg}", None
+
+
+def new_session(thread_id: str) -> tuple[str, str]:
+    """/new 内核：新建会话 thread_id（纯生成，不写 checkpointer；项目配置保留）。"""
+    import uuid
+
+    new_thread = f"session-{uuid.uuid4().hex[:8]}"
+    return f"已新建会话 {new_thread}（项目配置保留）", new_thread
+
+
+def _session_target_error(action: str, agent, target: str) -> str:
+    """/resume//archive 解析失败统一文案（无效序号 / 前缀歧义 / 找不到）。"""
+    threads = session_thread_ids(agent)
+    if target.isdigit():
+        return f"{action}失败: 无效序号「{target}」（当前共 {len(threads)} 个会话）"
+    matches = [t for t in threads if t.startswith(target)]
+    if len(matches) > 1:
+        return f"{action}失败: thread_id「{target}」歧义，匹配: {', '.join(matches)}"
+    return f"{action}失败: 找不到会话「{target}」"
+
+
+def _session_listing(agent) -> str:
+    """会话列表文本（/resume、/archive 无参共用；序号与 /sessions 一致）。"""
+    main_tids, eph_tids = _split_session_threads(agent)
+    ordered = main_tids + eph_tids
+    if not ordered:
+        return "（暂无历史会话）"
+    lines = ["历史会话:"]
+    for i, t in enumerate(ordered, 1):
+        lines.append(f"  {i}. {session_label(agent, t)}")
+    return "\n".join(lines)
+
+
+def resume_session(agent, thread_id: str, target: str | None) -> tuple[str, str | None]:
+    """/resume 内核：恢复历史会话（无参列出；序号/短 id 前缀；已在该会话 → 提示）。"""
+    if target is None:
+        return _session_listing(agent) + "\n恢复: /resume <序号或 thread_id>", None
+    resolved = resolve_session_target(agent, target)
+    if resolved is None:
+        return _session_target_error("恢复", agent, target), None
+    if resolved == thread_id:
+        return f"已在会话 {thread_id}（/resume 无需重复）", None
+    return f"已恢复会话 {resolved}", resolved
+
+
+def archive_session(
+    agent, thread_id: str, target: str | None, *, confirm: bool = False
+) -> tuple[str, str | None]:
+    """/archive 内核：归档会话到 archived/（逻辑停用；默认需 --yes 确认，零写预览）。"""
+    if target is None:
+        return _session_listing(agent) + "\n归档: /archive <序号或 thread_id> [--yes]", None
+    resolved = resolve_session_target(agent, target)
+    if resolved is None:
+        return _session_target_error("归档", agent, target), None
+    if resolved.startswith("sched-"):
+        return f"不能归档定时任务会话 {resolved}", None
+    checkpointer = getattr(agent, "checkpointer", None)
+    if checkpointer is None or not hasattr(checkpointer, "archive_thread"):
+        return f"当前 checkpointer 不支持归档（缺 archive_thread），无法归档 {resolved}", None
+    if not confirm:
+        return f"将归档会话 {resolved}（确认后执行：/archive {resolved} --yes）", None
+    if not checkpointer.archive_thread(resolved):
+        return f"会话 {resolved} 与其他会话共享 .db 文件，未归档", None
+    if resolved == thread_id:
+        from src import inbox_snapshots
+
+        root = project_root()
+        inbox_count = inbox_snapshots.delete_writes_for_thread(root, resolved)
+        snap_count = time_travel.delete_snapshots_for_thread(root, resolved)
+        extras: list[str] = []
+        if inbox_count:
+            extras.append(f"Inbox 快照 {inbox_count} 条")
+        if snap_count:
+            extras.append(f"文件快照映射 {snap_count} 条")
+        extra_msg = f"（一并清理: {', '.join(extras)}）" if extras else ""
+        import uuid
+
+        new_thread = f"session-{uuid.uuid4().hex[:8]}"
+        return (
+            f"已归档会话 {resolved}，并切换到新会话 {new_thread}{extra_msg}",
+            new_thread,
+        )
+    return f"已归档会话 {resolved}（archived/ 内不再被扫描，可手动移回文件恢复）", None
+
+
+def continue_most_recent(agent) -> str | None:
+    """/--continue 内核：最近的主线会话（最新优先）；无会话 → None。"""
+    main_tids, _eph = _split_session_threads(agent)
+    return main_tids[0] if main_tids else None
 
 
 def list_history(agent, thread_id: str) -> str:
@@ -2156,4 +2248,24 @@ def dispatch_command(  # noqa: C901
 
         code, text = profiles_cli(parts, user_home=None)
         return text, None, None
+    if cmd == "/new":
+        if len(parts) > 1:
+            return "用法: /new", None, None
+        text, new_thread = new_session(thread_id)
+        return text, new_thread, None
+    if cmd == "/resume":
+        if len(parts) > 2:
+            return "用法: /resume [序号或 thread_id]", None, None
+        target = parts[1] if len(parts) == 2 else None
+        text, new_thread = resume_session(agent, thread_id, target)
+        return text, new_thread, None
+    if cmd == "/archive":
+        targets = [p for p in parts[1:] if p not in ("--yes", "-y")]
+        flags = [p for p in parts[1:] if p in ("--yes", "-y")]
+        if len(targets) > 1:
+            return "用法: /archive [序号或 thread_id] [--yes]", None, None
+        text, new_thread = archive_session(
+            agent, thread_id, targets[0] if targets else None, confirm=bool(flags)
+        )
+        return text, new_thread, None
     return f"未知命令: {cmd}（/help 查看帮助）", None, None

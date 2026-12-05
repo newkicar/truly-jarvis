@@ -2159,8 +2159,16 @@ class JarvisApp(App):
             st = self.permission_state if isinstance(self.permission_state, dict) else {}
             jumped_to_mainline = not side_active(st, new_thread) and new_thread != self.thread_id
             new_thread = new_thread if jumped_to_mainline else None
+        cmd0 = text.split()[0] if text.strip() else ""
+        clear_thread = bool(new_thread) and cmd0 in ("/new", "/resume", "/archive")
+        render_history = bool(new_thread) and cmd0 == "/resume"
         self.call_from_thread(
-            self._apply_command_result, result, new_thread, self._yolo_notify_text(text)
+            self._apply_command_result,
+            result,
+            new_thread,
+            self._yolo_notify_text(text),
+            clear_thread,
+            render_history,
         )
         # #goal 05: /goal 族命令（create/status/pause/resume/clear）刷新 sub_title 目标徽章
         # （call_from_thread FIFO 保序：徽章晚于日志行；/goal 不返回 new_thread，
@@ -2332,13 +2340,22 @@ class JarvisApp(App):
         result: str,
         new_thread: str | None,
         yolo_notify_text: str | None = None,
+        clear_thread: bool = False,
+        render_history: bool = False,
     ) -> None:
         log = self.query_one("#messages", RichLog)
         log.write(result)
         if new_thread:
             # 命令驱动的轻量切换（/delete-session、/fork）：不走
             # _leave_current_thread——命令层语义已定，此处仅接管新 id。
-            self._adopt_thread(new_thread, f"[b]已切换到会话 {new_thread}[/b]")
+            # #108: /new//resume//archive 切换时 clear_thread 清屏；/resume 另重建历史上屏。
+            self._adopt_thread(
+                new_thread,
+                f"[b]已切换到会话 {new_thread}[/b]",
+                clear=clear_thread,
+            )
+            if render_history:
+                self._render_history_entries(log, new_thread)
         else:
             self._refresh_session_sidebar()
         self._refresh_split_layout()
