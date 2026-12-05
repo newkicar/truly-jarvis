@@ -84,11 +84,16 @@ def _run_session(agent, thread_id: str, sched=None, permission_state: dict | Non
         if user_input.startswith("/"):
             goal_confirm = commands.goal_confirm_if_goal(user_input, _cli_goal_ask)
             is_goal_cmd = goal_confirm is not None  # helper: 非 /goal 命令返回 None
+            agent_box = [agent]  # #111: /model 重建回落在此换引用
             text, new_thread, replay_cid = commands.dispatch_command(
                 agent, thread_id, user_input, sched,
                 permission_state=permission_state,
                 goal_confirm=goal_confirm,
+                agent_box=agent_box,
             )
+            if agent_box[0] is not agent:
+                # #111: /model 重建后换循环局部引用（下一轮重新装箱）
+                agent = agent_box[0]
             if replay_cid:
                 _stream_replay(agent, thread_id, replay_cid, permission_state, config)
             elif text:
