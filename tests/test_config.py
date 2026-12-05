@@ -14,12 +14,14 @@ import pytest
 
 from src.config import (
     PROXY_REVIEW_DEFAULTS,
+    PROXY_TIERS_DEFAULTS,
     Config,
     ConfigError,
     load_config,
     parse_env_file,
     parse_env_text,
     resolve_proxy_review,
+    resolve_proxy_tiers,
     save_auto_compaction,
 )
 
@@ -651,6 +653,58 @@ def test_resolve_proxy_review_context_aware_default_and_override():
     assert resolve_proxy_review({"context_aware": True})["context_aware"] is True
     assert resolve_proxy_review("junk")["context_aware"] is False
     assert PROXY_REVIEW_DEFAULTS["context_aware"] is False
+
+def test_resolve_proxy_tiers_pure_semantics():
+    """#121 P2: non-dict raw -> full defaults copy; input never mutated."""
+    for raw in (None, "junk", 42, ["x"]):
+        got = resolve_proxy_tiers(raw)
+        assert got == PROXY_TIERS_DEFAULTS
+        assert got is not PROXY_TIERS_DEFAULTS
+    got = resolve_proxy_tiers({"T3": "deny"})
+    assert got == {"T1": "review", "T2": "review", "T3": "deny", "T4": "deny"}
+    assert resolve_proxy_tiers({"T1": 5})["T1"] == "review"
+    assert resolve_proxy_tiers({"X1": "allow"})["X1"] == "allow"
+    got = resolve_proxy_tiers(None)
+    got["T4"] = "allow"
+    assert PROXY_TIERS_DEFAULTS["T4"] == "deny"
+    raw = {"T1": "allow"}
+    resolve_proxy_tiers(raw)
+    assert raw == {"T1": "allow"}
+
+
+def test_load_config_proxy_tiers():
+    """#121 P2: jarvis.json proxy.tiers -> cfg.proxy_tiers, partial merge."""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"proxy": {"tiers": {"T3": "deny"}}})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.proxy_tiers == {
+            "T1": "review",
+            "T2": "review",
+            "T3": "deny",
+            "T4": "deny",
+        }
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_proxy_tiers_missing_defaults():
+    """#121 P2: no proxy section -> defaults, not the module-level dict."""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.proxy_tiers == PROXY_TIERS_DEFAULTS
+        assert cfg.proxy_tiers is not PROXY_TIERS_DEFAULTS
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
 
 def test_load_config_execution_auto_compact_defaults():
     """#32: 无 execution 段 → auto_compact_on_overflow=True / auto_compact_max_attempts=1。"""

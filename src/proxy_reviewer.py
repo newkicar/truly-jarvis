@@ -134,6 +134,47 @@ def _finalize_note(outcome: str, note: str, probed: bool, verdict: dict) -> str:
         note = (note or "裁决回落人工审批") + "（只读探查未采纳）"
     return note
 
+def _record_breaker_fallback(state, tool, tid):
+    """#21 Record one fallback audit entry for a tripped per-thread breaker."""
+    rec = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "tool": tool,
+        "outcome": "ask",
+        "risk": "",
+        "authorization": "",
+        "rationale": "",
+        "note": "断路器已触发：该线程裁决层停用，回落人工审批",
+        "fingerprint": "",
+        "thread_id": tid,
+        "cache_hit": False,
+        "breaker_tripped": True,
+    }
+    _record_last(state, rec)
+
+
+def _apply_cached_verdict(state, fp):
+    """Copy the cached verdict into the last-record slot; None on cache miss."""
+    cached = _cache_lookup(fp)
+    if cached is None:
+        return None
+    last = dict(cached)
+    last["cache_hit"] = True
+    _record_last(state, last)
+    return last
+
+
+def _resolve_requester(state, tid):
+    """Resolve the requester of a pending subagent approval, or None."""
+    pending = subagent_pending_entry(state, tid)
+    if not pending:
+        return None
+    _pl = pending.get("payload") or {}
+    return _pl.get("requester") or {
+            "subagent_name": pending.get("subagent_name", ""),
+            "task_desc": pending.get("task_desc", ""),
+        }
+
+
 def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = None) -> bool:
     """裁决一次 ask 是否升级放行。True = 自动放行（when 不中断）；False = 维持原审批。"""
     if state is None or not tool:
@@ -143,41 +184,18 @@ def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = N
         return False
     # #21: 断路器已触发 → 该线程停用裁决层：不调模型 / 不写审计 / 不写缓存，回落人工审批
     if breaker_tripped(state, tid):
-        rec = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "tool": tool,
-            "outcome": "ask",
-            "risk": "",
-            "authorization": "",
-            "rationale": "",
-            "note": "断路器已触发：该线程裁决层停用，回落人工审批",
-            "fingerprint": "",
-            "thread_id": tid,
-            "cache_hit": False,
-            "breaker_tripped": True,
-        }
-        _record_last(state, rec)
+        _record_breaker_fallback(state, tool, tid)
         return False
     args = args if isinstance(args, dict) else {}
     user_text = _last_role_text(request, _USER_ROLES, _CONTEXT_CAP)
     fp = _fingerprint(tool, args, tid, user_text, state.get("project_root"))
-    cached = _cache_lookup(fp)
-    if cached is not None:
-        last = dict(cached)
-        last["cache_hit"] = True
-        _record_last(state, last)
-        # 缓存命中不推进断路器计数（非新的模型裁决）
+    last = _apply_cached_verdict(state, fp)
+    if last is not None:
+        # cache hits do not advance the breaker (not a fresh model verdict)
         return last.get("outcome") == "allow"
     cfg = state.get(PROXY_REVIEW_KEY) or {}
     # ③: 主线有 pending 子代理审批时，把请求方（子代理名+任务）注入裁决 prompt
-    pending = subagent_pending_entry(state, tid)
-    requester = None
-    if pending:
-        _pl = pending.get("payload") or {}
-        requester = _pl.get("requester") or {
-            "subagent_name": pending.get("subagent_name", ""),
-            "task_desc": pending.get("task_desc", ""),
-        }
+    requester = _resolve_requester(state, tid)
     prompt = _build_review_prompt(cfg, tool, args, request, user_text, state.get("project_root"), requester=requester)
     verdict, note = _decide(cfg, state.get(PROXY_REVIEW_MODEL_KEY), prompt)
     outcome = review_outcome(

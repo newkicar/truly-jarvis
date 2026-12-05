@@ -13,7 +13,11 @@ from typing import Annotated, TypedDict
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # PySide6 import 前
 
-from langchain_core.language_models.chat_models import BaseChatModel, ChatGeneration, ChatResult
+from langchain_core.language_models.chat_models import (
+    BaseChatModel,
+    ChatGeneration,
+    ChatResult,
+)
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
