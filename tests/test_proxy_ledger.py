@@ -464,3 +464,35 @@ def test_streaming_thread_isolation():
     assert not any(e["cmd"] == "git status" for e in tb_entries)
     ta = P.proxy_ledger_entries(state, "ta")
     assert len(ta) == 1 and ta[0]["cmd"] == "git status"
+
+
+# ---------------------------------------------------------------------------
+# #121 P1：账本条目可选 evidence 键 + 查账 〔evidence〕 标注
+# ---------------------------------------------------------------------------
+
+
+def test_proxy_record_event_evidence_expansion():
+    state = {"tools": {}, "default": "ask"}
+    P.proxy_next_turn(state, "te")
+    P.proxy_record_event(state, "te", TIER_S, "git status", "git status", "已放行")
+    d = P.proxy_record_event(state, "te", TIER_D, "npm install -g x", "npm install -g", "已拦截", evidence="npm install -g")
+    assert d["evidence"] == "npm install -g"
+    P.proxy_record_event(state, "te", TIER_D, "x", None, "已拦截", evidence="z" * 200)
+    entries = P.proxy_ledger_entries(state, "te")
+    assert "evidence" not in entries[0]  # None 省略键，保持旧 shape
+    assert entries[1]["evidence"] == "npm install -g"
+    assert entries[2]["evidence"] == "z" * 80  # evidence 截 80
+
+
+def test_proxy_log_text_evidence_annotation():
+    state = {"tools": {}, "default": "ask"}
+    P.proxy_next_turn(state, "tl")
+    P.proxy_record_event(state, "tl", TIER_D, "npm install -g x", "npm install -g", "已拦截", evidence="npm install -g")
+    P.proxy_record_event(state, "tl", TIER_S, "git status", "git status", "已放行")
+    plain = cmd.proxy_log_text(state, "tl", "/proxy-log")
+    entry_lines = [l for l in plain.split("\n") if l.startswith("#")]
+    assert len(entry_lines) == 2
+    assert "〔npm install -g〕" in entry_lines[0]
+    assert "〔" not in entry_lines[1]
+    rich = cmd.proxy_log_text(state, "tl", "/proxy-log", rich=True)
+    assert "〔npm install -g〕" in rich

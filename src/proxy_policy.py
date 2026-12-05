@@ -46,7 +46,7 @@ _INTERPRETER_SAFE_FLAGS = frozenset({"--version", "-v", "--help", "-h"})
 # 内置危险表：(head, sub_or_None, 归一化旗标集合, 标签)。
 # 旗标归一化 = 小写并去 -/ 前缀；命中判据 n == req or req in n or n in req
 # （-fr→f 子串命中、--force-with-lease→force 子串命中）。
-_DANGER_TABLE: tuple[tuple[str, str | None, frozenset, str], ...] = (
+_DANGER_TABLE: tuple[tuple[str, str | tuple[str, ...] | None, frozenset, str], ...] = (
     ("rm", None, frozenset({"r", "rf", "fr", "recursive"}), "rm -r/-rf"),
     ("del", None, frozenset({"s"}), "del /s"),
     ("erase", None, frozenset({"s"}), "erase /s"),
@@ -58,9 +58,23 @@ _DANGER_TABLE: tuple[tuple[str, str | None, frozenset, str], ...] = (
     ("git", "reset", frozenset({"hard"}), "git reset --hard"),
     ("git", "clean", frozenset({"f", "force"}), "git clean -f"),
     ("remove-item", None, frozenset({"recurse", "recursive"}), "Remove-Item -Recurse"),
+    # #121 P1：进程/远程执行族 + 全局安装族（append-only，只扩不加）
+    ("taskkill", None, frozenset(), "taskkill"),
+    ("killall", None, frozenset(), "killall"),
+    ("shutdown", None, frozenset(), "shutdown"),
+    ("reboot", None, frozenset(), "reboot"),
+    ("iex", None, frozenset(), "iex"),
+    ("invoke-expression", None, frozenset(), "Invoke-Expression"),
+    ("pip", "install", frozenset({"g", "global"}), "pip install -g"),
+    ("pip3", "install", frozenset({"g", "global"}), "pip3 install -g"),
+    ("npm", ("install", "i"), frozenset({"g", "global"}), "npm install -g"),
 )
 
 # 内置 S 表：由只读启发式表（与 heuristics 特性同源数据）+ 追加只读命令推导。
+# #121 P1：fetch|pipe|exec 管道族——首段为下载器且任一后续段为执行器 → D。
+_FETCH_HEADS = frozenset({"curl", "wget", "iwr", "irm", "invoke-webrequest"})
+_PIPE_EXEC_HEADS = frozenset({"sh", "bash", "iex", "invoke-expression"})
+PIPE_EXEC_LABEL = "fetch|pipe|exec"
 
 
 def _build_s_tables() -> tuple[frozenset, frozenset]:
@@ -143,8 +157,10 @@ def _check_builtin_danger(toks: list[str], head: str) -> str | None:
     for d_head, d_sub, req_flags, label in _DANGER_TABLE:
         if head != d_head:
             continue
-        if d_sub is not None and _first_non_flag(toks[1:]) != d_sub:
-            continue
+        if d_sub is not None:
+            subs = (d_sub,) if isinstance(d_sub, str) else d_sub
+            if _first_non_flag(toks[1:]) not in subs:
+                continue
         if not req_flags:
             return label
         flags = [_norm_flag(t) for t in toks if t and t[0] in "-/"]
@@ -152,6 +168,16 @@ def _check_builtin_danger(toks: list[str], head: str) -> str | None:
             for req in req_flags:
                 if f == req or req in f or f in req:
                     return label
+    return None
+
+
+def _check_fetch_pipe_exec(stmts: list[str]) -> str | None:
+    """#121 P1：首语句 head 为下载器且任一后续语句 head 为执行器 → fetch|pipe|exec（D）。"""
+    heads = [shlex.split(s, posix=True)[0].lower() for s in stmts if s]
+    if not heads or heads[0] not in _FETCH_HEADS:
+        return None
+    if any(h in _PIPE_EXEC_HEADS for h in heads[1:]):
+        return PIPE_EXEC_LABEL
     return None
 
 
@@ -262,7 +288,8 @@ def judge_command(cmd: object, safe_rules: object = None, danger_rules: object =
     """替我审批命令三档判定（纯函数、确定性、解析失败一律 fail-safe N）。
 
     返回 (档位, 命中规则标签)：标签 = 内置 D 条目名 / 用户规则模式 /
-    内置 S 条目名 / 多语句全 S 时 "safe chain"；无规则可指认时 None。
+    内置 S 条目名 / 多语句全 S 时 "safe chain" / "fetch|pipe|exec"（#121 P1）；
+    无规则可指认时 None。
     """
     try:
         if not isinstance(cmd, str):
@@ -274,6 +301,9 @@ def judge_command(cmd: object, safe_rules: object = None, danger_rules: object =
         if stmts is None:
             return (TIER_N, None)
         verdicts, d_label, structural = _judge_statement_verdicts(stmts)
+        pipe_d = _check_fetch_pipe_exec(stmts)  # #121 P1：fetch|pipe|exec 管道族
+        if pipe_d is not None:  # 结构不明/用户规则不能降级它
+            return (TIER_D, pipe_d)
         if d_label is not None:  # 内置 D 永不被用户 safe 规则降级
             return (TIER_D, d_label)
         if structural:  # 结构不明阻止用户 safe 升级

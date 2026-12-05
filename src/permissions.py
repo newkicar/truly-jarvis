@@ -424,10 +424,12 @@ def proxy_record_event(
     cmd: str,
     rule: str | None,
     outcome: str,
+    evidence: str | None = None,
 ) -> dict | None:
     """#55: 记一条该线程 S/D/N 代批决策账本。
 
-    条目 {"ts","turn","tier","cmd"(截 80),"rule","outcome"}；turn 取当前线程
+    条目 {"ts","turn","tier","cmd"(截 80),"rule","outcome",可选 "evidence"}；
+    turn 取当前线程
     回合计数；桶 FIFO 上限 PROXY_LEDGER_CAP；空 tid → None（不记）。
     返回条目引用（N 条目由 streaming 层后续原地改 outcome 为
     已批准/已拒绝/已放弃）。纯内存，不落盘。
@@ -445,6 +447,8 @@ def proxy_record_event(
         "rule": rule,
         "outcome": outcome,
     }
+    if evidence is not None:  # #121 P1：可选命中规则标签，None 时省略键保持旧 shape
+        entry["evidence"] = str(evidence)[:80]
     bucket.append(entry)
     if len(bucket) > PROXY_LEDGER_CAP:
         del bucket[: len(bucket) - PROXY_LEDGER_CAP]
