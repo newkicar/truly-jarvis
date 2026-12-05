@@ -99,17 +99,21 @@ class ToolInvocation:
     name: str
     path: str
     args: dict
+    requester: dict | None = None
 
     @classmethod
-    def from_action(cls, action: dict) -> "ToolInvocation":
-        """从 stream.interrupts 的 action_requests 项构造。"""
+    def from_action(cls, action: dict, requester: dict | None = None) -> "ToolInvocation":
+        """从 stream.interrupts 的 action_requests 项构造。
+
+        ①c: requester 取中断 payload 的 "requester"（{subagent_name, task_desc}），
+        供审批卡片展示请求方（子代理）与 proxy 裁决层注入；主线调用为 None。"""
         name = action.get("name", "?")
         args = action.get("args", {})
         if name == "execute":
             path = str(args.get("command", args.get("cmd", "")))
         else:
             path = str(args.get("file_path", args.get("path", "")))
-        return cls(name=name, path=path, args=args)
+        return cls(name=name, path=path, args=args, requester=requester)
 
 
 from src.project_paths import get_project_root  # noqa: E402

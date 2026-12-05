@@ -47,6 +47,7 @@ from src.permissions import (
     PROXY_REVIEW_OVERRIDES_KEY,
     _current_turn_tid,
     proxy_active,
+    subagent_pending_entry,
 )
 
 _REVIEW_CACHE: dict[str, dict] = {}
@@ -102,6 +103,7 @@ def _probe_stage2(
     user_text: str,
     project_root: object,
     state: dict,
+    requester: dict | None = None,
 ) -> tuple[dict, str]:
     """#22: context_aware 二阶段有界只读探查（只松动、不收紧）。
 
@@ -112,7 +114,7 @@ def _probe_stage2(
     """
     if not bool(cfg.get("context_aware")):
         return {}, ""
-    probe_prompt = _build_review_prompt(cfg, tool, args, request, user_text, project_root, probed=True)
+    probe_prompt = _build_review_prompt(cfg, tool, args, request, user_text, project_root, probed=True, requester=requester)
     v2, _n2 = _decide(cfg, state.get(PROXY_REVIEW_MODEL_KEY), probe_prompt)
     if not v2:
         return v2, "ask"
@@ -167,7 +169,16 @@ def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = N
         # 缓存命中不推进断路器计数（非新的模型裁决）
         return last.get("outcome") == "allow"
     cfg = state.get(PROXY_REVIEW_KEY) or {}
-    prompt = _build_review_prompt(cfg, tool, args, request, user_text, state.get("project_root"))
+    # ③: 主线有 pending 子代理审批时，把请求方（子代理名+任务）注入裁决 prompt
+    pending = subagent_pending_entry(state, tid)
+    requester = None
+    if pending:
+        _pl = pending.get("payload") or {}
+        requester = _pl.get("requester") or {
+            "subagent_name": pending.get("subagent_name", ""),
+            "task_desc": pending.get("task_desc", ""),
+        }
+    prompt = _build_review_prompt(cfg, tool, args, request, user_text, state.get("project_root"), requester=requester)
     verdict, note = _decide(cfg, state.get(PROXY_REVIEW_MODEL_KEY), prompt)
     outcome = review_outcome(
         str(verdict.get("risk", "")),
@@ -177,7 +188,7 @@ def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = N
     probed = False
     if outcome == "ask":
         v2, probe_outcome = _probe_stage2(
-            cfg, tool, args, request, user_text, state.get("project_root"), state
+            cfg, tool, args, request, user_text, state.get("project_root"), state, requester=requester
         )
         probed = bool(probe_outcome)
         if probe_outcome == "allow":
@@ -291,7 +302,7 @@ def _record_last(state: dict, record: dict) -> None:
 
 def _build_review_prompt(
     cfg: dict, tool: str, args: dict, request: object, user_text: str, project_root: object,
-    probed: bool = False,
+    probed: bool = False, requester: dict | None = None,
 ) -> str:
     reasoning_blind = bool(cfg.get("reasoning_blind", True))
     tool_result = "" if reasoning_blind else _last_role_text(request, _TOOL_ROLES, _CONTEXT_CAP)
@@ -301,6 +312,15 @@ def _build_review_prompt(
         "### 当前工具调用\n工具: " + tool + "\n参数: "
         + json.dumps(args, ensure_ascii=False, default=str, sort_keys=True)[:_ARGS_JSON_CAP],
     ]
+    if requester:
+        # ③: 子代理挂账期间（①b subagent_pending）注入请求方上下文；
+        # _fingerprint 不含 requester（幂等缓存键稳定性不变）
+        rn = str(requester.get("subagent_name") or "子代理")
+        rd = str(requester.get("task_desc") or "")
+        sections.append(
+            "### 请求方（调用来源）\n"
+            + "该调用由子代理 {} 发起（任务：{}）。".format(rn, rd[:200] if rd else "未提供")
+        )
     if user_text:
         sections.append("### 用户最近消息（意图上下文）\n" + user_text)
     instructions = _load_instructions(project_root)

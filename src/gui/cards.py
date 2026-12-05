@@ -57,6 +57,7 @@ class ApprovalCard(QFrame):
         parent=None,
         *,
         diff: tuple[str, str] | None = None,
+        requester: dict | None = None,
     ) -> None:
         super().__init__(parent)
         self._on_decision = on_decision
@@ -87,6 +88,22 @@ class ApprovalCard(QFrame):
         head.setObjectName("card-head")
         head.setTextFormat(Qt.TextFormat.RichText)
         outer.addWidget(head)
+
+        if requester:
+            # ①c: 子代理请求方行（卡片显示请求来源，不只是工具名）；主线请求无此行
+            rn = str(requester.get("subagent_name") or "子代理")
+            rd = str(requester.get("task_desc") or "")
+            rlab = QLabel(
+                "请求方: {}（子代理）{}".format(
+                    _soft_break(rn[:40], 48),
+                    (" · " + _soft_break(rd[:40], 48)) if rd else "",
+                )
+            )
+            rlab.setObjectName("card-label")
+            rlab.setTextFormat(Qt.TextFormat.RichText)
+            rlab.setWordWrap(True)
+            rlab.setMinimumWidth(0)
+            outer.addWidget(rlab)
 
         if getattr(inv, "path", None):
             # gui-ux21：存 raw 路径，按卡片宽度自适应断行（_rewrap 重排）
@@ -363,7 +380,8 @@ class CardAsk:
             cs.event.set()
 
         diff = _file_diff(inv, self._runtime)
-        payload = (inv, preview, card_id, on_decision, on_abandon, diff)
+        # ①c 7-tuple：尾位 = 子代理请求方（再水合随 payload 重建）；6-tuple 旧消费方兼容
+        payload = (inv, preview, card_id, on_decision, on_abandon, diff, getattr(inv, "requester", None))
         with self._park_lock:
             self._parked.setdefault(tid, []).append((cs, on_abandon, payload))
         try:
@@ -406,7 +424,10 @@ def make_card_ask(runtime, bridge) -> Callable[[Any, str], dict | None]:
     状态从闭包挪到实例，暴露 wake_parked 供停止/重建路径唤醒停车）。"""
     return CardAsk(runtime, bridge)
 def card_widget_from_payload(payload) -> ApprovalCard:
-    """UiBridge.create_card 载荷 → ApprovalCard（主线程构造入 pane）。"""
+    """UiBridge.create_card 载荷 → ApprovalCard（主线程构造入 pane）。
+
+    ①c: 支持 7-tuple（尾位 = 子代理 requester）；6/5-tuple 向后兼容（requester=None）。"""
     inv, preview, _card_id, on_decision, on_abandon = payload[:5]
     diff = payload[5] if payload[5:] else None
-    return ApprovalCard(inv, preview, on_decision, on_abandon, diff=diff)
+    requester = payload[6] if len(payload) > 6 else None
+    return ApprovalCard(inv, preview, on_decision, on_abandon, diff=diff, requester=requester)

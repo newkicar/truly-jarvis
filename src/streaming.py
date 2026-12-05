@@ -249,10 +249,19 @@ def collect_interrupt_decisions(  # noqa: C901
             ops_event(kind, tool=tool, thread_id=thread_id)
         except Exception:
             pass
+
+    def _abandon_reject(inv, remaining: int) -> None:
+        """①c: 子代理中断的放弃/未知决策 = 拒绝语义——未弹卡的动作归一化为 reject（count-match），不留悬挂审批。"""
+        for _ in range(remaining):
+            _emit("approval_rejected", inv.name)
+            decisions.append({"type": "reject", "message": "用户放弃本轮"})
     for interrupt in interrupts:
         value = getattr(interrupt, "value", None) or {}
-        for action in value.get("action_requests", []):
-            inv = commands.ToolInvocation.from_action(action)
+        # ①c: 子代理中断 payload 携带 requester（{subagent_name, task_desc}），主线无此键
+        requester = value.get("requester")
+        n_actions = len(value.get("action_requests", []))
+        for idx, action in enumerate(value.get("action_requests", [])):
+            inv = commands.ToolInvocation.from_action(action, requester=requester)
             if permission_state:
                 hook = resolve_permission_hook(
                     permission_state.get("hooks") or [],
@@ -277,6 +286,10 @@ def collect_interrupt_decisions(  # noqa: C901
             result = ask_action(inv)
             _emit("approval_requested", inv.name)
             if result is None:
+                if inv.requester:
+                    # ①c: 子代理中断放弃 = 拒绝（同量归一化），不返回 None、不留悬挂审批
+                    _abandon_reject(inv, n_actions - idx)
+                    break
                 return None
             decision = result.get("decision")
             if decision == "approve":
@@ -313,6 +326,10 @@ def collect_interrupt_decisions(  # noqa: C901
                     )
                 )
             else:
+                if inv.requester:
+                    # ①c: 子代理中断未知决策同样拒绝归一化（本动作未定案 + 剩余全部）
+                    _abandon_reject(inv, n_actions - idx)
+                    break
                 return None
     return {"decisions": decisions}
 

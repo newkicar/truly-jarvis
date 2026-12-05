@@ -24,6 +24,10 @@ from src.permissions import (
     resolve_tool_action,
     side_active,
     side_open,
+    subagent_pending_active,
+    subagent_pending_clear,
+    subagent_pending_entry,
+    subagent_pending_set,
     yolo_active,
     yolo_off,
     yolo_on,
@@ -921,3 +925,59 @@ def test_proxy_review_injection_is_behavioral_noop():
         assert _action_for_args(state_b, tool, args) == _action_for_args(state_a, tool, args)
     assert _action_for_args(state_b, "execute", {"command": "git status"}) == "allow"
     assert _action_for_args(state_b, "execute", {"command": "rm -rf /"}) == "ask"
+
+
+
+
+def test_subagent_pending_empty_tid_noop():
+    state: dict = {}
+    e = {"subagent_name": "bot", "task_desc": "t", "payload": {}, "ts": 0.0}
+    subagent_pending_set(state, "", e)
+    subagent_pending_set(state, None, e)
+    assert "subagent_pending" not in state
+    assert subagent_pending_active(state, "") is False
+    assert subagent_pending_entry(state, "") is None
+    subagent_pending_clear(state, "")
+    subagent_pending_clear(state, None)
+    assert "subagent_pending" not in state
+
+
+def test_subagent_pending_set_idempotent_overwrite():
+    state: dict = {}
+    e1 = {"subagent_name": "bot", "task_desc": "a", "payload": {"p": 1}, "ts": 1.0}
+    e2 = {"subagent_name": "bot", "task_desc": "b", "payload": {"p": 2}, "ts": 2.0}
+    subagent_pending_set(state, "t1", e1)
+    subagent_pending_set(state, "t1", e2)
+    got = subagent_pending_entry(state, "t1")
+    assert got is not None and got["task_desc"] == "b"  # 后写覆盖
+    assert got["payload"] is e2["payload"]  # 顶层浅拷贝、payload 共享引用
+    assert subagent_pending_active(state, "t1") is True
+
+
+def test_subagent_pending_entry_shape_shallow_copy():
+    state: dict = {}
+    e = {"subagent_name": "bot", "task_desc": "t", "payload": {"requester": {"subagent_name": "bot"}}, "ts": 3.0}
+    subagent_pending_set(state, "t1", e)
+    subagent_pending_set(state, "t2", e)  # 同一 entry 挂两个 tid
+    got1 = subagent_pending_entry(state, "t1")
+    assert got1 is not e  # 顶层浅拷贝，不返回原 entry 对象
+    assert got1["payload"] is e["payload"]  # payload 未深拷贝
+    got1["subagent_name"] = "mutated"
+    assert e["subagent_name"] == "bot"
+    assert subagent_pending_entry(state, "t2")["subagent_name"] == "bot"
+    got1["payload"]["requester"]["subagent_name"] = "shared"
+    assert e["payload"]["requester"]["subagent_name"] == "shared"  # payload 共享引用，反写穿透
+
+
+def test_subagent_pending_clear_missing_and_corrupt():
+    state: dict = {}
+    subagent_pending_clear(state, "nope")  # 无 pending 键 → 不报错
+    assert subagent_pending_active(state, "nope") is False
+    assert subagent_pending_entry(state, "nope") is None
+    legacy = {"tools": {"execute": "ask"}, "default": "ask"}
+    assert subagent_pending_active(legacy, "t1") is False
+    assert subagent_pending_entry(legacy, "t1") is None
+    corrupt = {"subagent_pending": "oops"}  # 非 dict 脏值
+    assert subagent_pending_active(corrupt, "t1") is False
+    assert subagent_pending_entry(corrupt, "t1") is None
+    subagent_pending_clear(corrupt, "t1")  # 脏值不得炸

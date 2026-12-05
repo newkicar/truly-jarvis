@@ -18,6 +18,7 @@ from collections import deque
 from collections.abc import Callable
 
 from langchain.agents.middleware.types import AgentMiddleware
+from langgraph.errors import GraphInterrupt
 
 RETRY_INITIAL_DELAY = 2.0
 RETRY_BACKOFF_FACTOR = 2.0
@@ -280,6 +281,10 @@ class ToolErrorBoundaryMiddleware(AgentMiddleware):
     抛出的异常（如越界路径 ValueError）会击穿工具函数直达 graph，把整轮
     对话炸死——模型连第三次尝试的机会都没有。本中间件保证：无论异常从
     哪一层冒出，模型收到的都是可读的错误数据 + 换方案引导。
+
+    例外：GraphInterrupt 必须原样穿透——HITL 审批挂起不是工具错误。
+    若被本边界吞掉，子代理的 pending 审批会在 wrap_tool_call 处静默转成
+    error ToolMessage，主流永远看不到中断（#98 ① 的前提修复）。
     """
 
     @property
@@ -304,12 +309,16 @@ class ToolErrorBoundaryMiddleware(AgentMiddleware):
     def wrap_tool_call(self, request, handler):
         try:
             return handler(request)
+        except GraphInterrupt:
+            raise  # HITL 挂起必须穿透到外层 graph 边界（#98 ①）
         except Exception as exc:  # noqa: BLE001 — 工具边界：异常必须变成数据，不能逃逸
             return self._to_error_message(request, exc)
 
     async def awrap_tool_call(self, request, handler):
         try:
             return await handler(request)
+        except GraphInterrupt:
+            raise  # 同同步路径：HITL 挂起不吞（#98 ①）
         except Exception as exc:  # noqa: BLE001
             return self._to_error_message(request, exc)
 

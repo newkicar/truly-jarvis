@@ -86,6 +86,14 @@ PROXY_LEDGER_CAP = 500
 SIDE_THREADS_KEY = "side_threads"
 SIDE_PARENTS_KEY = "side_parents"
 
+# 子代理 HITL 审批三件套（#98 ①）：线程级子代理 pending 审批账本。
+# state["subagent_pending"] = 主线 tid -> 登记 dict
+# {"subagent_name", "task_desc", "payload", "ts"}：payload 为携带
+# requester 扩展的完整 interrupt payload，再水合（#41 对齐）时据此重建卡片，
+# 不必重跑子代理图。与 yolo/proxy/side 同惯例：纯内存、不落盘、重启即清；
+# 键缺失（旧 state 引用）时各查询函数安全回落，零行为变化。
+SUBAGENT_PENDING_KEY = "subagent_pending"
+
 
 def _match_pattern(pattern: str, value: str) -> bool:
     """通配匹配：* 任意多字符，? 单字符；用 fnmatch 实现（opencode 同语义）。"""
@@ -299,6 +307,47 @@ def side_child(state: dict, main_tid: str) -> str | None:
         for side, parent in parents.items():
             if str(parent) == tid:
                 return side
+    return None
+
+def subagent_pending_set(state: dict, thread_id: str, entry: dict) -> None:
+    """在主线线程登记一条 pending 子代理审批（幂等，同 tid 覆盖）。
+
+    entry 形如 {"subagent_name", "task_desc", "payload", "ts"}；payload 是
+    完整 interrupt payload（含 requester），供再水合重建卡片。空 id 为 no-op。
+    """
+    tid = str(thread_id or "")
+    if not tid:
+        return
+    state.setdefault(SUBAGENT_PENDING_KEY, {})[tid] = dict(entry or {})
+
+
+def subagent_pending_clear(state: dict, thread_id: str) -> None:
+    """注销主线线程的 pending 子代理审批（幂等，缺失不报错）。空 id 为 no-op。"""
+    tid = str(thread_id or "")
+    if not tid:
+        return
+    pending = state.get(SUBAGENT_PENDING_KEY)
+    if isinstance(pending, dict):
+        pending.pop(tid, None)
+
+
+def subagent_pending_active(state: dict, thread_id: str) -> bool:
+    """主线线程是否有 pending 子代理审批（空 id / 缺键 -> False）。"""
+    tid = str(thread_id or "")
+    if not tid:
+        return False
+    pending = state.get(SUBAGENT_PENDING_KEY)
+    return bool(isinstance(pending, dict) and tid in pending)
+
+
+def subagent_pending_entry(state: dict, thread_id: str) -> dict | None:
+    """主线线程的 pending 登记条目；无登记 -> None。"""
+    tid = str(thread_id or "")
+    if not tid:
+        return None
+    pending = state.get(SUBAGENT_PENDING_KEY)
+    if isinstance(pending, dict):
+        return pending.get(tid)
     return None
 
 
@@ -603,6 +652,7 @@ def build_permission_interrupts(
         PROXY_THREADS_KEY: set(),
         SIDE_THREADS_KEY: set(),
         SIDE_PARENTS_KEY: {},
+        SUBAGENT_PENDING_KEY: {},
         EXTRA_RULE_TOOLS_KEY: (),
         PROXY_REVIEW_KEY: proxy_review if isinstance(proxy_review, dict) else {},
         PROXY_REVIEW_MODEL_KEY: proxy_review_model,
@@ -624,6 +674,7 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(PROXY_THREADS_KEY, set())
     state.setdefault(SIDE_THREADS_KEY, set())
     state.setdefault(SIDE_PARENTS_KEY, {})
+    state.setdefault(SUBAGENT_PENDING_KEY, {})
     state.setdefault(EXTRA_RULE_TOOLS_KEY, ())
     state.setdefault(PROXY_REVIEW_KEY, {})
     state.setdefault(PROXY_REVIEW_MODEL_KEY, None)
