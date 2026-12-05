@@ -549,6 +549,7 @@ class GuiPresenter:
                         its,
                         lambda inv: (self._ask_action or self._default_ask)(inv, tid),
                         permission_state=rt.permission_state,
+                        thread_id=tid,
                         on_always_approve=lambda n: b.notify.emit(
                             f"已永久放行 {n}（写入 jarvis.json，以后自动放行）",
                             tid,
@@ -653,6 +654,7 @@ class GuiPresenter:
                         its,
                         lambda inv: (self._ask_action or self._default_ask)(inv, tid),
                         permission_state=rt.permission_state,
+                        thread_id=tid,
                     ),
                     callbacks=self._turn_callbacks(b, tid),
                     on_fallback_message=lambda t: b.fallback.emit(tid, t),
@@ -688,7 +690,8 @@ class GuiPresenter:
             finally:
                 b.refresh_sessions.emit()
 
-    # ---- 侧边会话（#94：/side 提交后台 worker，UI 不阻塞 P6；7 步流程）
+    # ---- 侧边会话（#94：/side 提交后台 worker，UI 不阻塞 P6；7 步流程；
+    #      #107② 去 gate 快拒：回合运行中也可开，由 _get_lock(tid) 串行化）
     def submit_side_open(self, tid: str) -> None:
         th = Thread(
             target=self._side_open_worker,
@@ -701,13 +704,7 @@ class GuiPresenter:
     def _side_open_worker(self, tid: str) -> None:
         rt = self.runtime
         b = self.bridge
-        if self.gate.is_running(tid):
-            b.notify.emit("回合运行中，/side 被拒绝；完成当前回合后再开侧边会话", tid)
-            return
         with self._get_lock(tid):
-            if self.gate.is_running(tid):
-                b.notify.emit("回合运行中，/side 被拒绝；完成当前回合后再开侧边会话", tid)
-                return
             try:
                 text, new_tid = commands.open_side(rt.agent, tid, rt.permission_state)
                 if new_tid:

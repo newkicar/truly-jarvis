@@ -221,6 +221,7 @@ class TurnPresenter:
             filtered,
             ask_action,
             permission_state=self.app.permission_state,
+            thread_id=self.thread_id,
             on_always_approve=lambda name: self.app.call_from_thread(
                 self.log.write, f"[b]已设置 {name} = allow（已写入 javis.json）[/b]"
             ),

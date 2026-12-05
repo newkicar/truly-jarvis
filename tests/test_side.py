@@ -1,7 +1,7 @@
 """/side 侧边会话内核单测（side-chat 工单01）。
 
 覆盖：
-- open_side：terminal head fork / 悬挂 head 回退最近 terminal（无 terminal 拒：回合进行中 / 首轮未完成不开，codex ThroughTurn）/ 空会话拒 /
+- open_side：terminal head fork / 悬挂 head 回退最近 terminal / 无 terminal → fork head 快照 + 剥离悬挂 tool_calls（#107② 任何时候可开，codex ForkBoundary）/ 空会话拒 /
   已在 side 拒 / 已有 side 拒；只读由 side 成员驱动 + 状态登记（主线模式不受影响）
 - close_side：关闭 = 删除（delete_session 第三参=主线 tid，不误触发「删当前则新建」、
   不误删主线；回主线，主线模式全程未动）/ 非 side 拒
@@ -166,25 +166,30 @@ def test_open_side_pending_head_falls_back_to_terminal():
     assert [m.id for m in forked[1:5]] == ["m1", "a1", "m2", "a2"]
 
 
-def test_open_side_pending_head_without_terminal_rejects():
+def test_open_side_pending_head_without_terminal_forks_snapshot():
     pending_ai = AIMessage(
         "需要查看文件",
-        id='a4',
-        tool_calls=[{'name': 'read_file', 'args': {'path': '/workspace/a.py'}, 'id': 'tc1'}],
+        id="a4",
+        tool_calls=[{"name": "read_file", "args": {"path": "/workspace/a.py"}, "id": "tc1"}],
     )
-    head = _msgs() + [HumanMessage('问题 4', id='m4'), pending_ai]
+    head = _msgs() + [HumanMessage("问题 4", id="m4"), pending_ai]
     agent = _SideAgent(head, pending=True)
     agent.no_terminal = True
     state = {}
-    text, new_tid = commands.open_side(agent, 't-main', state)
-    # #94 terminal-only：无 terminal 检查点 → 拒开（不 fork live-turn 快照，
-    # codex ThroughTurn 先例）；未创建任何 side 线程，主线原消息零副作用
-    assert new_tid is None
-    assert '无 terminal 检查点' in text
-    assert '被拒绝' in text
-    assert agent.threads == {}
-    assert agent.main_msgs[-1].tool_calls
-    assert not side_active(state, 'side-x')
+    text, new_tid = commands.open_side(agent, "t-main", state)
+    # #107②：无 terminal 检查点 → fork head 快照 + 剥离悬挂 tool_calls（对齐
+    # codex ForkBoundary，任何时候可开）；未获批的调用不带进 side（防 400），
+    # 源线程原消息零副作用
+    assert new_tid.startswith("side-")
+    forked = agent.threads[new_tid]
+    assert isinstance(forked[0], SystemMessage)  # boundary 置 0 位
+    assert [m.id for m in forked[1:]] == ["m1", "a1", "m2", "a2", "m4", "a4"]
+    a4 = [m for m in forked if m.id == "a4"][0]
+    assert a4.tool_calls == []  # 悬挂调用被剥离
+    assert a4.content == "需要查看文件"  # 消息本体保留
+    assert agent.main_msgs[-1].tool_calls  # 源线程零副作用
+    assert "t-main" not in agent.threads  # 源线程 DB 零写
+    assert side_active(state, new_tid)
 
 
 def test_open_side_boundary_first_when_main_compacted():

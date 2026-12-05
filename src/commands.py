@@ -1081,14 +1081,41 @@ def _record_side_fork_meta(cp, new_tid: str, thread_id: str, terminal_checkpoint
         pass
 
 
-def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
-    """/side 开侧边会话：只 fork terminal 检查点
-    （codex ThroughTurn 语义：回合进行中 / 无 terminal 检查点时 /side 被拒绝，
-    待当前回合完成后可重试），
-    注入 [side] 边界 SystemMessage；只读由 side 成员身份驱动（plan_mode.effective_mode，
-    对标 codex），task/execute 由 SideTaskGuard 拦截。不碰全局 mode 键——主线模式零影响。
+def _strip_dangling_tool_calls(messages: list) -> list:
+    """剥离 messages 中 AI 消息里没有对应 ToolMessage 的 tool_calls（悬挂 HITL 待批调用）。
 
-    门控序（spec）：空会话拒 -> 已在 side 拒 -> 已有 side 拒 -> 无 terminal 检查点拒。
+    open_side fork 悬挂 head 快照（无 terminal 路径）时使用：主线未获批的
+    调用不进入 side 会话，避免 assistant tool_calls 无结果在严格网关 400。
+    纯函数，model_copy 出新对象，原消息零副作用。
+    """
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    answered = {
+        getattr(tm, "tool_call_id", None)
+        for tm in messages
+        if isinstance(tm, ToolMessage) and getattr(tm, "tool_call_id", None)
+    }
+    out = []
+    for m in messages:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            keep = [tc for tc in m.tool_calls if tc.get("id") in answered]
+            if len(keep) != len(m.tool_calls):
+                out.append(m.model_copy(update={"tool_calls": keep, "invalid_tool_calls": []}))
+                continue
+        out.append(m)
+    return out
+
+
+def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
+    """/side 开侧边会话：有 terminal 检查点则 fork terminal（悬挂 head 回退最近
+    terminal）；无任何 terminal（回合进行中 / 首轮未完成）→ fork head 快照 +
+    剥离悬挂 tool_calls（对齐 codex ForkBoundary，任何时候可开），注入 [side]
+    边界 SystemMessage；只读由 side 成员身份驱动（plan_mode.effective_mode，
+    对标 codex），task/execute 由 SideTaskGuard 拦截。不碰全局 mode 键——主线
+    模式零影响。
+
+    门控序（spec）：空会话拒 -> 已在 side 拒 -> 已有 side 拒 -> 一律开
+    （fork 点 = terminal 优先 / head 快照兜底）。
     fork 对源线程 DB 零写（#91 每线程 .db 路由；open_side 只读源线程）。
     返回 (指引文案, 新 thread_id | None)。
     """
@@ -1107,21 +1134,16 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     if isinstance(existing, set) and existing:
         return "已有 side 会话，请先关闭再开新的", None
 
-    # 定 fork 点：只 fork terminal 检查点（codex ThroughTurn 语义）。
-    # head terminal 直接用；head 悬挂（HITL pending）回退最近 terminal；
-    # 无任何 terminal（回合进行中 / 首轮未完成）则拒绝开侧会话，
-    # 指引待当前回合完成后重试——live-turn 快照故意不做（codex 先例）。
-    # 源线程 DB 零写。
+    # 定 fork 点：有 terminal 检查点 → fork terminal；无 terminal（回合进行中 /
+    # 首轮未完成 / 悬挂 head）→ fork head 快照 + 剥离悬挂 tool_calls（对齐 codex
+    # ForkBoundary，任何时候可开）。源线程 DB 零写。
     terminal = _find_terminal_checkpoint(agent, base, head)
-    if terminal is None:
-        return (
-            "无 terminal 检查点：回合进行中（或首轮未完成），/side 被拒绝；"
-            "请待当前回合结束后重跑 /side",
-            None,
-        )
-    target = terminal
-    terminal_checkpoint_id = str(
-        (((target.config or {}).get("configurable") or {}).get("checkpoint_id")) or ""
+    fork_head_snapshot = terminal is None
+    target = terminal if terminal is not None else head
+    terminal_checkpoint_id = (
+        ""
+        if fork_head_snapshot
+        else str((((target.config or {}).get("configurable") or {}).get("checkpoint_id")) or "")
     )
     # 显式新 tid（同 fork 根因）：update_state 写入 config 里的 thread_id，
     # 真实 LangGraph 原样返回该 tid；必须显式新 tid + thread_config 首写继承
@@ -1144,6 +1166,8 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     # system 头——不动存储，undo / fork / GUI 转录显示均不受影响。
     vals = dict(target.values)
     msgs = list(vals.get("messages") or [])
+    if fork_head_snapshot:
+        msgs = _strip_dangling_tool_calls(msgs)
     vals["messages"] = [boundary] + msgs
     try:
         agent.update_state(thread_config(new_tid), values=vals, as_node="model")

@@ -128,6 +128,7 @@ def _handle_interrupts(interrupts, permission_state: dict | None = None, thread_
         interrupts,
         prompt_with_note,
         permission_state=permission_state,
+        thread_id=thread_id,
     )
 
 
@@ -163,6 +164,7 @@ def _stream_replay(agent, thread_id: str, checkpoint_id: str, permission_state: 
             interrupts,
             prompt_with_note,
             permission_state=permission_state,
+            thread_id=thread_id,
             on_always_approve=on_always_approve,
         ),
         callbacks={
@@ -253,6 +255,7 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
                     interrupts,
                     prompt_with_note,
                     permission_state=permission_state,
+                    thread_id=thread_id,
                     on_always_approve=on_always_approve,
                 ),
                 callbacks={

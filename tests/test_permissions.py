@@ -981,3 +981,105 @@ def test_subagent_pending_clear_missing_and_corrupt():
     assert subagent_pending_active(corrupt, "t1") is False
     assert subagent_pending_entry(corrupt, "t1") is None
     subagent_pending_clear(corrupt, "t1")  # 脏值不得炸
+
+
+# ---------------------------------------------------------------------------
+# #107③ 共享键回落面封死 + 显式回合 thread_id 单一读源（并发回归矩阵）
+# ---------------------------------------------------------------------------
+
+
+def test_sync_permission_context_never_writes_shared_tid():
+    """#107: 共享键 state["thread_id"] 的唯一生产写路径已封死——sync 只写 project_root。"""
+    from src.permissions import sync_permission_context
+
+    state: dict = {}
+    sync_permission_context(state, project_root="/tmp/x")
+    assert state.get("project_root") == "/tmp/x"
+    assert "thread_id" not in state
+
+    sync_permission_context(None)  # state=None no-op，不炸
+    sync_permission_context(state)  # project_root=None 不写
+    assert "thread_id" not in state
+
+
+def test_current_turn_tid_contextvar_wins_shared_key_vestigial():
+    """#107: 回合 tid 真源 = jump_in_queue ContextVar；共享键 vestigial 回落，stale 值不得夺判。"""
+    from src.permissions import current_turn_tid
+
+    with _thread_local_tid("t-x"):
+        # 共享键被并发侧 clobber 成 stale → 判定跟回合 ContextVar
+        assert current_turn_tid({"thread_id": "stale"}) == "t-x"
+    with _thread_local_tid(None):
+        assert current_turn_tid({}) == ""
+        # 无回合上下文（测试直调 / GUI 直调）→ vestigial 读共享键，fail-safe 更严
+        assert current_turn_tid({"thread_id": "t-y"}) == "t-y"
+
+
+def test_collect_decisions_explicit_tid_immune_concurrent_clobber(monkeypatch):
+    """#107③: collect_interrupt_decisions 的显式 thread_id kwarg = 回合级单一读源，
+    免疫并发 sched 回合对 ContextVar / 共享键的 clobber；hook 收到的是回合 tid。"""
+    import threading
+    from types import SimpleNamespace
+
+    from src import jump_in_queue as jq
+    from src import streaming
+
+    captured: list = []
+
+    def fake_resolve(rules, tool, args, *, thread_id="", project_root=None):
+        captured.append(thread_id)
+        return ("allow", None)
+
+    monkeypatch.setattr("src.permission_hooks.resolve_permission_hook", fake_resolve)
+
+    intr = SimpleNamespace(value={"action_requests": [{"name": "execute", "args": {"command": "x"}}]})
+    state = {"hooks": ["placeholder"], "thread_id": "old-shared"}
+
+    stop = threading.Event()
+
+    def hammer():
+        # 模拟并发 sched 回合 clobber ContextVar / 共享键
+        while not stop.is_set():
+            jq.set_current_thread_id("sched-x")
+            state["thread_id"] = "sched-x"
+
+    h = threading.Thread(target=hammer, daemon=True)
+    h.start()
+    try:
+        result = streaming.collect_interrupt_decisions(
+            [intr],
+            lambda inv: {"decision": "approve"},
+            permission_state=state,
+            thread_id="main-1",
+        )
+    finally:
+        stop.set()
+        h.join()
+    assert result == {"decisions": [{"type": "approve"}]}
+    assert captured and all(t == "main-1" for t in captured)
+
+    # 显式 tid 缺失 → 回落共享键（vestigial 读，fail-safe 更严）
+    intr2 = SimpleNamespace(value={"action_requests": [{"name": "execute", "args": {"command": "y"}}]})
+    state2 = {"hooks": ["placeholder"], "thread_id": "old-shared"}
+    captured.clear()
+    streaming.collect_interrupt_decisions(
+        [intr2], lambda inv: {"decision": "approve"}, permission_state=state2,
+    )
+    assert captured == ["old-shared"]
+
+
+def test_yolo_verdict_follows_turn_tid():
+    """#107: yolo 判定跟回合 tid——并发侧 clobber 到别的 tid 不夺判；
+    共享键 vestigial，直调仍 honored（旧测试语义保留）。"""
+    _io, state = build_permission_interrupts({"execute": "ask"})
+    yolo_on(state, "t-y")
+
+    with _thread_local_tid("t-y"):
+        assert _action_for_args(state, "execute", {"command": "x"}) == "allow"
+    with _thread_local_tid("t-z"):  # 回合 tid 被并发侧 clobber 成别的线程 → 回落 ask
+        assert _action_for_args(state, "execute", {"command": "x"}) == "ask"
+    with _thread_local_tid(None):  # 无回合上下文：vestigial 共享键仍作判定（直调）
+        state["thread_id"] = "t-y"
+        assert _action_for_args(state, "execute", {"command": "x"}) == "allow"
+        state["thread_id"] = "t-z"
+        assert _action_for_args(state, "execute", {"command": "x"}) == "ask"
