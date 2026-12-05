@@ -11,8 +11,10 @@ import os
 import shutil
 import sqlite3
 import uuid
+from pathlib import Path
 
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 from src.checkpoint_router import RoutingCheckpointer
 
@@ -249,3 +251,142 @@ def test_cross_instance_reseed_preserves_collisions():
     finally:
         r2.close()
         shutil.rmtree(c.dir, ignore_errors=True)
+
+# ---- #104 legacy 一次性迁移 ------------------------------------------------
+
+
+def _new_dir() -> Path:
+    d = Path(os.path.dirname(os.path.abspath(__file__))) / ".tmp_cp_router" / uuid.uuid4().hex[:8]
+    d.mkdir(parents=True)
+    return d
+
+
+def _raw_saver(db_path: Path) -> SqliteSaver:
+    """直接建 legacy 单文件库（绕过 RoutingCheckpointer，模拟 #91 前布局）。"""
+    con = sqlite3.connect(str(db_path), check_same_thread=False)
+    saver = SqliteSaver(con, serde=None)
+    saver.setup()
+    return saver
+
+
+def _put_raw(saver: SqliteSaver, tid: str, i: int = 0) -> None:
+    cp = empty_checkpoint()
+    cp["id"] = f"00000000-0000-7000-8000-{i:012d}"
+    saver.put(_cfg(tid), cp, {"source": "input", "step": i}, {})
+
+
+def test_migrate_legacy_rows_and_rename():
+    d = _new_dir()
+    legacy = d / "checkpoints.sqlite"
+    saver = _raw_saver(legacy)
+    _put_raw(saver, "legacy-1")
+    _put_raw(saver, "sched-z")
+    saver.conn.close()
+    r = RoutingCheckpointer(legacy)
+    try:
+        assert r.list_thread_ids(exclude_prefix="sched-") == ["legacy-1"]
+        assert "sched-z" in r.list_thread_ids()
+        assert len(list(r.list(_cfg("legacy-1")))) == 1
+        assert r.file_path("legacy-1").name == "legacy_1.db"  # 非字母数字 → _
+        assert (d / "checkpoints.sqlite.migrated").exists()
+        assert not legacy.exists()
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_migrate_legacy_idempotent_second_start():
+    d = _new_dir()
+    legacy = d / "checkpoints.sqlite"
+    saver = _raw_saver(legacy)
+    _put_raw(saver, "legacy-1")
+    saver.conn.close()
+    r1 = RoutingCheckpointer(legacy)
+    r1.close()
+    migrated = d / "checkpoints.sqlite.migrated"
+    d0 = hashlib.sha256(migrated.read_bytes()).digest()
+    r2 = RoutingCheckpointer(legacy)
+    try:
+        assert not legacy.exists()
+        assert hashlib.sha256(migrated.read_bytes()).digest() == d0  # 二次启动不再动归档
+        assert len(list(r2.list(_cfg("legacy-1")))) == 1
+    finally:
+        r2.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_migrate_live_data_wins_over_legacy():
+    d = _new_dir()
+    legacy = d / "checkpoints.sqlite"
+    saver = _raw_saver(legacy)
+    _put_raw(saver, "dup")
+    _put_raw(saver, "legacy-only")
+    saver.conn.close()
+    live = _raw_saver(d / "dup.db")  # 活数据：dup 已有 2 个 checkpoint
+    _put_raw(live, "dup", i=0)
+    _put_raw(live, "dup", i=1)
+    live.conn.close()
+    r = RoutingCheckpointer(legacy)
+    try:
+        assert len(list(r.list(_cfg("dup")))) == 2  # 活数据优先，legacy 行未合并
+        assert len(list(r.list(_cfg("legacy-only")))) == 1
+        assert not legacy.exists()
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_migrate_wal_folded_then_archived_after_lock_release():
+    d = _new_dir()
+    legacy = d / "checkpoints.sqlite"
+    con = sqlite3.connect(str(legacy), check_same_thread=False)
+    con.execute("PRAGMA journal_mode=WAL")
+    saver = SqliteSaver(con, serde=None)
+    saver.setup()
+    _put_raw(saver, "wal-a")
+    _put_raw(saver, "wal-b")
+    # con 保持打开（模拟另一进程持锁）
+    r1 = RoutingCheckpointer(legacy)
+    assert len(list(r1.list(_cfg("wal-a")))) == 1
+    assert len(list(r1.list(_cfg("wal-b")))) == 1
+    r1.close()
+    con.close()
+    r2 = RoutingCheckpointer(legacy)
+    try:
+        assert (d / "checkpoints.sqlite.migrated").exists()
+        assert not legacy.exists()
+        assert len(list(r2.list(_cfg("wal-a")))) == 1
+        assert len(list(r2.list(_cfg("wal-b")))) == 1
+    finally:
+        r2.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_migrate_corrupt_legacy_tolerated_no_side_effect():
+    d = _new_dir()
+    legacy = d / "checkpoints.sqlite"
+    legacy.write_bytes(b"this is not a sqlite database...")
+    r = RoutingCheckpointer(legacy)
+    try:
+        assert r.list_thread_ids() == []
+        assert legacy.exists()  # 损坏 → 不动、不归档
+        assert not (d / "checkpoints.sqlite.migrated").exists()
+        assert not [f for f in d.iterdir() if f.suffix == ".db"]
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_migrate_empty_valid_legacy_archived_once():
+    d = _new_dir()
+    legacy = d / "checkpoints.sqlite"
+    saver = _raw_saver(legacy)  # setup 建表，0 行
+    saver.conn.close()
+    r = RoutingCheckpointer(legacy)
+    try:
+        assert r.list_thread_ids() == []
+        assert (d / "checkpoints.sqlite.migrated").exists()
+        assert not legacy.exists()
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)

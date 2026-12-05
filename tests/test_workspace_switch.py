@@ -1,7 +1,7 @@
 """工单 03 — 切项目重建 runtime + 只读取非活动项目会话名 + 启动会话选择。
 
 S2 接缝：用**假 runtime factory**（记录 close）驱动 WorkspaceManager，不碰真模型。
-checkpoint 库用最小 sqlite 表造（只需 thread_id 列）以测只读列举。
+checkpoint 库用最小 sqlite 表造 per-thread .db（#91 布局，只需 thread_id 列）以测只读列举；legacy 单文件布局仅作「新读源不读它」对照夹具。
 """
 from __future__ import annotations
 
@@ -21,7 +21,20 @@ def _home() -> "tuple":
     return d, lambda: shutil.rmtree(d, ignore_errors=True)
 
 
-def _mk_checkpoint_db(path: Path, tids: list[str]) -> None:
+def _mk_checkpoint_db(dirpath: Path, tids: list[str]) -> None:
+    """#91 布局：每线程一个最小 .db（只需 thread_id 列）。"""
+    dirpath.mkdir(parents=True, exist_ok=True)
+    for t in tids:
+        p = dirpath / f"{t}.db"
+        con = sqlite3.connect(str(p))
+        con.execute("CREATE TABLE checkpoints (thread_id TEXT, checkpoint_id TEXT)")
+        con.execute("INSERT INTO checkpoints VALUES (?, '1')", (t,))
+        con.commit()
+        con.close()
+
+
+def _mk_legacy_checkpoint_db(path: Path, tids: list[str]) -> None:
+    """#91 前 legacy 单文件布局（对照夹具：新读源不应读它）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path))
     con.execute("CREATE TABLE checkpoints (thread_id TEXT, checkpoint_id TEXT)")
@@ -44,7 +57,9 @@ def test_list_sessions_readonly_ids_and_titles():
     try:
         proj = d / "p"
         proj.mkdir()
-        _mk_checkpoint_db(proj / ".jarvis" / "checkpoints" / "checkpoints.sqlite", ["session-abc", "session-def", "sched-x"])
+        cpdir = proj / ".jarvis" / "checkpoints"
+        _mk_checkpoint_db(cpdir, ["session-abc", "session-def", "sched-x"])
+        _mk_legacy_checkpoint_db(cpdir / "checkpoints.sqlite", ["legacy-only"])
         (proj / ".jarvis" / "sessions.json").write_text(
             json.dumps({"session-abc": {"title": "修登录"}, "session-def": {"title": ""}}), encoding="utf-8"
         )
@@ -53,6 +68,7 @@ def test_list_sessions_readonly_ids_and_titles():
         assert names["session-abc"] == "修登录"
         assert names["session-def"] == "session-def"  # 空标题回落 tid
         assert "sched-x" not in names  # 过滤 sched-*
+        assert "legacy-only" not in names  # legacy 单文件不再被读
     finally:
         clean()
 
@@ -63,6 +79,17 @@ def test_list_sessions_readonly_missing_db_is_empty():
         proj = d / "p"
         proj.mkdir()
         assert list_sessions_readonly(proj) == []
+    finally:
+        clean()
+
+
+def test_list_sessions_readonly_legacy_only_is_empty():
+    d, clean = _home()
+    try:
+        proj = d / "p"
+        proj.mkdir()
+        _mk_legacy_checkpoint_db(proj / ".jarvis" / "checkpoints" / "checkpoints.sqlite", ["legacy-only"])
+        assert list_sessions_readonly(proj) == []  # 仅 legacy 文件、无 .db → 空
     finally:
         clean()
 
