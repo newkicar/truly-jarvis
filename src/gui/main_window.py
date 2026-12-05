@@ -881,9 +881,12 @@ class MainWindow(QMainWindow):
         text = note or f"已切换到 {new_tid}"
         # #goal 06: 有 goal 记录的会话切换 → 状态行附带目标行
         from src import goals as _goals
-        if _goals.goal_status(thread_id=new_tid) is not None:
+        # #119：side 不写 goal 记录，goal 查询收敛到主线线程（无主线回自身）
+        gtid = self.presenter.side_parent(new_tid) if self.presenter is not None else ""
+        gtid = gtid or new_tid
+        if _goals.goal_status(thread_id=gtid) is not None:
             from src import commands as _commands
-            text += "\n" + _commands.goal_text(new_tid)
+            text += "\n" + _commands.goal_text(gtid)
         self._slot_set_persistent(self._slot_of_tid(new_tid), text)
 
     def _show_text(self, title: str, text: str) -> None:
@@ -908,10 +911,10 @@ class MainWindow(QMainWindow):
             html += f' <span style="color: {tok["negative"]}; font-weight: bold;">[YOLO]</span>'
         if proxy:
             html += f' <span style="color: {tok["ok"]}; font-weight: bold;">[PROXY]</span>'
-        # diagnosing-bugs /goal 修复：goal 标签+状态徽标（thread 级存储，按 active_tid 显示；
-        # side 会话强制只读无 goal 记录，与 _mode_tid() 侧边隔离正交）
+        # #goal：goal 标签+状态徽标（thread 级存储）；#119 改为 _mode_tid() 主线 tid 查询，与 Plan/YOLO/PROXY 侧边隔离一致
+        # （side 会话强制只读不写 goal 记录，徽标显主线 goal 状态；空状态 tid=""与旧行为一致）
         from src import goals as _goals
-        g = _goals.goal_status(thread_id=(self.active_tid or ""))
+        g = _goals.goal_status(thread_id=tid)
         if g is not None:
             html += (f' <span style="color: {tok["ok"]}; font-weight: bold;">'
                      f'[GOAL] {g.turns_used}/{g.max_turns} {_goals.GOAL_STATUS_CN.get(g.status, g.status)}</span>')
@@ -1187,8 +1190,11 @@ class MainWindow(QMainWindow):
         self._slot_set_persistent(self._slot_of_tid(tid), f"{proj} · 会话 {tid}{note}" if proj else f"会话 {tid}{note}")
         # #43：切回项目后重渲染目标行（后台 goal 回合结束于切走期间，常驻层不能停在通用会话行）
         from src import goals as _goals
-        if self._tid_owned(tid) and _goals.goal_status(thread_id=tid) is not None:
-            self._slot_set_persistent(self._slot_of_tid(tid), commands.goal_text(tid))
+        # #119：side 不写 goal 记录，goal 查询收敛到主线线程（无主线回自身）
+        gtid = self.presenter.side_parent(tid) if self.presenter is not None else ""
+        gtid = gtid or tid
+        if self._tid_owned(tid) and _goals.goal_status(thread_id=gtid) is not None:
+            self._slot_set_persistent(self._slot_of_tid(tid), commands.goal_text(gtid))
         self._refresh_mode_badges()
         self._refresh_running_badge()
         # #1: 恢复目标会话的未提交草稿（无记录 = 清空输入区与图片条）；

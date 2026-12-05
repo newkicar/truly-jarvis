@@ -108,8 +108,12 @@ def test_open_side_initial_state():
     # ① Side thread yolo off, mainline yolo stays on (badge is judged per thread, does not lose effect)
     assert yolo_active(state, new_tid) is False
     assert yolo_active(state, "t-main") is True
-    # ① Side thread plan shard initial act, does not inherit mainline; mainline plan unchanged
-    assert thread_mode(state, new_tid) == "act"
+    # ① Side thread plan shard initial plan (#120), does not inherit mainline; mainline plan unchanged
+    assert thread_mode(state, new_tid) == "plan"
+    # #120: side thread defaults to proxy (proxy approval) proxy on (thread-keyed, mainline proxy unaffected)
+    from src.permissions import proxy_active
+    assert proxy_active(state, new_tid) is True
+    assert proxy_active(state, "t-main") is False
     assert thread_mode(state, "t-main") == "plan"
     # side member is forced read-only: effective_mode first judges side membership, independent of plan shard
     assert effective_mode(state, new_tid) == "plan"

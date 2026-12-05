@@ -531,6 +531,10 @@ class GuiPresenter:
     ) -> None:
         rt = self.runtime
         b = self.bridge
+        # #119: goal auto-kick routing convergence——side session goal actions (fatal
+        # goal_block / after_turn bookkeeping / prompt reinjection) all route to the mainline thread
+        # (the single source of truth for goals); for mainline sessions kick_tid == tid, so original behavior is unchanged.
+        kick_tid = self.side_parent(tid) or tid
         t0 = time.monotonic()
         ok = False
         turn = None
@@ -575,7 +579,9 @@ class GuiPresenter:
                 try:
                     from src import goals as _goals
 
-                    _goals.goal_block(thread_id=tid, reason=f"回合致命错误（{type(exc).__name__}）")
+                    # #119: block action converges on the mainline thread (side itself has no goal record;
+                    # NoGoalError is swallowed by the outer except below, zero side effect)
+                    _goals.goal_block(thread_id=kick_tid, reason=f"回合致命错误（{type(exc).__name__}）")
                 except Exception:
                     pass
                 b.turn_done.emit(tid, False)
@@ -591,15 +597,23 @@ class GuiPresenter:
                 if turn is not None:
                     from src import goals as _goals
 
+                    # #119: goal bookkeeping / auto-kick converges to the mainline thread (kick_tid)——
+                    # plan_mode is read on the mainline (side is forced plan; reading the side tid would misreport the mainline mode);
+                    # when the mainline is running → put into that FIFO (reinject at mainline's finish_full, consistent
+                    # with the legacy mainline path); when the mainline is not running (typical when the turn is in a side session)
+                    # → start a new mainline turn, otherwise try_start's started branch would drop the prompt and the gate would get stuck.
                     result = _goals.after_turn(
-                        tid,
+                        kick_tid,
                         turn,
                         user_text,
-                        plan_mode=effective_mode(rt.permission_state, tid) == "plan",
+                        plan_mode=effective_mode(rt.permission_state, kick_tid) == "plan",
                         active=not getattr(rt, "closed", False),
                     )
                     if result.prompt:
-                        self.gate.try_start(tid, result.prompt)
+                        if self.gate.is_running(kick_tid):
+                            self.gate.try_start(kick_tid, result.prompt)
+                        else:
+                            self.start_turn(kick_tid, result.prompt)
                 # 首轮成功 → 后台 AI 命名（工单 05）
                 self._maybe_name(tid, ok)
                 # 非破坏性压缩基线（#compact 显示）：回合后消息数收缩 = 本轮压缩过，
