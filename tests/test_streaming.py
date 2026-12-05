@@ -1103,3 +1103,81 @@ def test_collect_interrupt_decisions_subagent_abandon_normalizes_reject():
     assert collect_interrupt_decisions([_I(sub)], lambda inv: None) == expected  # 子代理放弃 → 归一化 reject
     assert collect_interrupt_decisions([_I(sub)], lambda inv: {"decision": "wat"}) == expected  # 未知决策串同路
     assert collect_interrupt_decisions([_I(main)], lambda inv: None) is None  # 主代理放弃 → None（回归）
+
+
+def test_consume_stream_usage_recorder_gets_model_label():
+    """#109: recorder 收到 (usage_metadata, 模型标签)；标签取 response_metadata 的 model_name，缺失为 None。"""
+    u = {"input_tokens": 100, "output_tokens": 50}
+    m1 = _MsgU(u)
+    m1.response_metadata = {"model_name": "mimo-x"}
+    m2 = _MsgU(u)
+    seen = []
+    stream = _Stream([("messages", m1), ("messages", m2)])
+    streaming.consume_stream_events(
+        stream, _base_callbacks(), usage_recorder=lambda um, label: seen.append((um, label))
+    )
+    assert seen == [(u, "mimo-x"), (u, None)]
+
+
+def test_consume_stream_usage_recorder_only_no_acc():
+    """#109: 仅 recorder（不传 usage_acc）模式正常，不影响既有汇总路径。"""
+    u = {"input_tokens": 10, "output_tokens": 5}
+    seen = []
+    stream = _Stream([("messages", _MsgU(u))])
+    streaming.consume_stream_events(
+        stream, _base_callbacks(), usage_recorder=lambda um, label: seen.append((um, label))
+    )
+    assert seen == [(u, None)]
+
+
+def test_run_agent_turn_records_usage_per_thread():
+    """#109: run_agent_turn 按 thread 聚合 usage_metadata 进 usage 表；标签缺失归未标注桶。"""
+    import src.commands as cmd
+    import src.usage as usage
+
+    class _StreamOk:
+        interrupted = False
+        interrupts = None
+        output = None
+
+        def interleave(self, *kinds):
+            yield ("messages", _MsgU({"input_tokens": 100, "output_tokens": 50}))
+
+    class FakeAgent:
+        checkpointer = None
+
+        def stream_events(self, payload, *, version, config, control=None):
+            return _StreamOk()
+
+    original = cmd.finalize_turn
+    usage.clear()
+    cmd.finalize_turn = lambda *a, **kw: None
+    try:
+        ok = streaming.run_agent_turn(
+            FakeAgent(),
+            "t-rec",
+            "hi",
+            handle_interrupts=lambda intr: {"decisions": []},
+            callbacks=_base_callbacks(),
+            usage_model_label="cfg-model",
+        )
+        assert ok.ok is True
+        snap = usage.snapshot("t-rec")
+        assert snap["models"]["cfg-model"]["input"] == 100
+        assert snap["models"]["cfg-model"]["output"] == 50
+        assert snap["last_input"] == 100
+
+        usage.clear()
+        ok = streaming.run_agent_turn(
+            FakeAgent(),
+            "t-rec",
+            "hi",
+            handle_interrupts=lambda intr: {"decisions": []},
+            callbacks=_base_callbacks(),
+            usage_model_label=None,
+        )
+    finally:
+        cmd.finalize_turn = original
+
+    assert ok.ok is True
+    assert usage.UNLABELED in usage.snapshot("t-rec")["models"]

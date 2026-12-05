@@ -285,6 +285,7 @@ class TurnPresenter:
                 user_input_fallback=self.image_fallback,
                 auto_compact_on_overflow=bool(getattr(self.app.config, "execution_auto_compact_on_overflow", True)),
                 auto_compact_max_attempts=int(getattr(self.app.config, "execution_auto_compact_max_attempts", 1)),
+                usage_model_label=getattr(self.app.config, "model_id", None),
             )
             ok = turn.ok
         except Exception as exc:  # noqa: BLE001
@@ -301,6 +302,7 @@ class TurnPresenter:
             model = getattr(self.app.config, "model_id", "") or "model"
             self.app.call_from_thread(self.app._hide_ai_stream)
             self.app.call_from_thread(self.app._hide_spinner_if_idle, self.thread_id)
+            self.app.call_from_thread(self.app._update_sub_title)
             if self.cancelled() and not self.cancel_notified:
                 self.write_line("[i][dim]（已取消）[/dim][/i]")
             elif not ok and not self.cancelled():

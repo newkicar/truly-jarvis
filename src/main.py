@@ -178,6 +178,7 @@ def _stream_replay(agent, thread_id: str, checkpoint_id: str, permission_state: 
         permission_state=permission_state,
         project_root=workspace_root,
         max_steps=int(getattr(config, "execution_max_steps", 200)) if config else 200,
+        usage_model_label=getattr(config, "model_id", None),
     )
     print("\n")
 
@@ -270,6 +271,7 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
                 max_steps=max_steps,
                 auto_compact_on_overflow=auto_compact_on,
                 auto_compact_max_attempts=auto_compact_attempts,
+                usage_model_label=getattr(config, "model_id", None),
             )
         except Exception as exc:
             print(f"\n错误: {streaming.format_agent_error(exc)}\n")

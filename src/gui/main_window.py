@@ -50,7 +50,7 @@ _TID_ROLE = Qt.ItemDataRole.UserRole + 101
 # 不在表内 → 继续 run_command 等回合锁（checkpoint/消息层改写与回合并发会产生不一致）
 IMMEDIATE_SLASH = frozenset({
     "/skills", "/history", "/snapshots", "/sessions",
-    "/yolo", "/proxy",
+    "/yolo", "/proxy", "/usage",
 })
 
 

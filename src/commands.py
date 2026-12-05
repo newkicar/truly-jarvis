@@ -56,6 +56,7 @@ _HELP_COMMANDS = """\
   /reload-schedules  重载 schedules/*.json 定时任务配置（无需重启）
   /init        生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）
   /profiles [id] [--validate]  诊断 Agent Profile（列/校验/记忆/skill/权限）
+  /usage          查看上下文占用与会话 token/成本
 直接输入文字开始对话。
 """
 
@@ -927,6 +928,9 @@ def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str
     root = project_root()
     inbox_count = inbox_snapshots.delete_writes_for_thread(root, resolved)
     snap_count = time_travel.delete_snapshots_for_thread(root, resolved)
+    from src import usage as _usage
+
+    _usage.reset(resolved)
     extras: list[str] = []
     if inbox_count:
         extras.append(f"Inbox 快照 {inbox_count} 条")
@@ -2132,4 +2136,14 @@ def dispatch_command(  # noqa: C901
 
         code, text = profiles_cli(parts, user_home=None)
         return text, None, None
+    if cmd == "/usage":
+        from src import usage
+        cfg = None
+        try:
+            from src.config import load_config
+            cfg = load_config()
+        except Exception:
+            cfg = None
+        return usage.usage_text(thread_id, cfg), None, None
+
     return f"未知命令: {cmd}（/help 查看帮助）", None, None

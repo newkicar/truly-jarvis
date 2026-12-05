@@ -713,3 +713,45 @@ def test_load_config_execution_auto_compact_clamp_and_fallback(caplog):
     finally:
         _restore_home(old)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_pricing_missing_key_defaults_empty():
+    """#109: 无 pricing 段 → cfg.pricing == {}（成本行不显示）。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.pricing == {}
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_pricing_passthrough_dict():
+    """#109: pricing dict 原样透传（per-model 或 flat 均保留）。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"pricing": {"mimo": {"input": 1.0, "output": 4.0}, "input": 2.0, "output": 8.0}})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.pricing == {"mimo": {"input": 1.0, "output": 4.0}, "input": 2.0, "output": 8.0}
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_pricing_non_dict_defaults_empty():
+    """#109: pricing 非 dict → 归一 {}（不崩）。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"pricing": "oops"})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.pricing == {}
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
