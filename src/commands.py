@@ -97,6 +97,7 @@ GUI_HELP = (
     + "HITL 审批时: 审批卡片点击按钮选择（放行/永久放行/拒绝/编辑参数/放弃本轮）。\n"
     + "退出：/exit 或关闭窗口。\n"
     + "proxy.review（LLM 替我审批）：开启后安全审批自动放行，危险回落人工审批（GUI 卡片注记后续工单）。\n"
+    + "侧边会话：侧栏仅 /help /use /doctor /side close；默认 Plan + 替我审批（不可更改）；/side close 关闭即删除并回主线。\n"
 )
 
 @dataclass(frozen=True)
@@ -1226,7 +1227,7 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     fork 对源线程 DB 零写（#91 每线程 .db 路由；open_side 只读源线程）。
     返回 (指引文案, 新 thread_id | None)。
     """
-    from src.permissions import side_active, side_open
+    from src.permissions import proxy_on, side_active, side_open
 
     base = thread_config(thread_id)
     try:
@@ -1294,15 +1295,18 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     # 只读由 side 成员身份驱动（plan_mode.effective_mode，对标 codex）：
     # 全局 mode 键不碰——主线模式全程不受 side 开/关影响。
     side_open(state, new_tid, thread_id)
-    # #92 侧线程初始态显式分片：plan=Act（线程分片不继承主线；yolo/proxy 天然
-    # 按线程键控、无登记即关；goals 按 thread_id 键控、侧线程无 goal 记录）。
-    # side_active 强制只读不受此分片影响（effective_mode 先判 side 成员）。
+    # #120 侧线程初始态显式分片：plan=Plan + 替我审批（proxy），不可更改。
+    # 线程分片不继承主线；effective_mode 先判 side 成员已强制 plan，此分片
+    # 为双保险。proxy 按线程键控（无登记即关），proxy_on 自动 yolo_off 互斥；
+    # goals 按 thread_id 键控，侧线程无 goal 记录。
     from src.plan_mode import set_mode
 
-    set_mode(state, "act", new_tid)
+    set_mode(state, "plan", new_tid)
+    proxy_on(state, new_tid)
     return (
         f"已开 side 会话 {new_tid}（继承主线历史，只读；基于主线第 {n_rounds} 轮；"
-        "主线模式不受影响）；/side close 返回主线（side 会话即删除，不留存）",
+        "主线模式不受影响；默认 Plan + 替我审批，不可更改）；"
+        "/side close 返回主线（side 会话即删除，不留存）",
         new_tid,
     )
 
@@ -1317,7 +1321,13 @@ def close_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     主线 mode 键全程未被改动（side 隔离，对标 codex）。
     返回 (文案, parent_tid | None)。
     """
-    from src.permissions import side_child, side_close, side_parent
+    from src.permissions import (
+        proxy_off,
+        side_child,
+        side_close,
+        side_parent,
+        yolo_off,
+    )
 
     parent = side_parent(state, thread_id)
     if parent is None:
@@ -1327,9 +1337,15 @@ def close_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
             return "当前不在 side 会话", None
         delete_session(agent, child, thread_id)
         side_close(state, child)
+        # #120 关闭即焚：一并清除 side 线程权限分片（proxy/yolo），不留残留
+        proxy_off(state, child)
+        yolo_off(state, child)
         return f"已删除 side 会话并返回主线 {thread_id}", thread_id
     delete_session(agent, thread_id, parent)
     side_close(state, thread_id)
+    # #120 关闭即焚：一并清除 side 线程权限分片（proxy/yolo），不留残留
+    proxy_off(state, thread_id)
+    yolo_off(state, thread_id)
     return f"已删除 side 会话并返回主线 {parent}", parent
 
 

@@ -17,14 +17,18 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src import commands
 from src.permissions import (
+    PROXY_THREADS_KEY,
     SIDE_PARENTS_KEY,
     SIDE_THREADS_KEY,
+    YOLO_THREADS_KEY,
     SideTaskGuardMiddleware,
     build_permission_interrupts,
+    proxy_active,
     side_active,
     side_close,
     side_open,
     side_parent,
+    yolo_active,
 )
 from src.tool_call import ToolCallView
 
@@ -263,7 +267,10 @@ def test_open_side_empty_session_n0():
     assert "mode_before_side" not in state
     from src.plan_mode import thread_mode
 
-    assert thread_mode(state, new_tid) == "act"
+    assert thread_mode(state, new_tid) == "plan"
+    # #120 默认分片 = Plan + 替我审批（proxy 开时自动 yolo_off 互斥，yolo 关）
+    assert proxy_active(state, new_tid)
+    assert not yolo_active(state, new_tid)
 
 
 def test_open_side_rejects_already_in_side():
@@ -295,6 +302,9 @@ def _side_state():
 def test_close_side_deletes_session(monkeypatch):
     agent = _SideAgent(_msgs())
     state = _side_state()
+    # #120 关闭即焚：预置 side 线程 proxy/yolo 分片残留
+    state[PROXY_THREADS_KEY] = {"t-side"}
+    state[YOLO_THREADS_KEY] = {"t-side"}
     calls = []
 
     def _delete(a, target, current):
@@ -309,6 +319,9 @@ def test_close_side_deletes_session(monkeypatch):
     assert "已删除 side 会话并返回主线 t-main" in text
     assert not side_active(state, "t-side")
     assert side_parent(state, "t-side") is None
+    # #120 关闭即焚：side 线程 proxy/yolo 权限分片一并清除、无残留
+    assert not proxy_active(state, "t-side")
+    assert not yolo_active(state, "t-side")
     assert "mode" not in state
     assert "mode_before_side" not in state
 
@@ -340,6 +353,9 @@ def test_close_side_from_mainline_aware(monkeypatch):
     """/side close 主线感知（#50）：主线 tid 挂着 side -> 删该 side 并留在主线。"""
     agent = _SideAgent(_msgs())
     state = _side_state()
+    # #120 关闭即焚：预置 side 线程 proxy/yolo 分片残留
+    state[PROXY_THREADS_KEY] = {"t-side"}
+    state[YOLO_THREADS_KEY] = {"t-side"}
     calls = []
 
     def _delete(a, target, current):
@@ -353,6 +369,9 @@ def test_close_side_from_mainline_aware(monkeypatch):
     assert "已删除 side 会话并返回主线 t-main" in text
     assert not side_active(state, "t-side")
     assert side_parent(state, "t-side") is None
+    # #120 关闭即焚：side 线程 proxy/yolo 权限分片一并清除、无残留
+    assert not proxy_active(state, "t-side")
+    assert not yolo_active(state, "t-side")
 
 
 def test_close_side_mainline_without_side_still_rejects(monkeypatch):

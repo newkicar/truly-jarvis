@@ -1829,6 +1829,26 @@ class MainWindow(QMainWindow):
             return False
         first = stripped.split(None, 1)[0]
         tid = self._slot_tid(slot)
+        # #120 侧栏命令白名单：side 槽仅 /help /use /doctor /side close，其余命令拒绝并指引
+        if slot == "side" and tid is not None:
+            _parts = stripped.split(None, 1)
+            _arg = _parts[1] if len(_parts) > 1 else ""
+            _side_allowed = first in ("/help", "/use", "/doctor") or (
+                first == "/side" and _arg.strip().lower() == "close"
+            )
+            if not _side_allowed:
+                if first == "/undo":
+                    _msg = "侧边会话不支持 /undo（关闭即删除）；先 /side close 回主线再 /undo"
+                elif first in ("/yolo", "/proxy"):
+                    _msg = "侧边会话模式固定（默认 Plan + 替我审批），不可在侧边改权限；/side close 回主线后再操作"
+                elif first == "/goal":
+                    _msg = "目标属主线：侧边会话不可 /goal；先 /side close 回主线"
+                elif first == "/side":
+                    _msg = "已有侧边会话，请用 /side close 关闭"
+                else:
+                    _msg = "该命令在侧边会话不可用（侧边仅 /help /use /doctor /side close）；先 /side close 回主线"
+                self._slot_set_persistent(slot, _msg)
+                return True
         if first == '/help':
             # GUI 专属：dispatch 命令表不含 /help（CLI/TUI 在分发前特判），走对话框（可滚动/可选中），不进状态栏
             self._show_text("命令帮助", commands.GUI_HELP)
