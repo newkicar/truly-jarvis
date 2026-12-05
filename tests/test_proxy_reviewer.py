@@ -14,6 +14,7 @@ from src import jump_in_queue as jq
 from src.config import resolve_proxy_review
 from src.permissions import (
     GATED_TOOLS,
+    PROXY_CLASSIFY_KEY,
     PROXY_REVIEW_BREAKERS_KEY,
     PROXY_REVIEW_KEY,
     PROXY_REVIEW_LAST_KEY,
@@ -133,35 +134,146 @@ def test_review_outcome_matrix(risk, auth, narrow, expect_allow):
     assert (pr.review_outcome(risk, auth, narrow) == "allow") is expect_allow
 
 
-# ---------- scope_is_narrow 纯字符串判定 ----------
+# ---------- #121 P3: scope_is_narrow 分档 + script_aware 注入 ----------
+
+# high 风险 + 中等授权：narrow=True 才 allow（验证 tier→narrow 的裁决矩阵联动）
+HIGH_JSON = '{"risk": "high", "authorization": "medium", "rationale": "范围有界"}'
+
 
 @pytest.mark.parametrize(
-    ("tool", "args", "expect"),
+    ("tool", "args", "tier", "script_ok", "expect"),
     [
-        ("write_file", {"file_path": "a/b.md", "content": "x"}, True),
-        ("write_file", {"path": "a/b.md"}, True),
-        ("write_file", {"file_path": ""}, False),
-        ("write_file", {"file_path": "a/*.md"}, False),
-        ("write_file", {"file_path": "a?[].md"}, False),
-        ("write_file", {"file_path": "a.md,b.md"}, False),
-        ("write_file", {"content": "x"}, False),
-        ("edit_file", {"file_path": "a.md", "old_str": "x"}, True),
-        ("edit_file", {"file_path": "a.md", "pattern": "x"}, True),
-        ("edit_file", {"path": "a.md", "pattern": "abc"}, True),
-        ("edit_file", {"file_path": "a.md", "old_str": "  "}, False),
-        ("edit_file", {"file_path": "a.md"}, False),
-        ("delete", {"path": "a.md"}, True),
-        ("delete", {"file_path": "a.md"}, True),
-        ("delete", {"path": "a/*.md"}, False),
-        ("delete", {"path": ""}, False),
-        ("delete", {}, False),
-        ("execute", {"command": "echo hi"}, False),
-        ("read_file", {"file_path": "a.md"}, False),
-        ("write_file", "not-a-dict", False),
+        ("write_file", {"file_path": "a/b.md", "content": "x"}, "T0", False, True),
+        ("write_file", {"file_path": "a/b.md"}, "T1", False, True),
+        ("execute", {"command": "pytest"}, "T2", False, True),
+        ("execute", {"command": "python x.py"}, "T3", True, True),
+        ("execute", {"command": "python x.py"}, "T3", False, False),
+        ("execute", {"command": "rm -rf /"}, "T4", True, False),
+        ("execute", {"command": "weird"}, None, False, False),
+        ("execute", {"command": "x"}, "T9", False, False),
+        ("write_file", "not-a-dict", "T1", False, False),
     ],
 )
-def test_scope_is_narrow_matrix(tool, args, expect):
-    assert pr.scope_is_narrow(tool, args) is expect
+def test_scope_is_narrow_matrix(tool, args, tier, script_ok, expect):
+    # #121 P3: 旧纯字符串规则退役，判定档位驱动（T0/T1/T2→True；T3→script_ok；T4/无档→False）
+    assert pr.scope_is_narrow(tool, args, tier, script_ok) is expect
+
+
+def _write_script(env, text="print(\"hello\")\n", rel="scripts/x.py"):
+    p = env.tmp / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def _make_t3_state(env, model, *, evidence, script_aware=None):
+    _io, state = _make_state(env, model)
+    state[PROXY_CLASSIFY_KEY]["t1"] = {
+        "tier": "T3", "label": "script:x", "evidence": evidence,
+    }
+    if script_aware is not None:
+        state[PROXY_REVIEW_KEY]["script_aware"] = script_aware
+    return _io, state
+
+
+def test_p3_t3_file_inject_in_prompt(env):
+    """T3 目标脚本（项目内相对路径）自动读入并注入「被审脚本」段。"""
+    _write_script(env)
+    model = FakeModel(content=ALLOW_JSON)
+    _io, state = _make_t3_state(
+        env, model, evidence={"script": "scripts/x.py", "in_project": True})
+    req = _req("execute", {"command": "python scripts/x.py"}, human="跑一下检查脚本")
+    assert pr.proxy_review_upgrade(
+        state, "execute", {"command": "python scripts/x.py"}, req) is True
+    assert model.calls == 1
+    assert "### 被审脚本（自动注入）" in model.last_prompt
+    assert "print(\"hello\")" in model.last_prompt
+
+
+def test_p3_t3_inline_evidence_no_inject_but_narrow(env):
+    """inline 证据：脚本内容已随参数段呈现 → 不再注入文件、但判 script_ok=True。"""
+    _io, state = _make_t3_state(env, FakeModel(content=ALLOW_JSON),
+                                evidence={"inline": True})
+    assert pr._tier_context(state, "t1", state[PROXY_REVIEW_KEY]) == ("T3", "", True)
+
+
+def test_p3_t3_script_over_cap_fail_closed(env):
+    """>_SCRIPT_CAP 字符 → 不注入、判 narrow=False（保守）。"""
+    _write_script(env, text="x" * (pr._SCRIPT_CAP + 1000))
+    _io, state = _make_t3_state(
+        env, FakeModel(content=ALLOW_JSON),
+        evidence={"script": "scripts/x.py", "in_project": True})
+    assert pr._tier_context(state, "t1", state[PROXY_REVIEW_KEY]) == ("T3", "", False)
+
+
+def test_p3_t3_missing_file_fail_closed(env):
+    """目标脚本不存在 → script_ok=False（fail-closed，不炸裁决链路）。"""
+    _io, state = _make_t3_state(
+        env, FakeModel(content=ALLOW_JSON),
+        evidence={"script": "scripts/absent.py", "in_project": True})
+    assert pr._tier_context(state, "t1", state[PROXY_REVIEW_KEY]) == ("T3", "", False)
+
+
+def test_p3_script_aware_off_no_read_no_inject(env):
+    """script_aware=False：T3 也不读目标脚本、不注入「被审脚本」段。"""
+    _write_script(env)
+    model = FakeModel(content=ALLOW_JSON)
+    _io, state = _make_t3_state(
+        env, model, evidence={"script": "scripts/x.py", "in_project": True},
+        script_aware=False)
+    req = _req("execute", {"command": "python scripts/x.py"}, human="跑一下")
+    assert pr.proxy_review_upgrade(
+        state, "execute", {"command": "python scripts/x.py"}, req) is True
+    assert "### 被审脚本（自动注入）" not in model.last_prompt
+
+
+def test_p3_non_t3_no_script_context(env):
+    """非 T3 档位（T2/T4/无档）一律无脚本注入、script_ok=False。"""
+    model = FakeModel(content=ALLOW_JSON)
+    _io, state = _make_state(env, model)
+    cfg = state[PROXY_REVIEW_KEY]
+    for rec in (
+        {"tier": "T2", "label": "unclassified:pytest", "evidence": {"unclassified": "pytest"}},
+        {"tier": "T4", "label": "danger:shutdown", "evidence": {"danger": "shutdown"}},
+    ):
+        state[PROXY_CLASSIFY_KEY]["t1"] = rec
+        assert pr._tier_context(state, "t1", cfg) == (rec["tier"], "", False)
+    state[PROXY_CLASSIFY_KEY].pop("t1")  # 无档（未分类 fail-closed）
+    assert pr._tier_context(state, "t1", cfg) == (None, "", False)
+
+
+def test_p3_bad_record_fail_closed(env):
+    """缓存记录损坏（非 dict / evidence 非 dict）→ fail-closed 判保守。"""
+    model = FakeModel(content=ALLOW_JSON)
+    _io, state = _make_state(env, model)
+    cfg = state[PROXY_REVIEW_KEY]
+    state[PROXY_CLASSIFY_KEY]["t1"] = "junk"
+    assert pr._tier_context(state, "t1", cfg) == (None, "", False)
+    state[PROXY_CLASSIFY_KEY]["t1"] = {"tier": "T3", "label": "x", "evidence": "junk"}
+    assert pr._tier_context(state, "t1", cfg) == ("T3", "", False)
+
+
+def test_p3_high_risk_narrow_by_tier_allow(env):
+    """high 风险 + medium 授权：T2（narrow=True）→ allow。"""
+    model = FakeModel(content=HIGH_JSON)
+    _io, state = _make_state(env, model)
+    state[PROXY_CLASSIFY_KEY]["t1"] = {
+        "tier": "T2", "label": "unclassified:pytest", "evidence": {"unclassified": "pytest"}}
+    req = _req("execute", {"command": "pytest"}, human="跑测试")
+    assert pr.proxy_review_upgrade(state, "execute", {"command": "pytest"}, req) is True
+    assert model.calls == 1  # context_aware 缺省 False，无二阶段探查
+
+
+def test_p3_high_risk_t4_not_narrow_ask(env):
+    """high 风险 + medium 授权：T4（narrow=False）→ 回落 ask（不自动放行）。"""
+    model = FakeModel(content=HIGH_JSON)
+    _io, state = _make_state(env, model)
+    state[PROXY_CLASSIFY_KEY]["t1"] = {
+        "tier": "T4", "label": "danger:shutdown", "evidence": {"danger": "shutdown"}}
+    req = _req("execute", {"command": "shutdown /s"}, human="关机")
+    assert pr.proxy_review_upgrade(
+        state, "execute", {"command": "shutdown /s"}, req) is False
+    assert state[PROXY_REVIEW_LAST_KEY]["outcome"] == "ask"
 
 
 # ---------- 指纹幂等缓存 ----------

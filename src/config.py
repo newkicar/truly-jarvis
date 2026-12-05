@@ -56,9 +56,11 @@ GLOBAL_DEFAULTS: dict = {
 # #18: 裁决层（proxy.review，LLM 替我审批）缺省配置。
 # 注意与 ADR-0014 的 proxy_threads 确定性「替我审批」是两回事：
 # proxy_threads 是确定性转发，本段是 LLM 裁决层（#19 起消费，#18 仅装配注入）。
-# 纯 expand 语义：缺省 enabled=False，未配置时裁决层关闭，既有行为零变化。
+# #121 P3 起缺省 enabled=True（/proxy on 默认开裁决）；proxy 总开关关闭时门三条件
+# 不满足，裁决层零行为变化不变量仍成立。
 PROXY_REVIEW_DEFAULTS: dict = {
-    "enabled": False,
+    "enabled": True,
+    "script_aware": True,
     "model": "",
     "timeout_s": 30,
     "retries": 3,
@@ -91,6 +93,36 @@ def resolve_proxy_review(raw: object) -> dict:
                 continue
         resolved[key] = val
     return resolved
+
+# #121 P2: execution-trust tier policy table defaults (jarvis.json proxy.tiers).
+# T0 (readonly) has no key - readonly commands always fall back to ask;
+# T1-T3 default review, T4 default deny.
+PROXY_TIERS_DEFAULTS: dict = {
+    "T1": "review",
+    "T2": "review",
+    "T3": "review",
+    "T4": "deny",
+}
+
+
+def resolve_proxy_tiers(raw: object) -> dict:
+    """#121 P2: jarvis.json proxy.tiers -> full tier policy table (pure fn).
+
+    - non-dict/None -> deep copy of PROXY_TIERS_DEFAULTS;
+    - dict -> known keys T1-T4 accept str values only (non-str keeps the
+      default); unknown keys are preserved verbatim.
+    """
+    resolved = json.loads(json.dumps(PROXY_TIERS_DEFAULTS))
+    if not isinstance(raw, dict):
+        return resolved
+    for key, val in raw.items():
+        if key in resolved:
+            if isinstance(val, str):
+                resolved[key] = val
+        else:
+            resolved[key] = val
+    return resolved
+
 
 def _deep_merge(base: dict, override: dict) -> dict:
     """合并两个 dict：override 覆盖 base（同 key），嵌套 dict 递归合并。"""
@@ -162,6 +194,11 @@ class Config:
     # 缺省 None = 仅用 #53 内置两表；非 None 原样传给 judge_command（_normalize_rules 归一）
     proxy_safe_rules: object = None
     proxy_danger_rules: object = None
+    # #121 P2: execution-trust tier policy table (jarvis.json proxy.tiers,
+    # resolved by resolve_proxy_tiers; defaults T1-T3 review / T4 deny;
+    # injected into the shared permission state; P4b will honor "allow",
+    # P2 only honors "deny")
+    proxy_tiers: dict = field(default_factory=dict)
     # #32: 上下文超限反应层（execution.auto_compact_on_overflow / auto_compact_max_attempts）
     # 主代理回合捕获 context_overflow 时自动 /compact 并重放用户输入；缺省开、单回合至多 1 次（0=关闭）
     execution_auto_compact_on_overflow: bool = True
@@ -492,6 +529,8 @@ def load_config(  # noqa: C901
     # #52: 三档判定用户规则（proxy.safe_rules / proxy.danger_rules，原样透传；缺键 = None = 仅内置表）
     proxy_safe_rules = proxy_cfg.get("safe_rules")
     proxy_danger_rules = proxy_cfg.get("danger_rules")
+    # #121 P2: execution-trust tier policy table (proxy.tiers)
+    proxy_tiers = resolve_proxy_tiers(proxy_cfg.get("tiers"))
     pricing_cfg = data.get("pricing")
     if not isinstance(pricing_cfg, dict):
         pricing_cfg = {}
@@ -527,6 +566,7 @@ def load_config(  # noqa: C901
         proxy_review=proxy_review,
         proxy_safe_rules=proxy_safe_rules,
         proxy_danger_rules=proxy_danger_rules,
+        proxy_tiers=proxy_tiers,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
         execution_auto_compact_max_attempts=auto_compact_max_attempts,
         pricing=pricing_cfg,

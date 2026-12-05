@@ -43,6 +43,7 @@ from src.permissions import (
     build_permission_interrupts_from_state,
     inject_proxy_review_deps,
     inject_proxy_rules,
+    inject_proxy_tiers,
     merge_permissions_deny_wins,
 )
 from src.rag import make_semantic_search_tool
@@ -465,6 +466,8 @@ def build_agent(  # noqa: C901
         config.proxy_safe_rules,
         config.proxy_danger_rules,
     )
+    # #121 P2: execution-trust tier policy (config.proxy_tiers) into shared state
+    inject_proxy_tiers(permission_state, config.proxy_tiers)
     deny_middleware = build_permission_deny_middleware(permission_state)
     deprecated_guard = DeprecatedPathMiddleware()
     from src.system_context_enforcer import SystemContextEnforcerMiddleware
