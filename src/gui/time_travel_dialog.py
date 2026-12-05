@@ -55,10 +55,13 @@ class TimeTravelDialog(QDialog):
         row2 = QHBoxLayout()
         self.btn_snapshot = QPushButton("手动快照")
         self.btn_snapshots = QPushButton("快照列表")
+        self.btn_diff_review = QPushButton("变更审查（/diff）")
         self.btn_snapshot.clicked.connect(self._snapshot)
         self.btn_snapshots.clicked.connect(self._list_snapshots)
+        self.btn_diff_review.clicked.connect(self._diff_review)
         row2.addWidget(self.btn_snapshot)
         row2.addWidget(self.btn_snapshots)
+        row2.addWidget(self.btn_diff_review)
         root.addLayout(row2)
 
         # ---- 上下文压缩（可选提示词）
@@ -120,6 +123,10 @@ class TimeTravelDialog(QDialog):
     def _list_snapshots(self) -> None:
         text = commands.list_snapshots()
         self._show_text("文件快照", text)
+
+    def _diff_review(self) -> None:
+        text = commands.diff_review()
+        self._show_text("变更审查", text)
 
     def _compact(self) -> None:
         agent = self.presenter.runtime.agent

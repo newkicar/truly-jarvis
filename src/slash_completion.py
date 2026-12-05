@@ -26,6 +26,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/undo", "/undo", "撤回最近 1 条用户消息（多轮反复调用）"),
     SlashCommand("/snapshot", "/snapshot", "记录项目 git 文件快照"),
     SlashCommand("/snapshots", "/snapshots", "列出 git 文件快照"),
+    SlashCommand("/diff", "/diff [file]", "对比最近 /snapshot 基线的文件变更（无参=清单，带文件=单文件 diff）"),
     SlashCommand("/rollback", "/rollback <id>", "回退项目文件并还原 Inbox"),
     SlashCommand("/reload-schedules", "/reload-schedules", "热重载定时任务配置"),
     SlashCommand("/use", "/use <skill> [说明]", "手动注入指定 skill（名称模糊补全）"),

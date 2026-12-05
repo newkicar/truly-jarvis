@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +54,7 @@ _HELP_COMMANDS = """\
   /dream   梦境沉淀：回顾近期会话，蒸馏可复用知识到 梦境知识库（默认全局 ~/.jarvis/memory/dream/）
   /snapshot       记录当前文件状态到当前 checkpoint（git 快照）
   /snapshots      列出文件快照（git）
+  /diff [file]     对比工作区与最近 /snapshot 基线（无参=文件级变更清单，带文件=单文件 diff）
   /rollback <id>  按 checkpoint 回退项目文件到对应 git 提交（序号 / 短 id）
   /reload-schedules  重载 schedules/*.json 定时任务配置（无需重启）
   /init        生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）
@@ -1428,6 +1430,128 @@ def list_snapshots() -> str:
     return "\n".join(lines)
 
 
+def diff_review(file: str | None = None) -> str:
+    """Issue #110: /diff 会话文件变更审查——工作区 vs 最近一次 /snapshot 基线。
+
+    无参 = 文件级 M/A/D 清单（含未跟踪）；带文件 = 单文件 diff
+    （复用 diff_view.aligned_diff 内核，零新 diff 逻辑）。无基线 → 指路 /snapshot。
+    """
+    root = project_root().resolve()
+    rows = time_travel.list_snapshots(root)
+    if not rows:
+        return "无 /snapshot 基线：请先 /snapshot 建立基线（项目目录需为 git 仓库），再 /diff 查看变更"
+    baseline = rows[-1][2]
+    if file is None:
+        return _diff_file_list(root, baseline)
+    return _diff_single_file(root, baseline, file)
+
+
+def _diff_git(root: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _diff_file_list(root: Path, baseline: str) -> str:
+    proc = _diff_git(root, "diff", "--name-status", "-M", baseline)
+    if proc.returncode != 0:
+        return f"对比失败（git diff rc={proc.returncode}）: {proc.stderr.strip()[:200]}"
+    entries: list[str] = []
+    for line in proc.stdout.splitlines():
+        cols = line.split("\t")
+        if len(cols) < 2:
+            continue
+        status = cols[0]
+        if len(cols) >= 3 and status[0] in ("R", "C"):
+            entries.append(f"{status[0]}  {cols[1]} → {cols[2]}")
+        else:
+            entries.append(f"{status}  {cols[1]}")
+    st_proc = _diff_git(root, "status", "--porcelain")
+    entries.extend(
+        f"A  {ln[3:].strip()}（未跟踪）" for ln in st_proc.stdout.splitlines() if ln.startswith("?? ")
+    )
+    if not entries:
+        return f"工作区与基线 {baseline[:10]} 一致（无文件变更）\n用 /diff <file> 查看单文件 diff"
+    lines = [f"文件级变更（相对基线 {baseline[:10]}，M=修改 A=新增 D=删除 R/C=重命名/复制）:"]
+    lines.extend(entries)
+    lines.append("用 /diff <file> 查看单文件 diff")
+    return "\n".join(lines)
+
+
+def _diff_resolve_rel(root: Path, file: str) -> str | None:
+    """把文件路径映射到项目根相对路径；None = 超出项目根。"""
+    p = Path(file)
+    try:
+        if p.is_absolute():
+            rel = p.resolve().relative_to(root)
+        else:
+            rel = (root / p).resolve().relative_to(root)
+    except (ValueError, OSError):
+        return None
+    return rel.as_posix()
+
+
+def _diff_single_file(root: Path, baseline: str, file: str) -> str:
+    rel_path = _diff_resolve_rel(root, file)
+    if rel_path is None:
+        return f"无法查看 {file}：超出项目根（{root.name}/）"
+    if rel_path in ("", "."):
+        return f"无法查看 {file}：不是一个文件"
+    old_proc = _diff_git(root, "show", f"{baseline}:{rel_path}")
+    old_text = old_proc.stdout if old_proc.returncode == 0 else ""
+    try:
+        new_text = (root / rel_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        new_text = ""
+    if old_text == new_text:
+        return f"单文件 diff: {rel_path}（基线 {baseline[:10]} → 工作区）\n（无差异）"
+    return _diff_render_lines(baseline, rel_path, old_text, new_text)
+
+
+def _diff_render_lines(baseline: str, rel_path: str, old_text: str, new_text: str) -> str:
+    from src.gui import diff_view
+
+    rows = diff_view.aligned_diff(old_text, new_text)
+    out: list[str] = [f"单文件 diff: {rel_path}（基线 {baseline[:10]} → 工作区）"]
+    ins = dels = mods = 0
+    run = 0
+    truncated = False
+
+    def flush_run() -> None:
+        nonlocal run
+        if run:
+            out.append(f"… {run} 未变更行")
+            run = 0
+
+    for mark, left, right in rows:
+        if mark == " ":
+            run += 1
+            continue
+        flush_run()
+        if mark == "-":
+            dels += 1
+            out.append(f"- {left}")
+        elif mark == "+":
+            ins += 1
+            out.append(f"+ {right}")
+        elif mark == "~":
+            mods += 1
+            out.append(f"- {left}")
+            out.append(f"+ {right}")
+        elif mark == "…":
+            truncated = True
+            out.append("… (已截断，还有更多行)")
+    flush_run()
+    stat = f"增 {ins} 行 / 删 {dels} 行 / 改 {mods} 行"
+    if truncated:
+        stat += "（diff 已截断）"
+    out.append(stat)
+    return "\n".join(out)
+
+
 def rollback(agent, thread_id: str, checkpoint_id: str, vault_path: Path | None = None) -> str:
     full_id = resolve_checkpoint_id(agent, thread_id, checkpoint_id)
     if not full_id:
@@ -2084,6 +2208,10 @@ def dispatch_command(  # noqa: C901
         return snapshot(agent, thread_id), None, None
     if cmd == "/snapshots":
         return list_snapshots(), None, None
+    if cmd == "/diff":
+        if len(parts) > 2:
+            return "用法: /diff [file]", None, None
+        return diff_review(parts[1] if len(parts) == 2 else None), None, None
     if cmd == "/rollback" and len(parts) == 2:
         vp = vault_path
         if vp is None:
