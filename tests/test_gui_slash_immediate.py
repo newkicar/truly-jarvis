@@ -1,7 +1,7 @@
 """Issue #70 — GUI 即时 slash 命令族：只读/内存开关族绕 per-tid 回合锁，回合中即时执行。
 
 路由口径（main_window.IMMEDIATE_SLASH）：
-- 只读档 /skills /history /snapshots /sessions —— 配置/checkpoint 快照读，输出不随延迟漂移
+- 只读档 /skills /history /snapshots /sessions /diff —— 配置/checkpoint 快照读，输出不随延迟漂移
 - 内存开关档 /yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
   与回合边界无关；_run 内既有 sync_modes.emit() 使徽标即时刷新
 - 锁敏感命令（/undo /fork /replay /rollback /delete-session /compact /side /dream …）
@@ -25,9 +25,9 @@ from src.gui.runtime import GuiPresenter
 from src.permissions import yolo_active
 from tests.test_gui_presenter import _fake_runtime, wait_until
 
-# Issue #70 路由口径：即时族恰为 6 条只读/内存开关命令
+# Issue #70 路由口径：即时族恰为 7 条只读/内存开关命令
 _IMMEDIATE_EXPECTED = frozenset({
-    "/skills", "/history", "/snapshots", "/sessions", "/yolo", "/proxy",
+    "/skills", "/history", "/snapshots", "/sessions", "/diff", "/yolo", "/proxy",
 })
 # 锁敏感样例：首 token 必须都不在即时族表内
 _LOCKED_SAMPLES = [
@@ -65,7 +65,7 @@ def _hermetic(monkeypatch, rt) -> None:
 
 
 def test_immediate_family_membership():
-    """族表断言：即时族恰为 6 条只读/内存开关命令，/approve-for-me 与锁敏感命令均不入表。"""
+    """族表断言：即时族恰为 7 条只读/内存开关命令，/approve-for-me 与锁敏感命令均不入表。"""
     assert IMMEDIATE_SLASH == _IMMEDIATE_EXPECTED
     assert "/approve-for-me" not in IMMEDIATE_SLASH  # 锁敏感，不入即时表
     for raw in _LOCKED_SAMPLES:
@@ -118,7 +118,7 @@ def test_locked_path_still_waits_for_lock(qapp):
 
 
 def test_idle_and_mid_turn_outputs_equal(qapp, monkeypatch):
-    """核心验收：6 条即时族命令「回合中（持锁）输出 == 空闲输出」，不排队不延迟。"""
+    """核心验收：7 条即时族命令「回合中（持锁）输出 == 空闲输出」，不排队不延迟。"""
     win, p, rt = _win(qapp)
     _hermetic(monkeypatch, rt)
     notes: list = []
