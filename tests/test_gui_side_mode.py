@@ -231,3 +231,84 @@ def test_switch_mains_right_slot_follows_side_child(qapp):
         assert win.side_stack.currentWidget().tid == "side-a"
     finally:
         cleanup_home(rt._home)
+
+
+# ---- #118 开侧路径重构（无锁开侧 / 完成信号清占位 / 展示切片）----
+
+def test_side_open_worker_is_lock_free_and_finishes(qapp, monkeypatch):
+    """#118 无锁开侧：worker 不进源线程回合锁（每 thread 独立 .db 路由，
+    open_side 对源 DB 只读）；拒绝路径 finally 也发 side_open_finished。"""
+    win, p, rt = _win(qapp)
+    try:
+        lock_hits = {"n": 0}
+
+        def _lock(tid):
+            lock_hits["n"] += 1
+            raise AssertionError("开侧 worker 不得进源线程回合锁")
+
+        monkeypatch.setattr(p, "_get_lock", _lock)
+        finished, notified, refreshed = [], [], []
+        p.bridge.side_open_finished.connect(lambda t: finished.append(t))
+        p.bridge.notify.connect(lambda text, t: notified.append((text, t)))
+        p.bridge.refresh_sessions.connect(lambda: refreshed.append(1))
+        p._side_open_worker("main-1")  # rt.agent=None → open_side 拒绝 → notify + finally 信号
+        assert finished == ["main-1"]
+        assert len(notified) == 1 and "开侧边会话失败" in notified[0][0] and notified[0][1] == "main-1"
+        assert refreshed
+        assert lock_hits["n"] == 0
+    finally:
+        cleanup_home(rt._home)
+
+
+def test_side_open_done_clears_pending_markers(qapp, monkeypatch):
+    """#118：占位「开侧边会话（后台处理中…）」精确串匹配才清（双槽）；
+    非占位状态不清；无 _slot_persistent（pers is None）no-op 不崩。"""
+    from src.gui.main_window import SIDE_OPEN_PENDING
+
+    win, p, rt = _win(qapp)
+    try:
+        win._slot_persistent["main"] = SIDE_OPEN_PENDING
+        win._slot_persistent["side"] = SIDE_OPEN_PENDING
+        win._on_side_open_done("main-1")
+        assert win._slot_persistent["main"] == ""
+        assert win._slot_persistent["side"] == ""
+        # 精确串匹配：非占位文案不被清
+        win._slot_persistent["side"] = "已开 side 会话 side-1（…）"
+        win._on_side_open_done("main-1")
+        assert win._slot_persistent["side"].startswith("已开 side 会话")
+        # 无 _slot_persistent → no-op 不崩
+        monkeypatch.setattr(win, "_slot_persistent", None)
+        win._on_side_open_done("main-1")
+    finally:
+        cleanup_home(rt._home)
+
+
+def test_side_skip_first_from_fork_meta(qapp):
+    """#118 展示切片量 = 1(boundary) + inherited_message_count；
+    无 checkpointer / 无 fork_meta / 缺 meta / 缺键 / 异常 → 0 或仅切 boundary。"""
+    win, p, rt = _win(qapp)
+    try:
+        class _CP:
+            def __init__(self, meta, boom=False):
+                self._meta, self._boom = meta, boom
+
+            def fork_meta(self, tid):
+                if self._boom:
+                    raise RuntimeError("boom")
+                return self._meta.get(tid)
+
+        class _A:
+            def __init__(self, cp=None):
+                self.checkpointer = cp
+
+        class _NoForkMetaCP:  # checkpointer 对象无 fork_meta 属性
+            pass
+
+        assert win._side_skip_first(_A(_CP({"side-1": {"inherited_message_count": 3}})), "side-1") == 4
+        assert win._side_skip_first(_A(_CP({})), "side-1") == 0  # 该 tid 无 meta
+        assert win._side_skip_first(_A(None), "side-1") == 0  # 无 checkpointer
+        assert win._side_skip_first(_A(_NoForkMetaCP()), "side-1") == 0
+        assert win._side_skip_first(_A(_CP({"side-1": {"other": 1}})), "side-1") == 1  # 仅切 boundary
+        assert win._side_skip_first(_A(_CP({}, boom=True)), "side-1") == 0  # 异常 → 回落全量显示
+    finally:
+        cleanup_home(rt._home)

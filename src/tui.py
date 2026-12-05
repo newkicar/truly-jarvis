@@ -1529,6 +1529,14 @@ class JarvisApp(App):
         except Exception:
             pass
 
+    def _append_goal_badge(self, parts: list) -> None:
+        """#goal 05: 目标徽章（四态全显示；无目标则不追加）。"""
+        g = goals.goal_status(thread_id=self.thread_id)
+        if g is not None:
+            parts.append(
+                f"[GOAL] {g.turns_used}/{g.max_turns} {goals.GOAL_STATUS_CN.get(g.status, g.status)}"
+            )
+
     def _update_sub_title(self) -> None:
         from src.permissions import yolo_active
         from src.plan_mode import effective_mode
@@ -1560,11 +1568,7 @@ class JarvisApp(App):
             parts.append(f"[model:{_mid}]")
         # #goal 05: 目标徽章（四态全显示；中文标签与命令文案同源 goals.GOAL_STATUS_CN；
         # 终态也显示，/goal 完成后徽章可查）
-        g = goals.goal_status(thread_id=self.thread_id)
-        if g is not None:
-            parts.append(
-                f"[GOAL] {g.turns_used}/{g.max_turns} {goals.GOAL_STATUS_CN.get(g.status, g.status)}"
-            )
+        self._append_goal_badge(parts)
         # tui-ux22 01：pane 寻址纯 helper 路由（显示零变化：条件 ⇔ side_active(thread_id)）
         layout = resolve_panes(self.permission_state, self.thread_id)
         # #50: gate 换 side_tid 判据——主 pane 恒绑主线 tid（on_side 修复后恒 False），

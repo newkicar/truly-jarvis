@@ -42,6 +42,10 @@ from src.gui.workspace_controller import StaticWorkspace
 _PROJ_ROLE = Qt.ItemDataRole.UserRole + 100
 _TID_ROLE = Qt.ItemDataRole.UserRole + 101
 
+# #118 侧边开侧占位（精确串匹配才清：side_open_finished 完成信号回调里逐槽比对，
+# 被 switch_session note / notify 覆盖过的槽不清）
+SIDE_OPEN_PENDING = "开侧边会话（后台处理中…）"
+
 # Issue #70：非锁敏感命令族 → 无锁即时路径（presenter.run_command_now，不等 per-tid 回合锁）
 # 只读档：/skills /history /snapshots /sessions /diff /usage —— 配置/checkpoint 快照读，输出不随延迟漂移
 # 内存开关档：/yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
@@ -562,7 +566,8 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 — 展示增强，失败只回落 live
             base = []
         try:
-            live = replay.thread_record(agent, tid)
+            # #118：侧边会话切掉 boundary + 继承主线历史（fork_meta inherited_message_count）
+            live = replay.thread_record(agent, tid, skip_first=self._side_skip_first(agent, tid))
         except Exception:  # noqa: BLE001 — live 取失败回落仅 baseline
             live = []
         return list(base) + list(live)
@@ -876,9 +881,12 @@ class MainWindow(QMainWindow):
         text = note or f"已切换到 {new_tid}"
         # #goal 06: 有 goal 记录的会话切换 → 状态行附带目标行
         from src import goals as _goals
-        if _goals.goal_status(thread_id=new_tid) is not None:
+        # #119：side 不写 goal 记录，goal 查询收敛到主线线程（无主线回自身）
+        gtid = self.presenter.side_parent(new_tid) if self.presenter is not None else ""
+        gtid = gtid or new_tid
+        if _goals.goal_status(thread_id=gtid) is not None:
             from src import commands as _commands
-            text += "\n" + _commands.goal_text(new_tid)
+            text += "\n" + _commands.goal_text(gtid)
         self._slot_set_persistent(self._slot_of_tid(new_tid), text)
 
     def _show_text(self, title: str, text: str) -> None:
@@ -903,10 +911,10 @@ class MainWindow(QMainWindow):
             html += f' <span style="color: {tok["negative"]}; font-weight: bold;">[YOLO]</span>'
         if proxy:
             html += f' <span style="color: {tok["ok"]}; font-weight: bold;">[PROXY]</span>'
-        # diagnosing-bugs /goal 修复：goal 标签+状态徽标（thread 级存储，按 active_tid 显示；
-        # side 会话强制只读无 goal 记录，与 _mode_tid() 侧边隔离正交）
+        # #goal：goal 标签+状态徽标（thread 级存储）；#119 改为 _mode_tid() 主线 tid 查询，与 Plan/YOLO/PROXY 侧边隔离一致
+        # （side 会话强制只读不写 goal 记录，徽标显主线 goal 状态；空状态 tid=""与旧行为一致）
         from src import goals as _goals
-        g = _goals.goal_status(thread_id=(self.active_tid or ""))
+        g = _goals.goal_status(thread_id=tid)
         if g is not None:
             html += (f' <span style="color: {tok["ok"]}; font-weight: bold;">'
                      f'[GOAL] {g.turns_used}/{g.max_turns} {_goals.GOAL_STATUS_CN.get(g.status, g.status)}</span>')
@@ -1182,8 +1190,11 @@ class MainWindow(QMainWindow):
         self._slot_set_persistent(self._slot_of_tid(tid), f"{proj} · 会话 {tid}{note}" if proj else f"会话 {tid}{note}")
         # #43：切回项目后重渲染目标行（后台 goal 回合结束于切走期间，常驻层不能停在通用会话行）
         from src import goals as _goals
-        if self._tid_owned(tid) and _goals.goal_status(thread_id=tid) is not None:
-            self._slot_set_persistent(self._slot_of_tid(tid), commands.goal_text(tid))
+        # #119：side 不写 goal 记录，goal 查询收敛到主线线程（无主线回自身）
+        gtid = self.presenter.side_parent(tid) if self.presenter is not None else ""
+        gtid = gtid or tid
+        if self._tid_owned(tid) and _goals.goal_status(thread_id=gtid) is not None:
+            self._slot_set_persistent(self._slot_of_tid(tid), commands.goal_text(gtid))
         self._refresh_mode_badges()
         self._refresh_running_badge()
         # #1: 恢复目标会话的未提交草稿（无记录 = 清空输入区与图片条）；
@@ -1653,10 +1664,35 @@ class MainWindow(QMainWindow):
         if was_active:
             self._switch_to(self.presenter.new_session_id())
 
-    # ---- 侧边会话（side-chat 工单 03；#94：开 = 后台 worker）
+    # ---- 侧边会话（side-chat 工单 03；#94：开 = 后台 worker；#118：完成信号清占位）
     def _open_side_session(self, tid: str) -> None:
-        self._slot_set_persistent("side", "开侧边会话（后台处理中…）")
+        self._slot_set_persistent("side", SIDE_OPEN_PENDING)
         self.presenter.submit_side_open(tid)
+
+    def _on_side_open_done(self, source_tid: str) -> None:
+        """#118：开侧 worker 完成（成功/拒绝/异常 finally 均发 side_open_finished）→
+        清「开侧边会话（后台处理中…）」占位。
+
+        精确串匹配才清：成功路径侧槽已被 switch_session 的 note 覆盖、
+        主槽拒绝文案走 notify oneshot 层，被覆盖的槽不清（不破坏既有提示）。"""
+        pers = getattr(self, "_slot_persistent", None)
+        if pers is None:
+            return
+        for s_ in ("main", "side"):
+            if pers.get(s_) == SIDE_OPEN_PENDING:
+                self._slot_set_persistent(s_, "")
+
+    def _side_skip_first(self, agent, tid: str) -> int:
+        """#118 侧边会话展示切片量：1（boundary SystemMessage）+ fork_meta
+        inherited_message_count（继承主线轮数）；非 side tid / 无 meta / 异常 → 0。"""
+        try:
+            cp = getattr(agent, "checkpointer", None)
+            meta = cp.fork_meta(tid) if cp is not None and hasattr(cp, "fork_meta") else None
+            if not meta:
+                return 0
+            return 1 + int(meta.get("inherited_message_count") or 0)
+        except Exception:  # noqa: BLE001 — 展示增强，失败回落全量显示
+            return 0
 
     def _delete_side_session(self, tid: str) -> None:
         from PySide6.QtWidgets import QMessageBox
@@ -1799,6 +1835,26 @@ class MainWindow(QMainWindow):
             return False
         first = stripped.split(None, 1)[0]
         tid = self._slot_tid(slot)
+        # #120 侧栏命令白名单：side 槽仅 /help /use /doctor /side close，其余命令拒绝并指引
+        if slot == "side" and tid is not None:
+            _parts = stripped.split(None, 1)
+            _arg = _parts[1] if len(_parts) > 1 else ""
+            _side_allowed = first in ("/help", "/use", "/doctor") or (
+                first == "/side" and _arg.strip().lower() == "close"
+            )
+            if not _side_allowed:
+                if first == "/undo":
+                    _msg = "侧边会话不支持 /undo（关闭即删除）；先 /side close 回主线再 /undo"
+                elif first in ("/yolo", "/proxy"):
+                    _msg = "侧边会话模式固定（默认 Plan + 替我审批），不可在侧边改权限；/side close 回主线后再操作"
+                elif first == "/goal":
+                    _msg = "目标属主线：侧边会话不可 /goal；先 /side close 回主线"
+                elif first == "/side":
+                    _msg = "已有侧边会话，请用 /side close 关闭"
+                else:
+                    _msg = "该命令在侧边会话不可用（侧边仅 /help /use /doctor /side close）；先 /side close 回主线"
+                self._slot_set_persistent(slot, _msg)
+                return True
         if first == '/help':
             # GUI 专属：dispatch 命令表不含 /help（CLI/TUI 在分发前特判），走对话框（可滚动/可选中），不进状态栏
             self._show_text("命令帮助", commands.GUI_HELP)
@@ -1863,7 +1919,7 @@ class MainWindow(QMainWindow):
                 return True
             # /side：从主槽 tid 开侧边会话
             mtid = self._slot_tid('main') or tid
-            self._slot_set_persistent(slot, "开侧边会话（后台处理中…）")
+            self._slot_set_persistent(slot, SIDE_OPEN_PENDING)
             self.presenter.submit_side_open(mtid)
             return True
         self._execute_slash(payload, tid=tid)  # gui-ux22 工单 03：按槽 tid（缺省回落 active_tid）
@@ -2014,6 +2070,7 @@ class MainWindow(QMainWindow):
         b.task_done.connect(self._on_task_done)
         b.queued_flush.connect(self._on_queued_flush)
         b.sync_modes.connect(self._on_sync_modes)
+        b.side_open_finished.connect(self._on_side_open_done)
 
     def _on_create_card(self, tid: str, payload, card_id: str) -> None:
         if not self._tid_owned(tid):  # #43：外部项目卡片事件不得冷建当前视图 pane（卡片送达属 #41）

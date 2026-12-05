@@ -170,6 +170,8 @@ def test_no_terminal_forks_head_snapshot():
         meta = c.r.fork_meta(new_tid)
         assert meta is not None
         assert meta["terminal_checkpoint_id"] == ""
+        # #118：继承轮数 = 快照保留的 HumanMessage 计数（_msgs 2 轮）
+        assert meta["inherited_message_count"] == 2
     finally:
         c.teardown()
 
@@ -200,11 +202,16 @@ def test_fork_sidecar_contents():
         _, new_tid = commands.open_side(agent, "t-main", {})
         assert new_tid is not None
         meta = c.r.fork_meta(new_tid)
-        assert set(meta) == {"source_tid", "terminal_checkpoint_id", "created_at", "ephemeral"}
+        assert set(meta) == {
+            "source_tid", "terminal_checkpoint_id", "created_at", "ephemeral",
+            "inherited_message_count",  # #118：继承主线轮数
+        }
         assert meta["source_tid"] == "t-main"
         assert meta["terminal_checkpoint_id"] == "cp-term-1"
         assert meta["ephemeral"] is True
         assert meta["created_at"]
+        # #118：_msgs 含 2 条 HumanMessage → 基于主线第 2 轮
+        assert meta["inherited_message_count"] == 2
         # 源线程无 sidecar
         assert c.r.fork_meta("t-main") is None
     finally:
@@ -275,5 +282,23 @@ def test_sidecar_lifecycle():
         c.r.delete_thread("nope")
         assert c.r.file_path("nope") is None
         assert c.r.fork_meta("nope") is None
+    finally:
+        c.teardown()
+
+
+# #118 N=0：空主线会话可开侧（inherited_message_count=0，侧线程仅 boundary）
+def test_empty_mainline_fork_inherited_zero():
+    c = _Case()
+    try:
+        _put_cp(c.r, "t-main")
+        agent = _ForkAgent(c.r, [])
+        text, new_tid = commands.open_side(agent, "t-main", {})
+        assert new_tid is not None and new_tid.startswith("side-")
+        forked = agent.threads[new_tid]
+        assert len(forked) == 1 and forked[0].type == "system"  # 仅 boundary，无继承历史
+        assert "基于主线第 0 轮" in text
+        meta = c.r.fork_meta(new_tid)
+        # #118：展示切片量 = 1 + 0 = 1（只切 boundary）
+        assert meta["inherited_message_count"] == 0
     finally:
         c.teardown()

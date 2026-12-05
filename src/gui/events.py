@@ -51,4 +51,7 @@ class UiBridge(QObject):
     # 命令 worker 完成后 → 主线程重同步模式面（菜单 YOLO 勾选 / [YOLO] 徽标；
     # /yolo 等改共享 permission_state 的斜杠命令在 worker 线程执行，UI 三件套须回主线程单一同步点刷新）
     sync_modes = Signal()
+    # 侧边会话开侧 worker 完成（#118：成功/拒绝/异常 finally 均发；载荷 = 请求源 tid）→ 主线程
+    # 清「开侧边会话（后台处理中…）」占位（精确串匹配才清）
+    side_open_finished = Signal(str)
 

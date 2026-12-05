@@ -531,6 +531,10 @@ class GuiPresenter:
     ) -> None:
         rt = self.runtime
         b = self.bridge
+        # #119: goal auto-kick routing convergence——side session goal actions (fatal
+        # goal_block / after_turn bookkeeping / prompt reinjection) all route to the mainline thread
+        # (the single source of truth for goals); for mainline sessions kick_tid == tid, so original behavior is unchanged.
+        kick_tid = self.side_parent(tid) or tid
         t0 = time.monotonic()
         ok = False
         turn = None
@@ -575,7 +579,9 @@ class GuiPresenter:
                 try:
                     from src import goals as _goals
 
-                    _goals.goal_block(thread_id=tid, reason=f"回合致命错误（{type(exc).__name__}）")
+                    # #119: block action converges on the mainline thread (side itself has no goal record;
+                    # NoGoalError is swallowed by the outer except below, zero side effect)
+                    _goals.goal_block(thread_id=kick_tid, reason=f"回合致命错误（{type(exc).__name__}）")
                 except Exception:
                     pass
                 b.turn_done.emit(tid, False)
@@ -591,15 +597,23 @@ class GuiPresenter:
                 if turn is not None:
                     from src import goals as _goals
 
+                    # #119: goal bookkeeping / auto-kick converges to the mainline thread (kick_tid)——
+                    # plan_mode is read on the mainline (side is forced plan; reading the side tid would misreport the mainline mode);
+                    # when the mainline is running → put into that FIFO (reinject at mainline's finish_full, consistent
+                    # with the legacy mainline path); when the mainline is not running (typical when the turn is in a side session)
+                    # → start a new mainline turn, otherwise try_start's started branch would drop the prompt and the gate would get stuck.
                     result = _goals.after_turn(
-                        tid,
+                        kick_tid,
                         turn,
                         user_text,
-                        plan_mode=effective_mode(rt.permission_state, tid) == "plan",
+                        plan_mode=effective_mode(rt.permission_state, kick_tid) == "plan",
                         active=not getattr(rt, "closed", False),
                     )
                     if result.prompt:
-                        self.gate.try_start(tid, result.prompt)
+                        if self.gate.is_running(kick_tid):
+                            self.gate.try_start(kick_tid, result.prompt)
+                        else:
+                            self.start_turn(kick_tid, result.prompt)
                 # 首轮成功 → 后台 AI 命名（工单 05）
                 self._maybe_name(tid, ok)
                 # 非破坏性压缩基线（#compact 显示）：回合后消息数收缩 = 本轮压缩过，
@@ -691,7 +705,9 @@ class GuiPresenter:
                 b.refresh_sessions.emit()
 
     # ---- 侧边会话（#94：/side 提交后台 worker，UI 不阻塞 P6；7 步流程；
-    #      #107② 去 gate 快拒：回合运行中也可开，由 _get_lock(tid) 串行化）
+    #      #107② 去 gate 快拒：回合运行中也可开；
+    #      #118 无锁开侧：每 thread 独立 .db 路由，open_side 对源线程 DB 只读
+    #      （get_state/get_state_history），side tid 为新线程走自己的写路由——不抢源线程回合锁）
     def submit_side_open(self, tid: str) -> None:
         th = Thread(
             target=self._side_open_worker,
@@ -704,21 +720,22 @@ class GuiPresenter:
     def _side_open_worker(self, tid: str) -> None:
         rt = self.runtime
         b = self.bridge
-        with self._get_lock(tid):
-            try:
-                text, new_tid = commands.open_side(rt.agent, tid, rt.permission_state)
-                if new_tid:
-                    title = (self.session_registry.get(tid) or {}).get("title", "").strip()
-                    if not title:
-                        title = commands.session_label(rt.agent, tid)
-                    self.session_registry.rename(new_tid, f"{title}-side", ai_generated=False)
-                    b.switch_session.emit(new_tid, text)  # → _on_switch_session → _switch_to（右槽自动展开）
-                else:
-                    b.notify.emit(text, tid)
-            except Exception as exc:  # noqa: BLE001
-                b.notify.emit(f"开侧边会话失败: {exc}", tid)
-            finally:
-                b.refresh_sessions.emit()
+        try:
+            text, new_tid = commands.open_side(rt.agent, tid, rt.permission_state)
+            if new_tid:
+                title = (self.session_registry.get(tid) or {}).get("title", "").strip()
+                if not title:
+                    title = commands.session_label(rt.agent, tid)
+                self.session_registry.rename(new_tid, f"{title}-side", ai_generated=False)
+                b.switch_session.emit(new_tid, text)  # → _on_switch_session → _switch_to（右槽自动展开）
+            else:
+                b.notify.emit(text, tid)
+        except Exception as exc:  # noqa: BLE001
+            b.notify.emit(f"开侧边会话失败: {exc}", tid)
+        finally:
+            # #118：拒绝/异常也发完成信号 → 主线程清「开侧边会话（后台处理中…）」占位（精确串匹配才清）
+            b.refresh_sessions.emit()
+            b.side_open_finished.emit(tid)
 
     # ---- 命令 worker（undo/compact/snapshot 等消息层操作，ticket 08/09）
     def run_command(self, fn: Callable[[], str], tid: str) -> None:
