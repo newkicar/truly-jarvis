@@ -30,6 +30,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/reload-schedules", "/reload-schedules", "热重载定时任务配置"),
     SlashCommand("/use", "/use <skill> [说明]", "手动注入指定 skill（名称模糊补全）"),
     SlashCommand("/yolo", "/yolo on | off", "YOLO 模式开关（仅当前会话）"),
+    SlashCommand("/model", "/model [名称] [档位]", "运行中切模型：无参列候选（jarvis.json models 段），档位 low/medium/high"),
     SlashCommand("/proxy", "/proxy on | off", "替我审批开关（只读/安全 ⚡ 静默放行、危险 ⛔ 自动拦截、中性 [代批] 审批；仅当前会话）"),
     SlashCommand("/proxy-log", "/proxy-log [n]", "代批查账（最近 n 条 S/D/N 代批决策；线程隔离、默认 20 上限 200）"),
     SlashCommand("/goal", "/goal <objective> | status | pause | resume | clear | edit", "持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久；预算 0=不限）"),
