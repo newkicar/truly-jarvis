@@ -1571,9 +1571,27 @@ class JarvisApp(App):
         # 「主线有 side 开着」仍须亮 [SIDE] 段（与 _side_pane_active 同源判据）
         if layout.side_tid is not None:
             parts.append(f"[SIDE]→{(layout.side_parent or '?')[:8]}")
+        # #109: ctx 占用徽章（context_limit>0 且有数据才显示；查询异常静默）
+        badge = self._ctx_badge()
+        if badge:
+            parts.append(badge)
         self.sub_title = "  ".join(parts)
         self._refresh_yolo_badge()
         self._refresh_side_badge()
+
+    def _ctx_badge(self) -> str | None:
+        """#109: ctx 占用徽章；仅 context_limit>0 且有数据时返回文案（查询异常静默）。"""
+        if not self.config or getattr(self.config, "context_limit", 0) <= 0:
+            return None
+        from src import usage as _usage_mod
+
+        try:
+            pct = _usage_mod.occupancy_pct(self.thread_id, self.config.context_limit)
+        except Exception:
+            return None
+        if pct is None:
+            return None
+        return f"ctx {pct:.0f}%"
 
     def _refresh_yolo_badge(self) -> None:
         """tui-ux14: YOLO 徽章（输入框最右），随 _update_sub_title 联动显示。"""

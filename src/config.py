@@ -145,6 +145,8 @@ class Config:
     notifications: dict = field(default_factory=dict)
     # dotdir: LLM 模型上下文上限（token）；>0 时 deepagents 自带压缩按 fraction 触发（0.85/0.10），0=不启用
     context_limit: int = 0
+    # #109: /usage 成本行——pricing（per-model 或 flat {"input","output"} 每 1M token 价）；空 = 不显示成本行
+    pricing: dict = field(default_factory=dict)
     # dotdir keep-first: 压缩时开头逐字保留进 summary 的消息条数（0 = 不钉头，纯上游行为）；默认 0
     keep_first_messages: int = 0
     # goal: /goal 自动续跑预算（回合数）；jarvis.json goals.max_turns，缺省 200（0=不限）
@@ -490,6 +492,9 @@ def load_config(  # noqa: C901
     # #52: 三档判定用户规则（proxy.safe_rules / proxy.danger_rules，原样透传；缺键 = None = 仅内置表）
     proxy_safe_rules = proxy_cfg.get("safe_rules")
     proxy_danger_rules = proxy_cfg.get("danger_rules")
+    pricing_cfg = data.get("pricing")
+    if not isinstance(pricing_cfg, dict):
+        pricing_cfg = {}
 
     cfg = Config(
         project_root=root,
@@ -524,6 +529,7 @@ def load_config(  # noqa: C901
         proxy_danger_rules=proxy_danger_rules,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
         execution_auto_compact_max_attempts=auto_compact_max_attempts,
+        pricing=pricing_cfg,
         models=models,
     )
     ensure_user_home()
