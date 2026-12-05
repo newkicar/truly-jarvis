@@ -1897,7 +1897,7 @@ def proxy_log_text(
 
     账本纯内存（不落 checkpoint、不进模型上下文），按 tid 分桶线程隔离；
     默认显示最近 20 条，参数 n 上限 200；rich=True 时 ⚡/⛔/[代批] 带色
-    标记，cmd/rule/outcome 经 escape 防 markup 注入。
+    标记，cmd/rule/evidence/outcome 经 escape 防 markup 注入。
     """
     from src.permissions import proxy_ledger_entries
 
@@ -1924,6 +1924,8 @@ def proxy_log_text(
         outcome = str(entry.get("outcome") or "")
         turn = entry.get("turn", 0)
         rule_text = f"（{rule}）" if rule else ""
+        evidence = entry.get("evidence")  # #121 P1：可选命中规则标签
+        ev_text = f"〔{evidence}〕" if evidence else ""
         if rich:
             from rich.markup import escape
 
@@ -1933,10 +1935,10 @@ def proxy_log_text(
                 marker = "[red]⛔[/]"
             else:
                 marker = "[yellow][代批][/]"
-            lines.append(f"#{turn} {marker} {escape(cmd)}{escape(rule_text)} → {escape(outcome)}")
+            lines.append(f"#{turn} {marker} {escape(cmd)}{escape(rule_text)}{escape(ev_text)} → {escape(outcome)}")
         else:
             marker = "⚡" if tier == "S" else ("⛔" if tier == "D" else "[代批]")
-            lines.append(f"#{turn} {marker} {cmd}{rule_text} → {outcome}")
+            lines.append(f"#{turn} {marker} {cmd}{rule_text}{ev_text} → {outcome}")
     return "\n".join(lines)
 
 
