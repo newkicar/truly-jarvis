@@ -227,3 +227,40 @@ async def test_switch_back_to_yolo_session_redelivers_queue():
         await _poll(pilot, lambda: agent._calls >= 2, msg="切回后排队消息未重投")
         await pilot.pause()
         assert _queued(app, "tyolo") == [], "排队消息未消费"
+
+
+
+class _ModelStub:
+    """#111: 模型徽章探针（_update_sub_title 经 current_model_id 读 _jarvis_model.model_name）。"""
+
+    model_name = "mimo-v2.5"
+
+
+@pytest.mark.asyncio
+async def test_model_command_queues_when_gate_held():
+    """#111/tui-ux7: /model 属回合门命令集——门持有时 FIFO 排队（不 dispatch、不启动流式）。"""
+    app = JarvisApp(None, FakeAgent(), {"default": "ask", "tools": {}})
+    tid = app.thread_id
+    app._turn_gate_threads.add(tid)
+    try:
+        async with app.run_test() as pilot:
+            await _type_and_enter(pilot, "/model")
+            await pilot.pause()
+            assert _queued(app, tid) == ["/model"]
+    finally:
+        app._turn_gate_threads.discard(tid)
+    assert app.agent._calls == 0, "门持有时不应触发流式/分发"
+
+
+def test_sub_title_model_badge():
+    """#111: sub_title 模型徽章（__init__ 的 _update_sub_title 构造后即渲染）。"""
+    agent = FakeAgent()
+    agent._jarvis_model = _ModelStub()
+    app = JarvisApp(None, agent, {"default": "ask", "tools": {}})
+    assert "[model:mimo-v2.5]" in app.sub_title
+
+
+def test_sub_title_no_model_badge():
+    """#111: 未挂 _jarvis_model 的 agent → 无模型徽章（现状零变化）。"""
+    app = JarvisApp(None, FakeAgent(), {"default": "ask", "tools": {}})
+    assert "model:" not in app.sub_title

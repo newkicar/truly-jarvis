@@ -1808,3 +1808,63 @@ def test_compact_prompt_includes_unfinished_tasks_section():
     role = model.prompts[0][0]
     assert "未完成任务" in role
     assert "摘要之后代理将立即继续执行未完成任务" in role
+
+
+def test_help_includes_usage():
+    assert "/usage" in commands.CLI_HELP
+    assert "/usage" in commands.TUI_HELP
+
+
+def test_delete_session_resets_usage(monkeypatch):
+    """#109: /delete-session 一并清理该线程的 usage 聚合（无 tmp_path）。"""
+    from pathlib import Path
+
+    import src.inbox_snapshots as inbox_snapshots
+    import src.time_travel as tt
+    import src.usage as usage
+
+    deleted: list[str] = []
+
+    class FakeConn:
+        def execute(self, sql):
+            return self
+
+        def fetchall(self):
+            return [("session-old",), ("default",)]
+
+    class FakeCp:
+        conn = FakeConn()
+
+        @contextmanager
+        def cursor(self, transaction=True):
+            yield self.conn
+
+        def delete_thread(self, thread_id):
+            deleted.append(thread_id)
+
+    class FakeAgent:
+        checkpointer = FakeCp()
+
+    monkeypatch.setattr(commands, "project_root", lambda: Path("unused"))
+    monkeypatch.setattr(inbox_snapshots, "delete_writes_for_thread", lambda root, tid: 0)
+    monkeypatch.setattr(tt, "delete_snapshots_for_thread", lambda root, tid: 0)
+
+    usage.clear()
+    usage.record("session-old", "m", {"input_tokens": 5, "output_tokens": 2})
+    assert usage.snapshot("session-old")
+
+    text, new_thread = commands.delete_session(FakeAgent(), "session-old", "default")
+    assert deleted == ["session-old"]
+    assert "已删除会话 session-old" in text
+    assert new_thread is None
+    assert usage.snapshot("session-old") == {}
+
+
+def test_dispatch_usage_no_data_fallback():
+    """#109: /usage 无数据 → 固定回落文案（验收 ⑥），零错误。"""
+    import src.usage as usage
+
+    usage.clear()
+    text, nt, rc = commands.dispatch_command(FakeDispatchAgent(), "tu", "/usage")
+    assert text == usage.NO_DATA_TEXT
+    assert nt is None and rc is None

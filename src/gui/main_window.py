@@ -43,14 +43,14 @@ _PROJ_ROLE = Qt.ItemDataRole.UserRole + 100
 _TID_ROLE = Qt.ItemDataRole.UserRole + 101
 
 # Issue #70：非锁敏感命令族 → 无锁即时路径（presenter.run_command_now，不等 per-tid 回合锁）
-# 只读档：/skills /history /snapshots /sessions /diff —— 配置/checkpoint 快照读，输出不随延迟漂移
+# 只读档：/skills /history /snapshots /sessions /diff /usage —— 配置/checkpoint 快照读，输出不随延迟漂移
 # 内存开关档：/yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
 # 与回合边界无关；_run 内既有 b.sync_modes.emit() 使徽标即时刷新
 # 锁敏感命令（/undo /fork /replay /rollback /delete-session /compact /side /dream …）
 # 不在表内 → 继续 run_command 等回合锁（checkpoint/消息层改写与回合并发会产生不一致）
 IMMEDIATE_SLASH = frozenset({
     "/skills", "/history", "/snapshots", "/sessions", "/diff",
-    "/yolo", "/proxy",
+    "/yolo", "/proxy", "/usage",
 })
 
 
