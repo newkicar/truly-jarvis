@@ -568,7 +568,9 @@ def test_load_config_proxy_review_missing_section_defaults():
         assert cfg.proxy_review == PROXY_REVIEW_DEFAULTS
         assert cfg.proxy_review is not PROXY_REVIEW_DEFAULTS
         assert cfg.proxy_review["breaker"] is not PROXY_REVIEW_DEFAULTS["breaker"]
-        assert cfg.proxy_review["enabled"] is False
+        # #121 P3: enabled / script_aware 缺省均 True（proxy 总开关关闭时零行为不变量另测）
+        assert cfg.proxy_review["enabled"] is True
+        assert cfg.proxy_review["script_aware"] is True
         assert cfg.proxy_review["audit_log"] == "~/.jarvis/logs/proxy-review.jsonl"
     finally:
         _restore_home(old)
@@ -640,7 +642,9 @@ def test_resolve_proxy_review_pure_semantics():
     got = resolve_proxy_review(None)
     got["enabled"] = True
     got["breaker"]["deny_streak"] = 99
-    assert PROXY_REVIEW_DEFAULTS["enabled"] is False
+    # #121 P3: 缺省 enabled=True / script_aware=True；copy 隔离不变
+    assert PROXY_REVIEW_DEFAULTS["enabled"] is True
+    assert PROXY_REVIEW_DEFAULTS["script_aware"] is True
     assert PROXY_REVIEW_DEFAULTS["breaker"]["deny_streak"] == 3
     raw = {"enabled": True}
     resolve_proxy_review(raw)

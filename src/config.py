@@ -56,9 +56,11 @@ GLOBAL_DEFAULTS: dict = {
 # #18: 裁决层（proxy.review，LLM 替我审批）缺省配置。
 # 注意与 ADR-0014 的 proxy_threads 确定性「替我审批」是两回事：
 # proxy_threads 是确定性转发，本段是 LLM 裁决层（#19 起消费，#18 仅装配注入）。
-# 纯 expand 语义：缺省 enabled=False，未配置时裁决层关闭，既有行为零变化。
+# #121 P3 起缺省 enabled=True（/proxy on 默认开裁决）；proxy 总开关关闭时门三条件
+# 不满足，裁决层零行为变化不变量仍成立。
 PROXY_REVIEW_DEFAULTS: dict = {
-    "enabled": False,
+    "enabled": True,
+    "script_aware": True,
     "model": "",
     "timeout_s": 30,
     "retries": 3,

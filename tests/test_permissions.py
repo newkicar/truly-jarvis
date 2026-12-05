@@ -1112,9 +1112,11 @@ def test_proxy_gate_danger_denied_by_default():
     assert state[PROXY_CLASSIFY_KEY] == {}
 
 
-def test_proxy_gate_devloop_stays_ask_and_caches():
-    # Default tiers: only "deny" policy is honored at the gate, so T1 stays
-    # ask; the classify result is cached for the ledger (P2 evidence).
+def test_proxy_gate_t1_stays_ask_and_caches():
+    # Default tiers (empty table): only "deny" policy is honored at the
+    # gate, so T1 dev-loop stays ask; the classify result is cached for
+    # the ledger (P2 evidence, P3 adds the evidence key for the
+    # reviewer's script_aware read).
     state = _proxy_state()
     with _thread_local_tid(None):
         assert _action_for_args(
@@ -1122,7 +1124,10 @@ def test_proxy_gate_devloop_stays_ask_and_caches():
         ) == "ask"
     from src.permissions import PROXY_CLASSIFY_KEY
     assert state[PROXY_CLASSIFY_KEY]["pt"] == {
-        "tier": "T1", "label": "dev-loop:pytest"}
+        "tier": "T1",
+        "label": "dev-loop:pytest",
+        "evidence": {"dev-loop": "pytest"},
+    }
 
 
 def test_proxy_gate_t3_deny_policy_denied():
@@ -1133,7 +1138,10 @@ def test_proxy_gate_t3_deny_policy_denied():
         ) == "deny"
     from src.permissions import PROXY_CLASSIFY_KEY
     assert state[PROXY_CLASSIFY_KEY]["pt"] == {
-        "tier": "T3", "label": "script:scripts/x.py"}
+        "tier": "T3",
+        "label": "script:scripts/x.py",
+        "evidence": {"script": "scripts/x.py", "in_project": True},
+    }
 
 
 def test_proxy_gate_t1_allow_not_honored_yet():
@@ -1240,4 +1248,7 @@ def test_proxy_gate_t4_defense_in_depth(monkeypatch):
             ) == "deny"
         from src.permissions import PROXY_CLASSIFY_KEY
         assert state[PROXY_CLASSIFY_KEY]["pt"] == {
-            "tier": "T4", "label": "danger:forced"}
+            "tier": "T4",
+            "label": "danger:forced",
+            "evidence": {"danger": "forced"},
+        }

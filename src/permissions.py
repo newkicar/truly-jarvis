@@ -525,6 +525,7 @@ def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
         cache[_current_turn_tid(state)] = {
             "tier": ctier,
             "label": tier_label(ctier, cev),
+            "evidence": cev,  # #121 P3: 裁决层 script_aware 读目标脚本（T3）
         }
     tiers = state.get(PROXY_TIERS_KEY)
     policy = tiers.get(ctier) if isinstance(tiers, dict) else None
