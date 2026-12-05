@@ -44,6 +44,7 @@ _HELP_COMMANDS = """\
   /skills       列出可用 skills（manual 需 /use 手动触发）
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
+  /model [名称] [档位]  运行中切模型（无参列候选；live 切换优先、必要时整 agent 重建回落）
   /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话、重启即关）
   /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
   /goal <objective>|status|pause|resume|clear|edit  持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久、终态自动关旧建新）
@@ -2024,6 +2025,7 @@ def dispatch_command(  # noqa: C901
     permission_state: dict | None = None,
     goal_confirm: GoalChangeConfirm | None = None,
     rich: bool = False,
+    agent_box: list | None = None,
 ):
     """处理会话命令，返回 (结果文本, 新 thread_id, replay_checkpoint_id)。
 
@@ -2107,6 +2109,24 @@ def dispatch_command(  # noqa: C901
         from src.config import load_config
 
         return dream.run_dream(agent, load_config()), None, None
+    if cmd == "/model":
+        # #111: 运行中切模型（live 优先、重建回落）；重建时经 agent_box 换引用
+        from src import model_switch
+        from src.config import load_config
+
+        try:
+            cfg = load_config()
+        except Exception as exc:  # noqa: BLE001
+            return f"读取配置失败: {exc}", None, None
+        text, new_agent = model_switch.model_command(
+            agent,
+            cfg,
+            command,
+            rebuild_ctx=getattr(agent, "_jarvis_rebuild_ctx", None),
+        )
+        if new_agent is not None and agent_box is not None:
+            agent_box[0] = new_agent
+        return text, None, None
     if cmd == "/yolo":
         return yolo_command_text(permission_state, thread_id, command), None, None
     if cmd == "/proxy":

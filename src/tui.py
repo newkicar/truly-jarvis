@@ -1452,6 +1452,7 @@ class JarvisApp(App):
         super().__init__()
         self.config = config
         self.agent = agent
+        self._agent_box = [agent]  # #111: /model 重建回落在此换引用
         self.permission_state = permission_state
         self.sched = sched
         self.thread_id = thread_id
@@ -1551,6 +1552,12 @@ class JarvisApp(App):
 
         if proxy_active(self.permission_state, self.thread_id):
             parts.append("[PROXY]")
+        # #111: 模型徽章（/model live 切换 / 重建后随 _update_sub_title 联动刷新）
+        from src import model_switch
+
+        _mid = model_switch.current_model_id(self.agent)
+        if _mid:
+            parts.append(f"[model:{_mid}]")
         # #goal 05: 目标徽章（四态全显示；中文标签与命令文案同源 goals.GOAL_STATUS_CN；
         # 终态也显示，/goal 完成后徽章可查）
         g = goals.goal_status(thread_id=self.thread_id)
@@ -2039,7 +2046,7 @@ class JarvisApp(App):
         is_slash_cmd = text.startswith("/") and not commands.is_virtual_path_reference(text, vpmapping)
         turn_message = (
             (not is_slash_cmd)
-            or text.split()[0] in ("/replay", "/undo", "/use", "/compact", "/dream")
+            or text.split()[0] in ("/replay", "/undo", "/use", "/compact", "/dream", "/model")
         )
         if turn_message and tid in self._turn_gate_threads:
             n = self._queue.push(tid, text)
@@ -2114,8 +2121,8 @@ class JarvisApp(App):
                     partial(self._stream_agent, user_input=msg)
                 )
                 return
-            if parts[0] in ("/compact", "/dream"):
-                # tui-ux15: /compact、/dream 门控（模型调用可阻塞；完成后释放回合门）
+            if parts[0] in ("/compact", "/dream", "/model"):
+                # tui-ux15/#111: /compact、/dream、/model 门控（模型调用可阻塞；完成后释放回合门）
                 log.write(system_message_markup(f"正在执行 {parts[0]}…"))
                 self._show_spinner()
                 self._turn_gate_threads.add(self.thread_id)
@@ -2191,17 +2198,24 @@ class JarvisApp(App):
             self.call_from_thread(self._goal_kick, kick)
 
     def _gate_command_worker(self, text: str) -> None:
-        """tui-ux15: /compact、/dream 门控 worker（模型调用可阻塞，完成后释放回合门）。"""
+        """tui-ux15/#111: /compact、/dream、/model 门控 worker（模型调用可阻塞，完成后释放回合门）。"""
+        agent_box = self._agent_box
         try:
             result, new_thread, _replay_cid = commands.dispatch_command(
                 self.agent, self.thread_id, text, self.sched,
                 permission_state=self.permission_state,
+                agent_box=agent_box,
             )
         except Exception as exc:  # noqa: BLE001
             result, new_thread = f"命令失败: {exc}", None
+        # #111: /model 重建回落后让 self.agent 指向 box 内新 agent
+        #（worker 线程写；UI 读发生在门释放后）
+        if agent_box[0] is not self.agent:
+            self.agent = agent_box[0]
         self.call_from_thread(
             self._apply_command_result, result, new_thread, self._yolo_notify_text(text)
         )
+        self.call_from_thread(self._update_sub_title)  # #111: 模型徽章刷新
         self.call_from_thread(self._release_turn_gate, self.thread_id)
 
     def _run_doctor_worker(self, text: str) -> None:
