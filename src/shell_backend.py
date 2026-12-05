@@ -16,6 +16,11 @@ text=True 无 errors 参数，父进程开 UTF-8 模式时 GBK 控制台输出�
 5. 进程树跟踪（gui15 条目7）：execute 改 Popen + _ACTIVE_PROCS 注册表；
    cancel/Esc 调 kill_active() 立即停掉整个进程树（Windows taskkill /T /F、POSIX killpg），
    对应 execute 返回 <killed> 结果 exit 130（独特标记，不再「等当前步骤跑完才停」）。
+6. 软沙箱钩子（#121 P4a，src/soft_sandbox.py）：构造时可注入 SoftSandbox 实例；
+   execute 执行前调 before_execute（预判越界路径片段，纯读零成本短路），执行后调
+   after_execute（git porcelain 差 + 越界片段磁盘态对比），检出越界写疑似时仅往
+   输出尾部追加 [soft-sandbox] 提示块并记 proxy ledger——不阻断、不改 exit_code
+   （workspace-write 语义的「标记而非拦截」）。
 """
 from __future__ import annotations
 
@@ -26,10 +31,13 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deepagents.backends.local_shell import DEFAULT_EXECUTE_TIMEOUT, LocalShellBackend
 from deepagents.backends.protocol import ExecuteResponse
+
+if TYPE_CHECKING:
+    from src.soft_sandbox import SoftSandbox
 
 
 def _console_encoding() -> str | None:
@@ -143,6 +151,7 @@ class InheritedEnvShellBackend(LocalShellBackend):
         env: dict[str, str] | None = None,
         virtual_prefixes: tuple[str, ...] = (),
         prefix_map: dict[str, str] | None = None,
+        soft_sandbox: SoftSandbox | None = None,
     ) -> None:
         super().__init__(
             root_dir=root_dir,
@@ -159,6 +168,8 @@ class InheritedEnvShellBackend(LocalShellBackend):
         # (?![\w]) 兼容无尾斜杠形式（dir /workspace、cd "/vault"）。
         alt = "|".join(re.escape(p) for p in self._virtual_prefixes) or r"(?!)"
         self._virtual_path_re = re.compile(rf"(?<![:\w])/(?:{alt})(?![\w])", re.IGNORECASE)
+        # #121 P4a：软沙箱（越界写标记而非拦截）；None = 未启用（零开销）。
+        self.soft_sandbox = soft_sandbox
 
     def _resolve_path(self, key: str) -> Path:
         """覆写 virtual_mode=False 的路径解析（规则见 resolve_virtual_mode_false_path）。
@@ -230,6 +241,13 @@ class InheritedEnvShellBackend(LocalShellBackend):
         if effective_timeout <= 0:
             msg = f"timeout must be positive, got {effective_timeout}"
             raise ValueError(msg)
+
+        # #121 P4a：执行前软沙箱预判（T0 纯读返回 None 零成本；不碰 git）。
+        sandbox_pre = (
+            self.soft_sandbox.before_execute(command)
+            if self.soft_sandbox is not None
+            else None
+        )
 
         try:
             proc = subprocess.Popen(  # noqa: S603
@@ -307,6 +325,12 @@ class InheritedEnvShellBackend(LocalShellBackend):
 
         if holder.proc.returncode != 0:
             output = f"{output.rstrip()}\n\nExit code: {holder.proc.returncode}"
+
+        # #121 P4a：执行后软沙箱检出（仅提示 + ledger；124/130/Popen 失败早退路径不检）。
+        if self.soft_sandbox is not None:
+            advisory = self.soft_sandbox.after_execute(command, sandbox_pre)
+            if advisory:
+                output = output + advisory
 
         return ExecuteResponse(
             output=output,
