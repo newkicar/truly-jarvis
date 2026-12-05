@@ -44,10 +44,20 @@ def _msg_text(m: Any) -> str:
     return str(c)
 
 
-def thread_record(agent: Any, thread_id: str, max_messages: int = 500) -> list[Record]:
-    """检查点消息 → 展示记录序列（user/AI 文本 + 工具行，tool_call_id 配对）。"""
+def thread_record(
+    agent: Any, thread_id: str, max_messages: int = 500, skip_first: int = 0
+) -> list[Record]:
+    """检查点消息 → 展示记录序列（user/AI 文本 + 工具行，tool_call_id 配对）。
+
+    #118 skip_first：侧边会话切掉 boundary SystemMessage + 继承的主线历史
+    （1 + inherited_message_count），侧屏只显示本会话自己的新消息；
+    切片在 max_messages 尾部窗口之前做（SystemMessage 本不产记录，继承
+    主线历史则不应上侧屏）。
+    """
     state = agent.get_state(commands.thread_config(thread_id))
     messages = ((state.values or {}).get("messages")) or [] if state else []
+    if skip_first:
+        messages = messages[skip_first:]
     if max_messages is not None and len(messages) > max_messages:
         messages = messages[-max_messages:]
     return _records_from_messages(messages)

@@ -42,6 +42,10 @@ from src.gui.workspace_controller import StaticWorkspace
 _PROJ_ROLE = Qt.ItemDataRole.UserRole + 100
 _TID_ROLE = Qt.ItemDataRole.UserRole + 101
 
+# #118 侧边开侧占位（精确串匹配才清：side_open_finished 完成信号回调里逐槽比对，
+# 被 switch_session note / notify 覆盖过的槽不清）
+SIDE_OPEN_PENDING = "开侧边会话（后台处理中…）"
+
 # Issue #70：非锁敏感命令族 → 无锁即时路径（presenter.run_command_now，不等 per-tid 回合锁）
 # 只读档：/skills /history /snapshots /sessions /diff /usage —— 配置/checkpoint 快照读，输出不随延迟漂移
 # 内存开关档：/yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
@@ -562,7 +566,8 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 — 展示增强，失败只回落 live
             base = []
         try:
-            live = replay.thread_record(agent, tid)
+            # #118：侧边会话切掉 boundary + 继承主线历史（fork_meta inherited_message_count）
+            live = replay.thread_record(agent, tid, skip_first=self._side_skip_first(agent, tid))
         except Exception:  # noqa: BLE001 — live 取失败回落仅 baseline
             live = []
         return list(base) + list(live)
@@ -1653,10 +1658,35 @@ class MainWindow(QMainWindow):
         if was_active:
             self._switch_to(self.presenter.new_session_id())
 
-    # ---- 侧边会话（side-chat 工单 03；#94：开 = 后台 worker）
+    # ---- 侧边会话（side-chat 工单 03；#94：开 = 后台 worker；#118：完成信号清占位）
     def _open_side_session(self, tid: str) -> None:
-        self._slot_set_persistent("side", "开侧边会话（后台处理中…）")
+        self._slot_set_persistent("side", SIDE_OPEN_PENDING)
         self.presenter.submit_side_open(tid)
+
+    def _on_side_open_done(self, source_tid: str) -> None:
+        """#118：开侧 worker 完成（成功/拒绝/异常 finally 均发 side_open_finished）→
+        清「开侧边会话（后台处理中…）」占位。
+
+        精确串匹配才清：成功路径侧槽已被 switch_session 的 note 覆盖、
+        主槽拒绝文案走 notify oneshot 层，被覆盖的槽不清（不破坏既有提示）。"""
+        pers = getattr(self, "_slot_persistent", None)
+        if pers is None:
+            return
+        for s_ in ("main", "side"):
+            if pers.get(s_) == SIDE_OPEN_PENDING:
+                self._slot_set_persistent(s_, "")
+
+    def _side_skip_first(self, agent, tid: str) -> int:
+        """#118 侧边会话展示切片量：1（boundary SystemMessage）+ fork_meta
+        inherited_message_count（继承主线轮数）；非 side tid / 无 meta / 异常 → 0。"""
+        try:
+            cp = getattr(agent, "checkpointer", None)
+            meta = cp.fork_meta(tid) if cp is not None and hasattr(cp, "fork_meta") else None
+            if not meta:
+                return 0
+            return 1 + int(meta.get("inherited_message_count") or 0)
+        except Exception:  # noqa: BLE001 — 展示增强，失败回落全量显示
+            return 0
 
     def _delete_side_session(self, tid: str) -> None:
         from PySide6.QtWidgets import QMessageBox
@@ -1863,7 +1893,7 @@ class MainWindow(QMainWindow):
                 return True
             # /side：从主槽 tid 开侧边会话
             mtid = self._slot_tid('main') or tid
-            self._slot_set_persistent(slot, "开侧边会话（后台处理中…）")
+            self._slot_set_persistent(slot, SIDE_OPEN_PENDING)
             self.presenter.submit_side_open(mtid)
             return True
         self._execute_slash(payload, tid=tid)  # gui-ux22 工单 03：按槽 tid（缺省回落 active_tid）
@@ -2014,6 +2044,7 @@ class MainWindow(QMainWindow):
         b.task_done.connect(self._on_task_done)
         b.queued_flush.connect(self._on_queued_flush)
         b.sync_modes.connect(self._on_sync_modes)
+        b.side_open_finished.connect(self._on_side_open_done)
 
     def _on_create_card(self, tid: str, payload, card_id: str) -> None:
         if not self._tid_owned(tid):  # #43：外部项目卡片事件不得冷建当前视图 pane（卡片送达属 #41）

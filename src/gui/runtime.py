@@ -691,7 +691,9 @@ class GuiPresenter:
                 b.refresh_sessions.emit()
 
     # ---- 侧边会话（#94：/side 提交后台 worker，UI 不阻塞 P6；7 步流程；
-    #      #107② 去 gate 快拒：回合运行中也可开，由 _get_lock(tid) 串行化）
+    #      #107② 去 gate 快拒：回合运行中也可开；
+    #      #118 无锁开侧：每 thread 独立 .db 路由，open_side 对源线程 DB 只读
+    #      （get_state/get_state_history），side tid 为新线程走自己的写路由——不抢源线程回合锁）
     def submit_side_open(self, tid: str) -> None:
         th = Thread(
             target=self._side_open_worker,
@@ -704,21 +706,22 @@ class GuiPresenter:
     def _side_open_worker(self, tid: str) -> None:
         rt = self.runtime
         b = self.bridge
-        with self._get_lock(tid):
-            try:
-                text, new_tid = commands.open_side(rt.agent, tid, rt.permission_state)
-                if new_tid:
-                    title = (self.session_registry.get(tid) or {}).get("title", "").strip()
-                    if not title:
-                        title = commands.session_label(rt.agent, tid)
-                    self.session_registry.rename(new_tid, f"{title}-side", ai_generated=False)
-                    b.switch_session.emit(new_tid, text)  # → _on_switch_session → _switch_to（右槽自动展开）
-                else:
-                    b.notify.emit(text, tid)
-            except Exception as exc:  # noqa: BLE001
-                b.notify.emit(f"开侧边会话失败: {exc}", tid)
-            finally:
-                b.refresh_sessions.emit()
+        try:
+            text, new_tid = commands.open_side(rt.agent, tid, rt.permission_state)
+            if new_tid:
+                title = (self.session_registry.get(tid) or {}).get("title", "").strip()
+                if not title:
+                    title = commands.session_label(rt.agent, tid)
+                self.session_registry.rename(new_tid, f"{title}-side", ai_generated=False)
+                b.switch_session.emit(new_tid, text)  # → _on_switch_session → _switch_to（右槽自动展开）
+            else:
+                b.notify.emit(text, tid)
+        except Exception as exc:  # noqa: BLE001
+            b.notify.emit(f"开侧边会话失败: {exc}", tid)
+        finally:
+            # #118：拒绝/异常也发完成信号 → 主线程清「开侧边会话（后台处理中…）」占位（精确串匹配才清）
+            b.refresh_sessions.emit()
+            b.side_open_finished.emit(tid)
 
     # ---- 命令 worker（undo/compact/snapshot 等消息层操作，ticket 08/09）
     def run_command(self, fn: Callable[[], str], tid: str) -> None:
