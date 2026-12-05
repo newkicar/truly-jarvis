@@ -43,14 +43,14 @@ _PROJ_ROLE = Qt.ItemDataRole.UserRole + 100
 _TID_ROLE = Qt.ItemDataRole.UserRole + 101
 
 # Issue #70：非锁敏感命令族 → 无锁即时路径（presenter.run_command_now，不等 per-tid 回合锁）
-# 只读档：/skills /history /snapshots /sessions —— 配置/checkpoint 快照读，输出不随延迟漂移
+# 只读档：/skills /history /snapshots /sessions /diff /usage —— 配置/checkpoint 快照读，输出不随延迟漂移
 # 内存开关档：/yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
 # 与回合边界无关；_run 内既有 b.sync_modes.emit() 使徽标即时刷新
 # 锁敏感命令（/undo /fork /replay /rollback /delete-session /compact /side /dream …）
 # 不在表内 → 继续 run_command 等回合锁（checkpoint/消息层改写与回合并发会产生不一致）
 IMMEDIATE_SLASH = frozenset({
-    "/skills", "/history", "/snapshots", "/sessions",
-    "/yolo", "/proxy",
+    "/skills", "/history", "/snapshots", "/sessions", "/diff",
+    "/yolo", "/proxy", "/usage",
 })
 
 
@@ -173,6 +173,8 @@ class MainWindow(QMainWindow):
         tt_snapshot.triggered.connect(self._on_snapshot)
         tt_snapshots = tt.addAction("快照列表")
         tt_snapshots.triggered.connect(self._on_snapshots_list)
+        tt_diff = tt.addAction("变更审查（/diff）")
+        tt_diff.triggered.connect(self._on_diff_review)
         tt_replay = tt.addAction("回放点…（回放 / 开分支 / 压缩）")
         tt_replay.triggered.connect(self._on_time_travel_dialog)
         self._tt_menu = tt
@@ -599,6 +601,9 @@ class MainWindow(QMainWindow):
 
     def _on_snapshots_list(self) -> None:
         self._show_text("文件快照", commands.list_snapshots())
+
+    def _on_diff_review(self) -> None:
+        self._show_text("变更审查", commands.diff_review())
 
     # ---- 工单 10：命令菜单 / 补全 / 主题 / MCP / 定时任务
     def _build_command_menu(self, menu) -> None:

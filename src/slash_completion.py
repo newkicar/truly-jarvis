@@ -29,10 +29,12 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/undo", "/undo", "撤回最近 1 条用户消息（多轮反复调用）"),
     SlashCommand("/snapshot", "/snapshot", "记录项目 git 文件快照"),
     SlashCommand("/snapshots", "/snapshots", "列出 git 文件快照"),
+    SlashCommand("/diff", "/diff [file]", "对比最近 /snapshot 基线的文件变更（无参=清单，带文件=单文件 diff）"),
     SlashCommand("/rollback", "/rollback <id>", "回退项目文件并还原 Inbox"),
     SlashCommand("/reload-schedules", "/reload-schedules", "热重载定时任务配置"),
     SlashCommand("/use", "/use <skill> [说明]", "手动注入指定 skill（名称模糊补全）"),
     SlashCommand("/yolo", "/yolo on | off", "YOLO 模式开关（仅当前会话）"),
+    SlashCommand("/model", "/model [名称] [档位]", "运行中切模型：无参列候选（jarvis.json models 段），档位 low/medium/high"),
     SlashCommand("/proxy", "/proxy on | off", "替我审批开关（只读/安全 ⚡ 静默放行、危险 ⛔ 自动拦截、中性 [代批] 审批；仅当前会话）"),
     SlashCommand("/proxy-log", "/proxy-log [n]", "代批查账（最近 n 条 S/D/N 代批决策；线程隔离、默认 20 上限 200）"),
     SlashCommand("/goal", "/goal <objective> | status | pause | resume | clear | edit", "持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久；预算 0=不限）"),
@@ -41,6 +43,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/dream", "/dream", "梦境沉淀：回顾近期会话，蒸馏可复用知识到 梦境知识库（默认全局 ~/.jarvis/memory/dream/）"),
     SlashCommand("/init", "/init", "生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）"),
     SlashCommand("/profiles", "/profiles [id] [--validate]", "诊断 Agent Profile（列/校验/记忆/skill/权限）"),
+    SlashCommand("/usage", "/usage", "查看上下文占用与会话 token/成本"),
 
 )
 

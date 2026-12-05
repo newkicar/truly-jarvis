@@ -145,6 +145,8 @@ class Config:
     notifications: dict = field(default_factory=dict)
     # dotdir: LLM 模型上下文上限（token）；>0 时 deepagents 自带压缩按 fraction 触发（0.85/0.10），0=不启用
     context_limit: int = 0
+    # #109: /usage 成本行——pricing（per-model 或 flat {"input","output"} 每 1M token 价）；空 = 不显示成本行
+    pricing: dict = field(default_factory=dict)
     # dotdir keep-first: 压缩时开头逐字保留进 summary 的消息条数（0 = 不钉头，纯上游行为）；默认 0
     keep_first_messages: int = 0
     # goal: /goal 自动续跑预算（回合数）；jarvis.json goals.max_turns，缺省 200（0=不限）
@@ -164,6 +166,8 @@ class Config:
     # 主代理回合捕获 context_overflow 时自动 /compact 并重放用户输入；缺省开、单回合至多 1 次（0=关闭）
     execution_auto_compact_on_overflow: bool = True
     execution_auto_compact_max_attempts: int = 1
+    # #111: /model 模型候选表（jarvis.json models 段；条目 {name, reasoning?}；缺省空 = 现状零变化）
+    models: list = field(default_factory=list)
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -456,6 +460,30 @@ def load_config(  # noqa: C901
         logging.warning("share_agent_skills 非布尔，回落默认 True: %r", share_agent_skills)
         share_agent_skills = True
 
+    # #111: /model 模型候选（jarvis.json models 段；条目 str 或 {"name":..., "reasoning":...}；
+    # 归一为 {name, reasoning|None}，坏条目丢弃并告警；缺省空列表 = 现状零变化）
+    models_raw = data.get("models", [])
+    if not isinstance(models_raw, list):
+        logging.warning("models 段非列表，忽略: %r", models_raw)
+        models_raw = []
+    models: list = []
+    for _i, _entry in enumerate(models_raw):
+        if isinstance(_entry, str):
+            _name = _entry.strip()
+            if _name:
+                models.append({"name": _name})
+        elif isinstance(_entry, dict):
+            _name = str(_entry.get("name") or "").strip()
+            if not _name:
+                logging.warning("models[%d] 缺非空 name，跳过: %r", _i, _entry)
+                continue
+            _reasoning = _entry.get("reasoning")
+            models.append(
+                {"name": _name, "reasoning": _reasoning.strip() if isinstance(_reasoning, str) and _reasoning.strip() else None}
+            )
+        else:
+            logging.warning("models[%d] 非 str/dict，跳过: %r", _i, _entry)
+
     # #18: 裁决层配置（proxy.review 段；缺失/非 dict 一律补齐缺省，纯 expand）
     proxy_cfg = data.get("proxy")
     if not isinstance(proxy_cfg, dict):
@@ -464,6 +492,9 @@ def load_config(  # noqa: C901
     # #52: 三档判定用户规则（proxy.safe_rules / proxy.danger_rules，原样透传；缺键 = None = 仅内置表）
     proxy_safe_rules = proxy_cfg.get("safe_rules")
     proxy_danger_rules = proxy_cfg.get("danger_rules")
+    pricing_cfg = data.get("pricing")
+    if not isinstance(pricing_cfg, dict):
+        pricing_cfg = {}
 
     cfg = Config(
         project_root=root,
@@ -498,6 +529,8 @@ def load_config(  # noqa: C901
         proxy_danger_rules=proxy_danger_rules,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
         execution_auto_compact_max_attempts=auto_compact_max_attempts,
+        pricing=pricing_cfg,
+        models=models,
     )
     ensure_user_home()
     set_runtime_project_root(cfg.project_root)

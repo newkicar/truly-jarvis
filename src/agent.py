@@ -28,6 +28,7 @@ try:
 except ImportError:  # 便携版剥离 JS 代码解释器（Nuitka 主动排除时 stub 抛 ImportError，非 ModuleNotFoundError）
     CodeInterpreterMiddleware = None
 
+from src import model_switch
 from src.config import Config, load_config
 from src.config_agents import build_config_subagents
 from src.deprecated_paths import DeprecatedPathMiddleware
@@ -687,6 +688,16 @@ def build_agent(  # noqa: C901
     setattr(compiled, "_jarvis_model", model)
     setattr(compiled, "_jarvis_profile_snapshot", profile_spec.snapshot if profile_spec is not None else None)
     setattr(compiled, "_jarvis_middlewares", middleware)
+    # #111: /model 重建回落上下文（引用共享；live 切换不需要，重建路径用）
+    setattr(compiled, "_jarvis_rebuild_ctx", model_switch.RebuildContext(
+        config,
+        checkpointer=checkpointer,
+        store=store,
+        permission_state=permission_state,
+        mcp_tools=mcp_tools,
+        jump_in_registry=jump_in_registry,
+        profile_spec=profile_spec,
+    ))
     return compiled
 
 def create_jarvis(

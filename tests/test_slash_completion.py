@@ -68,3 +68,10 @@ def test_approve_for_me_removed():
     assert "/proxy" in names
     assert "/approve-for-me" not in [c.name for c in filter_commands(query="approv")]
     assert "/proxy" in [c.name for c in filter_commands(query="prox")]
+
+
+def test_usage_entry():
+    from src.slash_completion import SLASH_COMMANDS, filter_commands
+
+    assert "/usage" in [c.name for c in SLASH_COMMANDS]
+    assert "/usage" in [c.name for c in filter_commands(query="usag")]

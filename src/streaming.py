@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from src import commands, resilience
+from src import commands, resilience, usage
 
 REJECT_MESSAGE = "用户拒绝了该操作，请更换方案或询问用户。不要重试相同调用。"
 
@@ -414,6 +414,7 @@ def consume_stream_events(  # noqa: C901
     on_cancelled: Callable[[], None] | None = None,
     control: Any = None,
     usage_acc: dict | None = None,
+    usage_recorder: Callable[[dict, str | None], None] | None = None,
 ) -> int:
     """消费 stream_events interleave 循环，返回 message delta 计数。
 
@@ -502,15 +503,24 @@ def consume_stream_events(  # noqa: C901
                     callbacks["on_reasoning_end"](reasoning)
             if segment and callbacks.get("on_message_end"):
                 callbacks["on_message_end"]("".join(segment))
-            if usage_acc is not None:
+            if usage_acc is not None or usage_recorder is not None:
                 um = getattr(item, "usage_metadata", None)
                 if not isinstance(um, dict):
                     um = getattr(getattr(item, "output", None), "usage_metadata", None)
                 if isinstance(um, dict):
-                    delta = _usage_delta(um)
-                    if delta > 0:
-                        usage_acc["delta_tokens"] += delta
-                        usage_acc["llm_calls"] += 1
+                    if usage_acc is not None:
+                        delta = _usage_delta(um)
+                        if delta > 0:
+                            usage_acc["delta_tokens"] += delta
+                            usage_acc["llm_calls"] += 1
+                    if usage_recorder is not None:
+                        rm = getattr(item, "response_metadata", None)
+                        label = None
+                        if isinstance(rm, dict):
+                            label = rm.get("model_name") or rm.get("model")
+                            if not isinstance(label, str):
+                                label = None
+                        usage_recorder(um, label)
     return consumed
 
 
@@ -564,6 +574,7 @@ def run_agent_turn(  # noqa: C901
     # #32: 上下文超限反应层——捕获 context_overflow 自动 /compact 并重放用户输入
     auto_compact_on_overflow: bool = True,
     auto_compact_max_attempts: int = 1,
+    usage_model_label: str | None = None,
 ) -> TurnOutcome:
     """跑一轮对话或 checkpoint 重跑（含 HITL resume 循环）。返回 TurnOutcome（ok=True 正常结束，False=放弃/取消）。
 
@@ -599,6 +610,9 @@ def run_agent_turn(  # noqa: C901
     _outer_tool_call = callbacks.get("on_tool_call")
     _tool_call_count = {"n": 0}
     _usage = {"delta_tokens": 0, "llm_calls": 0}
+
+    def _usage_record(um, label):
+        usage.record(thread_id, label or usage_model_label, um)
 
     def _counting_tool_call(*_args, **_kwargs) -> None:
         _tool_call_count["n"] += 1
@@ -797,6 +811,7 @@ def run_agent_turn(  # noqa: C901
                 on_cancelled=on_cancelled,
                 control=control,
                 usage_acc=_usage,
+                usage_recorder=_usage_record,
             )
         finally:
             stop.set()
