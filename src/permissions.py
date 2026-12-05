@@ -78,6 +78,14 @@ PROXY_LEDGER_KEY = "proxy_ledger"
 PROXY_TURN_COUNT_KEY = "proxy_turn_count"
 PROXY_LEDGER_CAP = 500
 
+# #121 P2: execution-trust tiering (proxy.tiers) + classify cache, pure memory:
+# state[PROXY_TIERS_KEY] = resolved tier policy dict (defaults T1-T3 review /
+# T4 deny; T0 has no key - readonly, no policy); state[PROXY_CLASSIFY_KEY] =
+# tid -> {"tier": T0..T4, "label": tier_label(...)} written by the _proxy_action
+# N branch (P4b-gated allow aside, P2 only honors "deny" at the gate).
+PROXY_TIERS_KEY = "proxy_tiers"
+PROXY_CLASSIFY_KEY = "proxy_classify"
+
 # /side 侧边会话（side-chat，2026-11-16）：线程级 side 标记。
 # state["side_threads"] = 当前所有 side thread_id 集合；
 # state["side_parents"] = side tid -> 主线 parent tid 映射。
@@ -499,6 +507,29 @@ def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
         return "allow"
     if tier == TIER_D:
         return "deny"
+    # #121 P2: N branch -> execution-trust tiering. classify_execution is
+    # pure-stdlib, fail-closed to N; T4 preempts policy; only "deny" is
+    # honored at the gate (P4b-gated allow stays review/ask).
+    from src.exec_tiers import (
+        TIER_N as _TIER_N_FAIL,
+    )
+    from src.exec_tiers import (
+        TIER_T4,
+        classify_execution,
+        tier_label,
+    )
+
+    ctier, cev = classify_execution(value, state.get("project_root"))
+    if ctier != _TIER_N_FAIL:
+        cache = state.setdefault(PROXY_CLASSIFY_KEY, {})
+        cache[_current_turn_tid(state)] = {
+            "tier": ctier,
+            "label": tier_label(ctier, cev),
+        }
+    tiers = state.get(PROXY_TIERS_KEY)
+    policy = tiers.get(ctier) if isinstance(tiers, dict) else None
+    if ctier == TIER_T4 or policy == "deny":
+        return "deny"
     return None
 
 
@@ -633,6 +664,7 @@ def build_permission_interrupts(
     proxy_review_model: object = None,
     proxy_safe_rules: object = None,
     proxy_danger_rules: object = None,
+    proxy_tiers: object = None,
 ) -> tuple[dict, dict]:
     """把 javis.json 的 permissions 配置转成 deepagents 的 interrupt_on。
 
@@ -670,6 +702,8 @@ def build_permission_interrupts(
         PROXY_SAFE_RULES_KEY: proxy_safe_rules,
         PROXY_DANGER_RULES_KEY: proxy_danger_rules,
         PROXY_S_EVENTS_KEY: {},
+        PROXY_TIERS_KEY: proxy_tiers if isinstance(proxy_tiers, dict) else {},
+        PROXY_CLASSIFY_KEY: {},
         PROXY_LEDGER_KEY: {},
         PROXY_TURN_COUNT_KEY: {},
     }
@@ -693,6 +727,8 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(PROXY_DANGER_RULES_KEY, None)
     state.setdefault(PROXY_S_EVENTS_KEY, {})
     state.setdefault(PROXY_LEDGER_KEY, {})
+    state.setdefault(PROXY_TIERS_KEY, {})
+    state.setdefault(PROXY_CLASSIFY_KEY, {})
     state.setdefault(PROXY_TURN_COUNT_KEY, {})
     return _build_interrupt_on(state)
 
@@ -729,6 +765,7 @@ def build_permission_interrupts_extended(
     proxy_review_model: object = None,
     proxy_safe_rules: object = None,
     proxy_danger_rules: object = None,
+    proxy_tiers: object = None,
 ) -> tuple[dict, dict]:
     """ticket 05: extend gated rules to profile-scoped tools (fail-closed ask).
 
@@ -743,6 +780,7 @@ def build_permission_interrupts_extended(
         proxy_review_model=proxy_review_model,
         proxy_safe_rules=proxy_safe_rules,
         proxy_danger_rules=proxy_danger_rules,
+        proxy_tiers=proxy_tiers,
     )
     extra = tuple(dict.fromkeys(extra_tools))
     pool = permissions or {}
@@ -799,6 +837,14 @@ def inject_proxy_rules(
     state.setdefault(PROXY_S_EVENTS_KEY, {})
     state.setdefault(PROXY_LEDGER_KEY, {})
     state.setdefault(PROXY_TURN_COUNT_KEY, {})
+
+
+def inject_proxy_tiers(state: dict | None, tiers: object = None) -> None:
+    """#121 P2: inject execution-trust tier policy into shared permission state."""
+    if state is None:
+        return
+    state[PROXY_TIERS_KEY] = tiers if isinstance(tiers, dict) else {}
+    state.setdefault(PROXY_CLASSIFY_KEY, {})
 
 
 def merge_permissions_deny_wins(

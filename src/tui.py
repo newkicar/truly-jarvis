@@ -1538,7 +1538,6 @@ class JarvisApp(App):
             )
 
     def _update_sub_title(self) -> None:
-        from src.permissions import yolo_active
         from src.plan_mode import effective_mode
 
         parts = [self.thread_id]
@@ -1553,35 +1552,31 @@ class JarvisApp(App):
                 parts.append(f"sched:{n}")
             except Exception:
                 pass
-        if yolo_active(self.permission_state, self.thread_id):
-            parts.append("[YOLO]")
-        # #52/#54: [PROXY] 徽章（/proxy on/off 与 /sessions 切换均经本方法联动刷新）
-        from src.permissions import proxy_active
-
-        if proxy_active(self.permission_state, self.thread_id):
-            parts.append("[PROXY]")
-        # #111: 模型徽章（/model live 切换 / 重建后随 _update_sub_title 联动刷新）
-        from src import model_switch
-
-        _mid = model_switch.current_model_id(self.agent)
-        if _mid:
-            parts.append(f"[model:{_mid}]")
-        # #goal 05: 目标徽章（四态全显示；中文标签与命令文案同源 goals.GOAL_STATUS_CN；
-        # 终态也显示，/goal 完成后徽章可查）
-        self._append_goal_badge(parts)
-        # tui-ux22 01：pane 寻址纯 helper 路由（显示零变化：条件 ⇔ side_active(thread_id)）
-        layout = resolve_panes(self.permission_state, self.thread_id)
-        # #50: gate 换 side_tid 判据——主 pane 恒绑主线 tid（on_side 修复后恒 False），
-        # 「主线有 side 开着」仍须亮 [SIDE] 段（与 _side_pane_active 同源判据）
-        if layout.side_tid is not None:
-            parts.append(f"[SIDE]→{(layout.side_parent or '?')[:8]}")
-        # #109: ctx 占用徽章（context_limit>0 且有数据才显示；查询异常静默）
-        badge = self._ctx_badge()
-        if badge:
-            parts.append(badge)
+        parts.extend(self._status_badges())
         self.sub_title = "  ".join(parts)
         self._refresh_yolo_badge()
         self._refresh_side_badge()
+
+    def _status_badges(self) -> list:
+        from src import model_switch
+        from src.permissions import proxy_active, yolo_active
+
+        badges: list = []
+        if yolo_active(self.permission_state, self.thread_id):
+            badges.append("[YOLO]")
+        if proxy_active(self.permission_state, self.thread_id):
+            badges.append("[PROXY]")
+        _mid = model_switch.current_model_id(self.agent)
+        if _mid:
+            badges.append(f"[model:{_mid}]")
+        self._append_goal_badge(badges)
+        layout = resolve_panes(self.permission_state, self.thread_id)
+        if layout.side_tid is not None:
+            badges.append("[SIDE]=" + (layout.side_parent or '?')[:8])
+        badge = self._ctx_badge()
+        if badge:
+            badges.append(badge)
+        return badges
 
     def _ctx_badge(self) -> str | None:
         """#109: ctx 占用徽章；仅 context_limit>0 且有数据时返回文案（查询异常静默）。"""

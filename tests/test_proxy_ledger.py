@@ -490,7 +490,7 @@ def test_proxy_log_text_evidence_annotation():
     P.proxy_record_event(state, "tl", TIER_D, "npm install -g x", "npm install -g", "已拦截", evidence="npm install -g")
     P.proxy_record_event(state, "tl", TIER_S, "git status", "git status", "已放行")
     plain = cmd.proxy_log_text(state, "tl", "/proxy-log")
-    entry_lines = [l for l in plain.split("\n") if l.startswith("#")]
+    entry_lines = [line for line in plain.split("\n") if line.startswith("#")]
     assert len(entry_lines) == 2
     assert "〔npm install -g〕" in entry_lines[0]
     assert "〔" not in entry_lines[1]

@@ -1083,3 +1083,161 @@ def test_yolo_verdict_follows_turn_tid():
         assert _action_for_args(state, "execute", {"command": "x"}) == "allow"
         state["thread_id"] = "t-z"
         assert _action_for_args(state, "execute", {"command": "x"}) == "ask"
+
+
+# ---------------------------------------------------------------------------
+# #121 P2: proxy tier gate (_proxy_action N-branch) tests.
+# In-memory only; imports kept local so the module import block stays intact.
+# ---------------------------------------------------------------------------
+
+
+def _proxy_state(tiers=None):
+    _io, state = build_permission_interrupts({})
+    state["thread_id"] = "pt"
+    state["project_root"] = "C:\\proj"
+    from src.permissions import inject_proxy_tiers
+    inject_proxy_tiers(state, tiers)
+    proxy_on(state, "pt")
+    return state
+
+
+def test_proxy_gate_danger_denied_by_default():
+    # D-table verdicts deny even under the default tier policy.
+    state = _proxy_state()
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": "taskkill /im a.exe"}
+        ) == "deny"
+    from src.permissions import PROXY_CLASSIFY_KEY
+    assert state[PROXY_CLASSIFY_KEY] == {}
+
+
+def test_proxy_gate_devloop_stays_ask_and_caches():
+    # Default tiers: only "deny" policy is honored at the gate, so T1 stays
+    # ask; the classify result is cached for the ledger (P2 evidence).
+    state = _proxy_state()
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": "pytest"}
+        ) == "ask"
+    from src.permissions import PROXY_CLASSIFY_KEY
+    assert state[PROXY_CLASSIFY_KEY]["pt"] == {
+        "tier": "T1", "label": "dev-loop:pytest"}
+
+
+def test_proxy_gate_t3_deny_policy_denied():
+    state = _proxy_state({"T3": "deny"})
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": "python scripts/x.py"}
+        ) == "deny"
+    from src.permissions import PROXY_CLASSIFY_KEY
+    assert state[PROXY_CLASSIFY_KEY]["pt"] == {
+        "tier": "T3", "label": "script:scripts/x.py"}
+
+
+def test_proxy_gate_t1_allow_not_honored_yet():
+    # P4b-gate: tier "allow" is deliberately not honored at the gate;
+    # such commands fall back to the ask interrupt.
+    state = _proxy_state({"T1": "allow"})
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": "pytest"}
+        ) == "ask"
+
+
+def test_proxy_gate_t4_preempts_policy():
+    # T4 denies even when the tier policy says review.
+    state = _proxy_state({"T4": "review"})
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": "shutdown /s"}
+        ) == "deny"
+
+
+def test_proxy_gate_fail_closed_stays_ask_no_cache():
+    state = _proxy_state()
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": 'echo "unclosed'}
+        ) == "ask"
+    from src.permissions import PROXY_CLASSIFY_KEY
+    assert "pt" not in state[PROXY_CLASSIFY_KEY]
+
+
+def test_proxy_gate_proxy_off_stays_ask():
+    state = _proxy_state()
+    proxy_off(state, "pt")
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": "taskkill /im a.exe"}
+        ) == "ask"
+    from src.permissions import PROXY_CLASSIFY_KEY
+    assert state[PROXY_CLASSIFY_KEY] == {}
+
+
+def test_proxy_gate_yolo_short_circuits_before_classify():
+    state = _proxy_state()
+    yolo_on(state, "pt")
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "execute", {"command": "taskkill /im a.exe"}
+        ) == "allow"
+    from src.permissions import PROXY_CLASSIFY_KEY
+    assert state[PROXY_CLASSIFY_KEY] == {}
+
+
+def test_proxy_gate_file_tools_unaffected():
+    # Tiers gate execute only; file tools keep their own action.
+    state = _proxy_state({"T3": "deny"})
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "write_file", {"file_path": "a.md"}
+        ) == "ask"
+
+
+def test_proxy_state_shape_and_injection():
+    from src.permissions import (
+        PROXY_CLASSIFY_KEY,
+        PROXY_TIERS_KEY,
+        inject_proxy_tiers,
+    )
+
+    _io, state = build_permission_interrupts({})
+    assert state[PROXY_TIERS_KEY] == {}
+    assert state[PROXY_CLASSIFY_KEY] == {}
+    del state[PROXY_TIERS_KEY]
+    del state[PROXY_CLASSIFY_KEY]
+    build_permission_interrupts_from_state(state)
+    assert state[PROXY_TIERS_KEY] == {}
+    assert state[PROXY_CLASSIFY_KEY] == {}
+
+    inject_proxy_tiers(None)  # no-op: must not raise
+
+    empty = {}
+    inject_proxy_tiers(empty, "junk")
+    assert empty[PROXY_TIERS_KEY] == {}
+
+    _io2, state2 = build_permission_interrupts({}, proxy_tiers={"T1": "allow"})
+    assert state2[PROXY_TIERS_KEY] == {"T1": "allow"}
+    assert state2[PROXY_CLASSIFY_KEY] == {}
+
+
+def test_proxy_gate_t4_defense_in_depth(monkeypatch):
+    # Seam-level: a forced T4 classification denies regardless of the tier
+    # policy (defense in depth beyond the string-table D verdict).
+    import src.exec_tiers as et
+
+    monkeypatch.setattr(
+        et, "classify_execution",
+        lambda cmd, root=None: ("T4", {"danger": "forced"}),
+    )
+    for tiers in ({"T4": "review"}, {"T4": "allow"}, None):
+        state = _proxy_state(tiers)
+        with _thread_local_tid(None):
+            assert _action_for_args(
+                state, "execute", {"command": "weird --flag"}
+            ) == "deny"
+        from src.permissions import PROXY_CLASSIFY_KEY
+        assert state[PROXY_CLASSIFY_KEY]["pt"] == {
+            "tier": "T4", "label": "danger:forced"}
