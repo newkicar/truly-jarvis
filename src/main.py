@@ -133,6 +133,7 @@ def _handle_interrupts(interrupts, permission_state: dict | None = None, thread_
         interrupts,
         prompt_with_note,
         permission_state=permission_state,
+        thread_id=thread_id,
     )
 
 
@@ -168,6 +169,7 @@ def _stream_replay(agent, thread_id: str, checkpoint_id: str, permission_state: 
             interrupts,
             prompt_with_note,
             permission_state=permission_state,
+            thread_id=thread_id,
             on_always_approve=on_always_approve,
         ),
         callbacks={
@@ -259,6 +261,7 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
                     interrupts,
                     prompt_with_note,
                     permission_state=permission_state,
+                    thread_id=thread_id,
                     on_always_approve=on_always_approve,
                 ),
                 callbacks={
@@ -303,7 +306,7 @@ def main(argv=None) -> int:  # noqa: C901
         init_args = [
             a
             for a in args
-            if a not in ("--init", "--cli", "--tui", "-n", "--new", "--force")
+            if a not in ("--init", "--cli", "--tui", "-n", "--new", "--force", "--continue")
         ]
         if "--force" in args:
             init_args = ["--force", *init_args]
@@ -365,7 +368,7 @@ def main(argv=None) -> int:  # noqa: C901
 
         thread_id = f"session-{uuid.uuid4().hex[:8]}"
     elif args:
-        rest = [a for a in args if a not in ("--cli", "--tui")]
+        rest = [a for a in args if a not in ("--cli", "--tui", "--continue")]
         if rest:
             thread_id = rest[0]
 
@@ -393,6 +396,14 @@ def main(argv=None) -> int:  # noqa: C901
         sched = scheduler.make_scheduler(agent, config)
         sched.start()
         jobs = sched.get_jobs()
+        if (
+            "--continue" in args
+            and not ("-n" in args or "--new" in args)
+            and thread_id == "default"
+        ):
+            continued = commands.continue_most_recent(agent)
+            if continued:
+                thread_id = continued
         startup_lines = startup.format_startup_lines(
             mcp_tool_count=len(mcp_tools),
             thread_id=thread_id,

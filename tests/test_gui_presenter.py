@@ -237,29 +237,28 @@ def test_close_side_always_deletes(bridge, qapp):
     assert p.session_registry.get("t-7") is not None
     assert len(emitted) == 1
 
-# ---------------------------------------------------------------- 侧边会话 worker 门控（#94②③）
-def test_submit_side_open_rejects_running_turn(bridge, qapp, monkeypatch):
-    """#94②③ 回合中 /side：worker 门控快拒（内核不可达），无 switch、不排队。"""
+# ---------------------------------------------------------------- 侧边会话 worker 门控（#94②③ → #107②）
+def test_submit_side_open_proceeds_during_running_turn(bridge, qapp, monkeypatch):
+    """#107② 回合中 /side 不再快拒：内核可达（_get_lock(tid) 串行化），
+    成功 → switch_session(新 tid) + 注册表改名。"""
     import src.commands as commands_mod
     from src.gui.runtime import GuiPresenter
 
     p = GuiPresenter(_fake_runtime(), bridge)
+    p.session_registry.rename("t1", "主线", ai_generated=False)
     calls = []
 
-    def boom(a, t, s):
+    def fake_open(a, t, s):
         calls.append(t)
-        raise AssertionError("回合运行中不得调 open_side 内核")
+        return ("已开 side 会话 side-x", "side-x")
 
-    monkeypatch.setattr(commands_mod, "open_side", boom)
-    notes = []
-    bridge.notify.connect(lambda s, t="": notes.append(s))
+    monkeypatch.setattr(commands_mod, "open_side", fake_open)
     sw = []
     bridge.switch_session.connect(lambda n, x: sw.append(n))
     assert p.gate.try_start("t1", "回合中") == "started"
     try:
         p.submit_side_open("t1")
-        assert wait_until(lambda: any("回合运行中" in n and "被拒绝" in n for n in notes))
-        assert not calls and not sw
-        assert p.gate.queued_count("t1") == 0
+        assert wait_until(lambda: calls == ["t1"] and sw == ["side-x"])
+        assert p.session_registry.get("side-x")["title"] == "主线-side"
     finally:
         p.gate.finish("t1")

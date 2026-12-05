@@ -360,8 +360,9 @@ def current_turn_tid(state: dict) -> str:
     执行 copy_context().run，turn tid 随 context 传进 pool 线程（before_model/
     门判定钩子所在），免疫并发 side/sched 回合对共享键 state["thread_id"] 的
     覆写（覆写会让门落到错误 tid，而 TUI 徽标按显示线程判 → 门/徽标分歧）。
-    无 turn 上下文（GUI 未走 run_agent_turn、测试直调）→ 回落共享键 = 旧行为，
-    不回归。jump_in_queue 不 import permissions，函数内惰性 import 无循环依赖。
+    无 turn 上下文（GUI 未走 run_agent_turn、测试直调）→ 回落共享键；#107 起共享键唯一
+    生产写路径已移除，回落恒 ""（fail-safe 更严），不回归。jump_in_queue 不 import
+    permissions，函数内惰性 import 无循环依赖。
     #51 起公开：plan/act 门（plan_mode.PlanModeMiddleware 的 block/_prepare）
     收敛到同一读法，不再直接消费共享键 state["thread_id"]。
     """
@@ -605,13 +606,16 @@ def _build_when(state: dict, tool: str, rule: object):
 def sync_permission_context(
     state: dict | None,
     *,
-    thread_id: str = "",
     project_root: Path | None = None,
 ) -> None:
-    """每轮对话前写入 thread_id / project_root，供 permission hooks 使用。"""
+    """每轮对话前写入 project_root，供 permission hooks 使用。
+
+    #107: 共享键 state["thread_id"] 的唯一生产写路径即本函数，现已封死（turn tid 经
+    jump_in_queue.set_current_thread_id ContextVar）；vestigial 键读侧回落恒 ""（更严格
+    fail-safe）。
+    """
     if state is None:
         return
-    state["thread_id"] = thread_id
     if project_root is not None:
         state["project_root"] = project_root
 
@@ -645,7 +649,7 @@ def build_permission_interrupts(
         "default": default,
         "tools": {t: permissions.get(t, default) for t in GATED_TOOLS},
         "hooks": hook_rules,
-        "thread_id": "",
+        "thread_id": "",  # #107 vestigial：唯一生产写路径已封死，读侧回落恒 ""（fail-safe）
         "project_root": project_root,
         "heuristics": bool(permissions.get("heuristics", False)),
         "yolo_threads": set(),

@@ -8,7 +8,7 @@ pause/resume 是人类命令面（/goal），不给模型。
 注入契约（#goal 04）：
 - 仅主代理：agent.py build_agent 启动时一次性注入（MCP 同款注入位）；
   researcher / knowledge_keeper / config_agents 自定义子代理 spec 均不含。
-- thread_id 调用时从 permission_state 共享引用读取（streaming 每轮开头写入）；
+- thread_id 调用时经 current_turn_tid 读取（turn ContextVar 优先；#107 共享键写入封死后回落恒 ""，fail-safe）；
   permission_state 为 None 或缺 thread_id → 友好文本，不抛。
 - 存储走 src.goals（goals.json，单进程）；异常族一律转为 str 文本返回（模型可见），
   不 raise（工具层边界）。
@@ -29,11 +29,13 @@ def build_goal_tools(  # noqa: C901
 
     - goals_path：显式存储路径（测试注入用）；None → goals.goals_path() 默认（~/.jarvis/goals.json）
     - default_max_turns：create_goal 未显式传 max_turns 时的预算（来自 Config.goals_max_turns）
-    - permission_state：与 permissions/vault 共享的同一 state 引用，调用时取 ["thread_id"]
+    - permission_state：与 permissions/vault 共享的同一 state 引用；tid 经 current_turn_tid（ContextVar 优先，共享键 vestigial 回落）
     """
 
     def _thread_id() -> str:
-        return str((permission_state or {}).get("thread_id", ""))
+        from src.permissions import current_turn_tid  # 惰性 import 防循环
+
+        return current_turn_tid(permission_state or {})
 
     @tool
     def create_goal(objective: str, max_turns: int | None = None) -> str:

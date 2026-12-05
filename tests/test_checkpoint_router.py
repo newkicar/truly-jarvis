@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import uuid
@@ -389,4 +390,105 @@ def test_migrate_empty_valid_legacy_archived_once():
         assert not legacy.exists()
     finally:
         r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+# ---- #108 archive_thread（archived/ 逻辑停用）--------------------------------
+
+def test_archive_thread_basic_moves_files_and_drops_listing():
+    d = _new_dir()
+    r = RoutingCheckpointer(d / "checkpoints.sqlite")
+    try:
+        _put_cp(r, "t-a")
+        r.record_fork_meta("t-a", {"ephemeral": False})  # 建 t_a.meta.json 侧车
+        assert r.archive_thread("t-a") is True
+        assert (d / "archived" / "t_a.db").exists()
+        assert (d / "archived" / "t_a.meta.json").exists()
+        assert not (d / "t_a.db").exists()
+        assert not (d / "t_a.meta.json").exists()
+        assert "t-a" not in r.list_thread_ids()
+        assert r.file_path("t-a") is None
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_archive_thread_unknown_tid_zero_write():
+    d = _new_dir()
+    r = RoutingCheckpointer(d / "checkpoints.sqlite")
+    try:
+        _put_cp(r, "t-a")
+        assert r.archive_thread("nope") is False
+        assert "t-a" in r.list_thread_ids()
+        assert (d / "t_a.db").exists()  # 零写
+        assert not (d / "archived").exists()
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_archive_thread_shared_db_refused():
+    d = _new_dir()
+    saver = _raw_saver(d / "shared.db")
+    _put_raw(saver, "x-1")
+    _put_raw(saver, "x-2")
+    saver.conn.close()
+    r = RoutingCheckpointer(d / "checkpoints.sqlite")  # 发现 shared.db 并登记双 tid
+    try:
+        assert sorted(r.list_thread_ids()) == ["x-1", "x-2"]
+        assert r.archive_thread("x-1") is False  # 共享 .db → 拒绝（零写）
+        assert (d / "shared.db").exists()
+        assert "x-1" in r.list_thread_ids()
+        assert r.file_path("x-1") is not None
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_archive_thread_hot_path_closes_saver():
+    d = _new_dir()
+    r = RoutingCheckpointer(d / "checkpoints.sqlite")
+    try:
+        _put_cp(r, "t-b")
+        assert "t-b" in r._savers
+        assert r.archive_thread("t-b") is True
+        assert "t-b" not in r._savers
+        assert r._file_map.get("t-b") is None
+        assert r._file_owners.get("t_b.db") is None
+        assert (d / "archived" / "t_b.db").exists()
+        assert "t-b" not in r.list_thread_ids()
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_archive_thread_collision_renames_with_utc_stamp():
+    d = _new_dir()
+    dest = d / "dest"
+    dest.mkdir()
+    (dest / "t_c.db").write_bytes(b"existing")
+    r = RoutingCheckpointer(d / "checkpoints.sqlite")
+    try:
+        _put_cp(r, "t-c")
+        assert r.archive_thread("t-c", dest_dir=dest) is True
+        assert (dest / "t_c.db").read_bytes() == b"existing"
+        stamped = [p for p in dest.glob("t_c_*.db")
+                   if p.name != "t_c.db" and not p.name.endswith(("-wal", "-shm"))]
+        assert len(stamped) == 1
+        assert re.fullmatch(r"t_c_\d{8}T\d{6}Z\.db", stamped[0].name)
+    finally:
+        r.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_archive_thread_invisible_after_reopen():
+    d = _new_dir()
+    r = RoutingCheckpointer(d / "checkpoints.sqlite")
+    _put_cp(r, "t-d")
+    assert r.archive_thread("t-d") is True
+    r.close()
+    r2 = RoutingCheckpointer(d / "checkpoints.sqlite")  # 重开：archived/ 不被顶层扫描
+    try:
+        assert "t-d" not in r2.list_thread_ids()
+    finally:
+        r2.close()
         shutil.rmtree(d, ignore_errors=True)

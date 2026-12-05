@@ -233,13 +233,18 @@ def collect_interrupt_decisions(  # noqa: C901
     ask_action: Callable[[commands.ToolInvocation], dict | None],
     *,
     permission_state: dict | None = None,
+    thread_id: str = "",
     on_always_approve: Callable[[str], None] | None = None,
 ) -> dict | None:
-    """逐条中断收集决策，返回 {"decisions": [...]} 或 None（放弃本轮）。"""
+    """逐条中断收集决策，返回 {"decisions": [...]} 或 None（放弃本轮）。
+
+    #107: 显式 thread_id 优先（turn 级唯一读源）；缺失回落共享键（写入已封死，
+    回落恒 "" = fail-safe 更严）。
+    """
     from src.permission_hooks import resolve_permission_hook
 
     decisions: list[dict] = []
-    thread_id = str((permission_state or {}).get("thread_id") or "")
+    thread_id = thread_id or str((permission_state or {}).get("thread_id") or "")  # #107 显式优先；共享键 vestigial
 
     def _emit(kind: str, tool: str) -> None:
         """ticket 07: best-effort approval ops event (never breaks approvals)."""
@@ -267,7 +272,7 @@ def collect_interrupt_decisions(  # noqa: C901
                     permission_state.get("hooks") or [],
                     inv.name,
                     inv.args or {},
-                    thread_id=str(permission_state.get("thread_id") or ""),
+                    thread_id=thread_id,
                     project_root=permission_state.get("project_root"),
                 )
                 if hook is not None:
@@ -582,13 +587,12 @@ def run_agent_turn(  # noqa: C901
 
     from src.permissions import sync_permission_context
 
-    sync_permission_context(
-        permission_state, thread_id=thread_id, project_root=project_root
-    )
+    sync_permission_context(permission_state, project_root=project_root)
 
     # tui-ux14 #04 / #89: 绑定插队队列 + 门判定的 thread 上下文（ContextVar，
     # MessageQueueJumpInMiddleware before_model drain 时取用；Pregel pool 任务
-    # 经 copy_context().run 继承；缺失回落 permission_state["thread_id"]）。
+    # 经 copy_context().run 继承；#107 起共享键写入封死，无 turn 上下文回落恒 ""
+    # = fail-safe 更严）。
     from src.jump_in_queue import set_current_thread_id
 
     set_current_thread_id(thread_id)

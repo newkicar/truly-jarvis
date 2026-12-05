@@ -126,13 +126,22 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
         if req:
             prompt = f"{prompt}\n\n要求：{req}"
 
-        result = agent.invoke(
-            {"messages": [{"role": "user", "content": prompt}]},
-            config={
-                **commands.thread_config(f"sched-{task['id']}"),
-                "recursion_limit": max(10, int(getattr(config, "execution_max_steps", 200))),
-            },
-        )
+        # #107: 定时回合 tid 走 turn ContextVar（门/插队判定源）；共享键写入已封死。
+        # finally 成对清理。
+        from src.jump_in_queue import set_current_thread_id
+
+        sched_tid = f"sched-{task['id']}"
+        set_current_thread_id(sched_tid)
+        try:
+            result = agent.invoke(
+                {"messages": [{"role": "user", "content": prompt}]},
+                config={
+                    **commands.thread_config(sched_tid),
+                    "recursion_limit": max(10, int(getattr(config, "execution_max_steps", 200))),
+                },
+            )
+        finally:
+            set_current_thread_id(None)
         # HITL：定时任务无人审批，若触发审批中断则视为失败（不悬挂，明确记录）
         interrupts = getattr(result, "interrupts", None) or []
         if interrupts:

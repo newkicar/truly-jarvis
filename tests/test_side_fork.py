@@ -4,10 +4,10 @@
 路由检查点器落真盘 + fake agent（get_state/get_state_history 纯内存、对源 DB 零写；
 update_state 首写把侧 .db 落进真 router）。
 
-验收映射：a -> #94① 源 DB 零写（sha256 digest）/ c -> #94② 无 terminal 快拒（无
-sidecar、源 digest 不变）/ d -> #94④ yolo 线程级隔离 / e -> #93① sidecar 内容 /
-f -> #93② /sessions 分组 + 续编号 / g -> #93③ 删源线程后 resume + /side close /
-h -> sidecar 生命周期。
+验收映射：a -> #94① 源 DB 零写（sha256 digest）/ c -> #107② 无 terminal head
+快照 fork（悬挂剥离、源 digest 不变）/ d -> #94④ yolo 线程级隔离 / e -> #93①
+sidecar 内容 / f -> #93② /sessions 分组 + 续编号 / g -> #93③ 删源线程后
+resume + /side close / h -> sidecar 生命周期。
 """
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import os
 import shutil
 import sqlite3
 import uuid
-from pathlib import Path
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import empty_checkpoint
@@ -152,20 +151,25 @@ def test_fork_zero_write_to_source_db():
         c.teardown()
 
 
-# ---------------------------------------------------------------- c (#94②)
-def test_no_terminal_rejects_fast_without_sidecar():
+# ---------------------------------------------------------------- c (#107②)
+def test_no_terminal_forks_head_snapshot():
     c = _Case()
     try:
         _put_cp(c.r, "t-main")
         d0 = _digest(c, "t-main")
         agent = _ForkAgent(c.r, _msgs(), pending=True, no_terminal=True)
         text, new_tid = commands.open_side(agent, "t-main", {})
-        assert new_tid is None
-        assert "无 terminal 检查点" in text and "被拒绝" in text
-        # 快拒发生在 update_state 之前：无侧线程 .db、无 sidecar
-        assert not list(Path(c.dir).glob("*.meta.json"))
+        # #107②：无 terminal → fork head 快照（_msgs 无悬挂调用，原样 4 条）；
+        # 源 DB 零写、sidecar 照写且 terminal_checkpoint_id = ""
+        assert new_tid.startswith("side-")
+        forked = agent.threads[new_tid]
+        assert forked[0].type == "system"
+        assert len(forked) == 5
+        assert "已开 side 会话" in text
         assert _digest(c, "t-main") == d0
-        assert agent.threads == {}
+        meta = c.r.fork_meta(new_tid)
+        assert meta is not None
+        assert meta["terminal_checkpoint_id"] == ""
     finally:
         c.teardown()
 
