@@ -74,3 +74,37 @@ def test_missing_tool_message_keeps_call_line():
     recs = thread_record(_agent([ai]), "t4")  # 无对应 ToolMessage（中断轮）
     tool = next(r for r in recs if r.kind == "tool")
     assert tool.tool.name == "grep" and tool.tool.output == ""
+
+
+def test_skip_first_drops_boundary_and_inherited_history():
+    """#118：侧边会话切片 = 1(boundary SystemMessage) + 继承主线历史；主线 skip=0 不变。"""
+    from langchain_core.messages import SystemMessage
+
+    msgs = [
+        SystemMessage(content="[side] 边界"),
+        HumanMessage(content="主线M1"),
+        AIMessage(content="主线A1"),
+        HumanMessage(content="侧边S1"),
+        AIMessage(content="侧边A1"),
+    ]
+    recs = thread_record(_agent(msgs), "ts1", skip_first=3)  # 1 边界 + 2 继承
+    assert [r.kind for r in recs] == ["user", "ai"]
+    assert [r.text for r in recs] == ["侧边S1", "侧边A1"]
+    # 主线展示不变：skip_first 默认 0（SystemMessage 本不产记录）
+    recs0 = thread_record(_agent(msgs), "ts1")
+    assert [r.kind for r in recs0] == ["user", "ai", "user", "ai"]
+
+
+def test_skip_first_applied_before_tail_window():
+    """#118：切片发生在 max_messages 尾窗之前——切片后全保留（切掉的部分不回填窗口）。"""
+    from langchain_core.messages import SystemMessage
+
+    msgs = [
+        SystemMessage(content="[side] 边界"),
+        HumanMessage(content="主线M1"),
+        AIMessage(content="主线A1"),
+        HumanMessage(content="侧边S1"),
+    ]
+    recs = thread_record(_agent(msgs), "ts2", skip_first=3, max_messages=1)
+    # 切片后 [侧边S1] 长度 1 ≤ 窗口 1 → 全保留；若先尾窗后切片（错序）此处得 []
+    assert [(r.kind, r.text) for r in recs] == [("user", "侧边S1")]

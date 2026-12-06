@@ -1,8 +1,8 @@
 """/side 侧边会话内核单测（side-chat 工单01）。
 
 覆盖：
-- open_side：terminal head fork / 悬挂 head 回退最近 terminal / 无 terminal → fork head 快照 + 剥离悬挂 tool_calls（#107② 任何时候可开，codex ForkBoundary）/ 空会话拒 /
-  已在 side 拒 / 已有 side 拒；只读由 side 成员驱动 + 状态登记（主线模式不受影响）
+- open_side：terminal head fork / 悬挂 head 回退最近 terminal / 无 terminal → fork head 快照 + 剥离悬挂 tool_calls（#107② 任何时候可开，codex ForkBoundary）/
+  空会话可开侧（#118，N=0）/ 已在 side 拒 / 已有 side 拒；只读由 side 成员驱动 + 状态登记（主线模式不受影响）
 - close_side：关闭 = 删除（delete_session 第三参=主线 tid，不误触发「删当前则新建」、
   不误删主线；回主线，主线模式全程未动）/ 非 side 拒
 - side_parent_status 三态
@@ -17,14 +17,18 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src import commands
 from src.permissions import (
+    PROXY_THREADS_KEY,
     SIDE_PARENTS_KEY,
     SIDE_THREADS_KEY,
+    YOLO_THREADS_KEY,
     SideTaskGuardMiddleware,
     build_permission_interrupts,
+    proxy_active,
     side_active,
     side_close,
     side_open,
     side_parent,
+    yolo_active,
 )
 from src.tool_call import ToolCallView
 
@@ -248,14 +252,25 @@ def test_side_storage_form_merges_to_single_system_head():
     assert isinstance(agent.threads[new_tid][0], SystemMessage)
 
 
-def test_open_side_rejects_blank_conversation():
+def test_open_side_empty_session_n0():
+    """#118：空会话可开侧（N=0，fork 点 = head 本身）；fork 仅 boundary，无继承历史。"""
     agent = _SideAgent([])
     state = {}
     text, new_tid = commands.open_side(agent, "t-main", state)
-    assert new_tid is None
-    assert "空会话无法开侧边会话" in text
+    assert new_tid is not None
+    assert "基于主线第 0 轮" in text
+    side_msgs = agent.threads[new_tid]
+    assert len(side_msgs) == 1
+    assert isinstance(side_msgs[0], SystemMessage)
+    # 全局 mode 键零写入（线程分片只写新 tid；主线模式不受影响）
     assert "mode" not in state
     assert "mode_before_side" not in state
+    from src.plan_mode import thread_mode
+
+    assert thread_mode(state, new_tid) == "plan"
+    # #120 默认分片 = Plan + 替我审批（proxy 开时自动 yolo_off 互斥，yolo 关）
+    assert proxy_active(state, new_tid)
+    assert not yolo_active(state, new_tid)
 
 
 def test_open_side_rejects_already_in_side():
@@ -287,6 +302,9 @@ def _side_state():
 def test_close_side_deletes_session(monkeypatch):
     agent = _SideAgent(_msgs())
     state = _side_state()
+    # #120 关闭即焚：预置 side 线程 proxy/yolo 分片残留
+    state[PROXY_THREADS_KEY] = {"t-side"}
+    state[YOLO_THREADS_KEY] = {"t-side"}
     calls = []
 
     def _delete(a, target, current):
@@ -301,6 +319,9 @@ def test_close_side_deletes_session(monkeypatch):
     assert "已删除 side 会话并返回主线 t-main" in text
     assert not side_active(state, "t-side")
     assert side_parent(state, "t-side") is None
+    # #120 关闭即焚：side 线程 proxy/yolo 权限分片一并清除、无残留
+    assert not proxy_active(state, "t-side")
+    assert not yolo_active(state, "t-side")
     assert "mode" not in state
     assert "mode_before_side" not in state
 
@@ -332,6 +353,9 @@ def test_close_side_from_mainline_aware(monkeypatch):
     """/side close 主线感知（#50）：主线 tid 挂着 side -> 删该 side 并留在主线。"""
     agent = _SideAgent(_msgs())
     state = _side_state()
+    # #120 关闭即焚：预置 side 线程 proxy/yolo 分片残留
+    state[PROXY_THREADS_KEY] = {"t-side"}
+    state[YOLO_THREADS_KEY] = {"t-side"}
     calls = []
 
     def _delete(a, target, current):
@@ -345,6 +369,9 @@ def test_close_side_from_mainline_aware(monkeypatch):
     assert "已删除 side 会话并返回主线 t-main" in text
     assert not side_active(state, "t-side")
     assert side_parent(state, "t-side") is None
+    # #120 关闭即焚：side 线程 proxy/yolo 权限分片一并清除、无残留
+    assert not proxy_active(state, "t-side")
+    assert not yolo_active(state, "t-side")
 
 
 def test_close_side_mainline_without_side_still_rejects(monkeypatch):

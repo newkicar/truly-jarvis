@@ -97,6 +97,7 @@ GUI_HELP = (
     + "HITL 审批时: 审批卡片点击按钮选择（放行/永久放行/拒绝/编辑参数/放弃本轮）。\n"
     + "退出：/exit 或关闭窗口。\n"
     + "proxy.review（LLM 替我审批）：开启后安全审批自动放行，危险回落人工审批（GUI 卡片注记后续工单）。\n"
+    + "侧边会话：侧栏仅 /help /use /doctor /side close；默认 Plan + 替我审批（不可更改）；/side close 关闭即删除并回主线。\n"
 )
 
 @dataclass(frozen=True)
@@ -1159,9 +1160,16 @@ def _find_terminal_checkpoint(agent, base, head):
     return None
 
 
-def _record_side_fork_meta(cp, new_tid: str, thread_id: str, terminal_checkpoint_id: str) -> None:
+def _record_side_fork_meta(
+    cp,
+    new_tid: str,
+    thread_id: str,
+    terminal_checkpoint_id: str,
+    inherited_message_count: int = 0,
+) -> None:
     """(#93) 临时侧线程标记：写 fork_meta 侧车（源线程 / terminal 检查点 /
-    时间戳 / ephemeral=true）；checkpointer 无此能力或写入失败时静默跳过。"""
+    时间戳 / ephemeral=true / #118 继承的主线轮数）；checkpointer 无此能力
+    或写入失败时静默跳过。"""
     if cp is None or not hasattr(cp, "record_fork_meta"):
         return
     try:
@@ -1174,6 +1182,7 @@ def _record_side_fork_meta(cp, new_tid: str, thread_id: str, terminal_checkpoint
                 "terminal_checkpoint_id": terminal_checkpoint_id,
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "ephemeral": True,
+                "inherited_message_count": int(inherited_message_count or 0),
             },
         )
     except Exception:
@@ -1213,20 +1222,18 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     对标 codex），task/execute 由 SideTaskGuard 拦截。不碰全局 mode 键——主线
     模式零影响。
 
-    门控序（spec）：空会话拒 -> 已在 side 拒 -> 已有 side 拒 -> 一律开
-    （fork 点 = terminal 优先 / head 快照兜底）。
+    门控序（spec；#118 空会话可开侧，N=0）：已在 side 拒 -> 已有 side 拒 ->
+    一律开（fork 点 = terminal 优先 / head 快照兜底；空线程 fork 点 = head 本身）。
     fork 对源线程 DB 零写（#91 每线程 .db 路由；open_side 只读源线程）。
     返回 (指引文案, 新 thread_id | None)。
     """
-    from src.permissions import side_active, side_open
+    from src.permissions import proxy_on, side_active, side_open
 
     base = thread_config(thread_id)
     try:
         head = agent.get_state(base)
     except Exception:
         return f"side 开侧边会话失败: 无法读取会话 {thread_id} 状态", None
-    if not ((head.values or {}).get("messages")):
-        return "空会话无法开侧边会话", None
     if side_active(state, thread_id):
         return "已在 side 会话，用 /side close 返回主线", None
     existing = state.get("side_threads")
@@ -1250,7 +1257,7 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
 
     new_tid = f"side-{uuid.uuid4().hex[:8]}"
 
-    from langchain_core.messages import SystemMessage
+    from langchain_core.messages import HumanMessage, SystemMessage
 
     boundary = SystemMessage(
         content=(
@@ -1263,10 +1270,12 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     # boundary 与请求级主 agent prompt 在调用时构成双 System，由
     # SystemHeadMiddleware（src/system_head.py）在模型调用时合并进唯一
     # system 头——不动存储，undo / fork / GUI 转录显示均不受影响。
-    vals = dict(target.values)
+    vals = dict(target.values or {})
     msgs = list(vals.get("messages") or [])
     if fork_head_snapshot:
         msgs = _strip_dangling_tool_calls(msgs)
+    # #118：继承主线第 N 轮（N = 保留消息中的 HumanMessage 计数，空会话 N=0）
+    n_rounds = sum(1 for m in msgs if isinstance(m, HumanMessage))
     vals["messages"] = [boundary] + msgs
     try:
         agent.update_state(thread_config(new_tid), values=vals, as_node="model")
@@ -1276,20 +1285,27 @@ def open_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     # (#93) 临时侧线程标记：写 fork_meta 侧车（源线程 / terminal 检查点 /
     # 时间戳 / ephemeral=true）；无此能力的 checkpointer 静默跳过。
     _record_side_fork_meta(
-        getattr(agent, "checkpointer", None), new_tid, thread_id, terminal_checkpoint_id
+        getattr(agent, "checkpointer", None),
+        new_tid,
+        thread_id,
+        terminal_checkpoint_id,
+        inherited_message_count=n_rounds,
     )
 
     # 只读由 side 成员身份驱动（plan_mode.effective_mode，对标 codex）：
     # 全局 mode 键不碰——主线模式全程不受 side 开/关影响。
     side_open(state, new_tid, thread_id)
-    # #92 侧线程初始态显式分片：plan=Act（线程分片不继承主线；yolo/proxy 天然
-    # 按线程键控、无登记即关；goals 按 thread_id 键控、侧线程无 goal 记录）。
-    # side_active 强制只读不受此分片影响（effective_mode 先判 side 成员）。
+    # #120 侧线程初始态显式分片：plan=Plan + 替我审批（proxy），不可更改。
+    # 线程分片不继承主线；effective_mode 先判 side 成员已强制 plan，此分片
+    # 为双保险。proxy 按线程键控（无登记即关），proxy_on 自动 yolo_off 互斥；
+    # goals 按 thread_id 键控，侧线程无 goal 记录。
     from src.plan_mode import set_mode
 
-    set_mode(state, "act", new_tid)
+    set_mode(state, "plan", new_tid)
+    proxy_on(state, new_tid)
     return (
-        f"已开 side 会话 {new_tid}（继承主线历史，只读；主线模式不受影响）；"
+        f"已开 side 会话 {new_tid}（继承主线历史，只读；基于主线第 {n_rounds} 轮；"
+        "主线模式不受影响；默认 Plan + 替我审批，不可更改）；"
         "/side close 返回主线（side 会话即删除，不留存）",
         new_tid,
     )
@@ -1305,7 +1321,13 @@ def close_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
     主线 mode 键全程未被改动（side 隔离，对标 codex）。
     返回 (文案, parent_tid | None)。
     """
-    from src.permissions import side_child, side_close, side_parent
+    from src.permissions import (
+        proxy_off,
+        side_child,
+        side_close,
+        side_parent,
+        yolo_off,
+    )
 
     parent = side_parent(state, thread_id)
     if parent is None:
@@ -1315,9 +1337,15 @@ def close_side(agent, thread_id: str, state: dict) -> tuple[str, str | None]:
             return "当前不在 side 会话", None
         delete_session(agent, child, thread_id)
         side_close(state, child)
+        # #120 关闭即焚：一并清除 side 线程权限分片（proxy/yolo），不留残留
+        proxy_off(state, child)
+        yolo_off(state, child)
         return f"已删除 side 会话并返回主线 {thread_id}", thread_id
     delete_session(agent, thread_id, parent)
     side_close(state, thread_id)
+    # #120 关闭即焚：一并清除 side 线程权限分片（proxy/yolo），不留残留
+    proxy_off(state, thread_id)
+    yolo_off(state, thread_id)
     return f"已删除 side 会话并返回主线 {parent}", parent
 
 

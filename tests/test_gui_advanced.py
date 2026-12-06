@@ -423,8 +423,8 @@ def test_advanced_menu_contains_proxy_action(qapp):
         cleanup_home(home)
 
 
-def test_proxy_slash_in_side_slot_registers_main_thread(qapp, monkeypatch):
-    """Issue #8：侧槽 /proxy 注册到徽标/门控用的主线线程，而非侧线程。"""
+def test_proxy_slash_in_side_slot_rejected_by_whitelist(qapp, monkeypatch):
+    """#120 supersedes Issue #8 mainline-convergence semantics for side-slot /proxy: side-slot /proxy is rejected by the side command whitelist with explicit guidance, never reaches _execute_slash, and leaves main/side proxy/yolo fragments unchanged."""
     from src import permissions
 
     win, p, rt, home = _win(qapp)
@@ -434,13 +434,17 @@ def test_proxy_slash_in_side_slot_registers_main_thread(qapp, monkeypatch):
         win._side_slot_tid = "side-sess"
         win.active_tid = "side-sess"
         permissions.side_open(state, "side-sess", "main-sess")
-        # Issue #70：/proxy 改走无锁即时路径 run_command_now；内联执行 fn（同线程信号投递即时）
-        monkeypatch.setattr(p, "run_command_now", lambda fn, tid: fn())
-        assert win._route_slash("/proxy on", "side")
-        assert permissions.proxy_active(state, "main-sess")
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("白名单拒绝不得落入 _execute_slash")
+
+        monkeypatch.setattr(win, "_execute_slash", _boom)
+        assert win._route_slash("/proxy on", "side") is True
+        assert "不可在侧边改权限" in win.side_status.text()
+        assert "/side close" in win.side_status.text()
+        assert not permissions.proxy_active(state, "main-sess")
         assert not permissions.proxy_active(state, "side-sess")
-        assert win.proxy_action.isChecked()
-        assert "[PROXY]" in win.mode_badge.text()
+        assert not win.proxy_action.isChecked()
+        assert "[PROXY]" not in win.mode_badge.text()
     finally:
         cleanup_home(home)
-

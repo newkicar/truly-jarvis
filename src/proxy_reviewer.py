@@ -134,6 +134,17 @@ def _finalize_note(outcome: str, note: str, probed: bool, verdict: dict) -> str:
         note = (note or "裁决回落人工审批") + "（只读探查未采纳）"
     return note
 
+def _pending_requester(pending) -> dict | None:
+    """③: 从 pending 子代理审批条目提取请求方信息（子代理名+任务）；无则 None。"""
+    if not pending:
+        return None
+    _pl = pending.get("payload") or {}
+    return _pl.get("requester") or {
+        "subagent_name": pending.get("subagent_name", ""),
+        "task_desc": pending.get("task_desc", ""),
+    }
+
+
 def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = None) -> bool:
     """裁决一次 ask 是否升级放行。True = 自动放行（when 不中断）；False = 维持原审批。"""
     if state is None or not tool:
@@ -170,14 +181,7 @@ def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = N
         return last.get("outcome") == "allow"
     cfg = state.get(PROXY_REVIEW_KEY) or {}
     # ③: 主线有 pending 子代理审批时，把请求方（子代理名+任务）注入裁决 prompt
-    pending = subagent_pending_entry(state, tid)
-    requester = None
-    if pending:
-        _pl = pending.get("payload") or {}
-        requester = _pl.get("requester") or {
-            "subagent_name": pending.get("subagent_name", ""),
-            "task_desc": pending.get("task_desc", ""),
-        }
+    requester = _pending_requester(subagent_pending_entry(state, tid))
     prompt = _build_review_prompt(cfg, tool, args, request, user_text, state.get("project_root"), requester=requester)
     verdict, note = _decide(cfg, state.get(PROXY_REVIEW_MODEL_KEY), prompt)
     outcome = review_outcome(
