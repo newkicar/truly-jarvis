@@ -85,6 +85,10 @@ PROXY_LEDGER_CAP = 500
 # N branch (P4b-gated allow aside, P2 only honors "deny" at the gate).
 PROXY_TIERS_KEY = "proxy_tiers"
 PROXY_CLASSIFY_KEY = "proxy_classify"
+# #126 P4b: hard-sandbox capability caps (injected into the shared permission
+# state at startup; the T3->allow single-knob gate reads
+# state[PROXY_HARD_SANDBOX_KEY][active]).
+PROXY_HARD_SANDBOX_KEY = "proxy_hard_sandbox"
 
 # /side 侧边会话（side-chat，2026-11-16）：线程级 side 标记。
 # state["side_threads"] = 当前所有 side thread_id 集合；
@@ -531,6 +535,11 @@ def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
     policy = tiers.get(ctier) if isinstance(tiers, dict) else None
     if ctier == TIER_T4 or policy == "deny":
         return "deny"
+    # #126 P4b: T3->allow single knob - honored only when hard-sandbox caps
+    # are active (state[PROXY_HARD_SANDBOX_KEY][active]); default (no caps
+    # key) = zero behavior change (AC#3).
+    if policy == "allow" and hard_sandbox_active(state):
+        return "allow"
     return None
 
 
@@ -705,6 +714,7 @@ def build_permission_interrupts(
         PROXY_S_EVENTS_KEY: {},
         PROXY_TIERS_KEY: proxy_tiers if isinstance(proxy_tiers, dict) else {},
         PROXY_CLASSIFY_KEY: {},
+        PROXY_HARD_SANDBOX_KEY: {},
         PROXY_LEDGER_KEY: {},
         PROXY_TURN_COUNT_KEY: {},
     }
@@ -730,6 +740,7 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(PROXY_LEDGER_KEY, {})
     state.setdefault(PROXY_TIERS_KEY, {})
     state.setdefault(PROXY_CLASSIFY_KEY, {})
+    state.setdefault(PROXY_HARD_SANDBOX_KEY, {})
     state.setdefault(PROXY_TURN_COUNT_KEY, {})
     return _build_interrupt_on(state)
 
@@ -846,6 +857,23 @@ def inject_proxy_tiers(state: dict | None, tiers: object = None) -> None:
         return
     state[PROXY_TIERS_KEY] = tiers if isinstance(tiers, dict) else {}
     state.setdefault(PROXY_CLASSIFY_KEY, {})
+
+
+def hard_sandbox_active(state: dict) -> bool:
+    """#126 P4b: hard-sandbox capability caps active?
+
+    state[PROXY_HARD_SANDBOX_KEY]["active"]; missing key / non-dict -> False
+    (zero behavior change, AC#3)."""
+    caps = state.get(PROXY_HARD_SANDBOX_KEY)
+    return bool(caps.get("active")) if isinstance(caps, dict) else False
+
+
+def inject_hard_sandbox_state(state: dict | None, caps: object = None) -> None:
+    """#126 P4b: inject hard-sandbox capability caps into the shared
+    permission state (T3->"allow" single-knob gate material)."""
+    if state is None:
+        return
+    state[PROXY_HARD_SANDBOX_KEY] = caps if isinstance(caps, dict) else {}
 
 
 def merge_permissions_deny_wins(

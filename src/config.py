@@ -124,6 +124,41 @@ def resolve_proxy_tiers(raw: object) -> dict:
     return resolved
 
 
+# #126 P4b: hard-sandbox defaults (jarvis.json top-level "sandbox" key;
+# resolved by resolve_sandbox_config; defaults = hard=True +
+# write_roots project/temp + network_default_off=True; the T3->allow
+# single-knob is honored only when hard-sandbox caps are active).
+SANDBOX_DEFAULTS: dict = {
+    "hard": True,
+    "write_roots": ["project", "temp"],
+    "network_default_off": True,
+    "network_whitelist": [],
+}
+
+
+def resolve_sandbox_config(raw: object) -> dict:
+    """#126 P4b: jarvis.json sandbox -> full hard-sandbox config (pure fn).
+
+    - non-dict/None -> deep copy of SANDBOX_DEFAULTS;
+    - dict -> "hard"/"network_default_off" accept bool only;
+      "write_roots"/"network_whitelist" accept lists of str only
+      (non-compliant values keep the default); unknown keys verbatim.
+    """
+    resolved = json.loads(json.dumps(SANDBOX_DEFAULTS))
+    if not isinstance(raw, dict):
+        return resolved
+    for key, val in raw.items():
+        if key in ("hard", "network_default_off"):
+            if isinstance(val, bool):
+                resolved[key] = val
+        elif key in ("write_roots", "network_whitelist"):
+            if isinstance(val, (list, tuple)) and all(isinstance(x, str) for x in val):
+                resolved[key] = list(val)
+        else:
+            resolved[key] = val
+    return resolved
+
+
 def _deep_merge(base: dict, override: dict) -> dict:
     """合并两个 dict：override 覆盖 base（同 key），嵌套 dict 递归合并。"""
     merged = dict(base)
@@ -199,6 +234,9 @@ class Config:
     # injected into the shared permission state; P4b will honor "allow",
     # P2 only honors "deny")
     proxy_tiers: dict = field(default_factory=dict)
+    # #126 P4b: 硬沙箱配置（jarvis.json 顶层 sandbox 键，resolve_sandbox_config 解析；
+    # 缺省 hard=True + write_roots project/temp + network_default_off=True）
+    sandbox: dict = field(default_factory=dict)
     # #32: 上下文超限反应层（execution.auto_compact_on_overflow / auto_compact_max_attempts）
     # 主代理回合捕获 context_overflow 时自动 /compact 并重放用户输入；缺省开、单回合至多 1 次（0=关闭）
     execution_auto_compact_on_overflow: bool = True
@@ -531,6 +569,8 @@ def load_config(  # noqa: C901
     proxy_danger_rules = proxy_cfg.get("danger_rules")
     # #121 P2: execution-trust tier policy table (proxy.tiers)
     proxy_tiers = resolve_proxy_tiers(proxy_cfg.get("tiers"))
+    # #126 P4b: 硬沙箱配置（jarvis.json 顶层 sandbox 键，非 proxy 段）
+    sandbox = resolve_sandbox_config(data.get("sandbox"))
     pricing_cfg = data.get("pricing")
     if not isinstance(pricing_cfg, dict):
         pricing_cfg = {}
@@ -567,6 +607,8 @@ def load_config(  # noqa: C901
         proxy_safe_rules=proxy_safe_rules,
         proxy_danger_rules=proxy_danger_rules,
         proxy_tiers=proxy_tiers,
+        # #126 P4b
+        sandbox=sandbox,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
         execution_auto_compact_max_attempts=auto_compact_max_attempts,
         pricing=pricing_cfg,
