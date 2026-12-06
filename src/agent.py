@@ -43,6 +43,7 @@ from src.permissions import (
     build_permission_interrupts_from_state,
     inject_proxy_review_deps,
     inject_proxy_rules,
+    inject_proxy_tiers,
     merge_permissions_deny_wins,
 )
 from src.rag import make_semantic_search_tool
@@ -251,7 +252,7 @@ def _make_proxy_review_model(
     return main_model
 
 
-def _make_backend(config: Config, extra_skill_routes=None) -> CompositeBackend:
+def _make_backend(config: Config, extra_skill_routes=None, *, soft_sandbox=None) -> CompositeBackend:
     from src.path_policy import apply_unrestricted_paths
     from src.shell_backend import InheritedEnvShellBackend
 
@@ -296,6 +297,8 @@ def _make_backend(config: Config, extra_skill_routes=None) -> CompositeBackend:
         virtual_mode=False,
         virtual_prefixes=("/workspace/", *routes.keys()),
         prefix_map=prefix_map,
+        # #121 P4a：软沙箱（越界写标记而非拦截）；None = 未启用（零开销，harness_capabilities 探测路径）。
+        soft_sandbox=soft_sandbox,
     )
     # tui-ux4-hotfix #04: /workspace/ 路由专用虚拟模式 FilesystemBackend——
     # 共享 InheritedEnvShellBackend(virtual_mode=False) 时 ls/glob 上报真实磁盘绝对路径，
@@ -465,6 +468,8 @@ def build_agent(  # noqa: C901
         config.proxy_safe_rules,
         config.proxy_danger_rules,
     )
+    # #121 P2: execution-trust tier policy (config.proxy_tiers) into shared state
+    inject_proxy_tiers(permission_state, config.proxy_tiers)
     deny_middleware = build_permission_deny_middleware(permission_state)
     deprecated_guard = DeprecatedPathMiddleware()
     from src.system_context_enforcer import SystemContextEnforcerMiddleware
@@ -523,10 +528,35 @@ def build_agent(  # noqa: C901
                 )
     memory = memory_files
 
-    # #08 Plan/Act 模式闸门（与 deny_middleware 共享同一 permission_state 引用）
+    # #08 Plan/Act 模式闸门（与 deny_middleware 共享同一 permission_state 引用）+
+    # #121 P4a 软沙箱：execute 前后「标记而非拦截」越界写；事件进 proxy ledger（rule=soft-sandbox）。
+    # sink 在工具调用线程内写账：tid 用 current_turn_tid（ContextVar 优先、共享键回落，#89 同读法）。
+    from src.permissions import current_turn_tid, proxy_record_event
     from src.plan_mode import PlanModeMiddleware
+    from src.soft_sandbox import SoftSandbox
 
-    backend = _make_backend(config, extra_skill_routes=profile_spec.skill_routes if profile_spec is not None else None)  # #08: 构造一次，模型 backend 与 skills middleware 共享
+    def _soft_sandbox_sink(record: dict) -> None:
+        if permission_state is None:  # 防御：该点结构上恒非 None（参数签名 dict | None）
+            return
+        proxy_record_event(
+            permission_state,
+            current_turn_tid(permission_state),
+            str(record.get("tier") or "N"),
+            str(record.get("cmd") or ""),
+            rule="soft-sandbox",
+            outcome="越界标记",
+            evidence=(str(record.get("evidence") or "") or None),
+        )
+
+    backend = _make_backend(
+        config,
+        extra_skill_routes=profile_spec.skill_routes if profile_spec is not None else None,
+        soft_sandbox=SoftSandbox(
+            config.project_root,
+            tiers=config.proxy_tiers,
+            ledger_sink=_soft_sandbox_sink,
+        ),
+    )  # #08: 构造一次，模型 backend 与 skills middleware 共享
     skills = list(
         dict.fromkeys(
             skill_virtual_sources(config)

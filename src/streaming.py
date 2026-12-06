@@ -672,13 +672,28 @@ def run_agent_turn(  # noqa: C901
                 key = interrupt_action_key(action)
                 if key in _n_pending:
                     continue
+                cmd_text = str((action.get("args") or {}).get("command") or "")
+                # #121 P2: record execution-trust tier evidence on the N card
+                # (pure-stdlib classify, fail-closed to N; label omitted on N).
+                from src.exec_tiers import classify_execution, tier_label
+
+                evidence = None
+                try:
+                    ctier, cev = classify_execution(
+                        cmd_text, permission_state.get("project_root")
+                    )
+                    if ctier != TIER_N:
+                        evidence = tier_label(ctier, cev)
+                except Exception:
+                    evidence = None
                 entry = proxy_record_event(
                     permission_state,
                     thread_id,
                     TIER_N,
-                    str((action.get("args") or {}).get("command") or ""),
+                    cmd_text,
                     None,
                     "待审批",
+                    evidence=evidence,
                 )
                 if entry is not None:
                     _n_pending[key] = entry

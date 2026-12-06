@@ -29,6 +29,12 @@ reasoning-blind（缺省 True）：prompt 可信来源 = 最后用户消息（�
 
 审计：每次非缓存裁决追加一条 jsonl 记录到 cfg["audit_log"]
 （缺省 ~/.jarvis/logs/proxy-review.jsonl）；写失败静默（审计不影响门链路）。
+
+#121 P3 裁决层升级：/proxy on 默认开裁决（config 缺省 enabled=True；proxy 总开关
+关闭时门三条件不满足，零行为变化不变量仍成立）。script_aware（缺省 True）：T3
+（脚本档）自动读目标脚本（≤8000 字）注入「被审脚本」段；读失败 / 超限保守判
+narrow=False。scope_is_narrow 分档化：T0/T1/T2→True，T3→脚本可读，T4/无档→False。
+断路器 3 连拒 / 50 窗口 10 拒、OVERRIDE_CAP=10、审计 jsonl 语义不变。
 """
 from __future__ import annotations
 
@@ -40,6 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.permissions import (
+    PROXY_CLASSIFY_KEY,
     PROXY_REVIEW_BREAKERS_KEY,
     PROXY_REVIEW_KEY,
     PROXY_REVIEW_LAST_KEY,
@@ -68,6 +75,9 @@ _BreakerState = dict  # {"streak": int, "window": list, "tripped": bool}
 _CONTEXT_AWARE_MAX_MSGS = 3   # 最多取 3 条最近用户消息（含最后一条）
 _DIFF_CAP = 2000              # diff 摘要总大小上限（git diff --stat 输出）
 _DIFF_TIMEOUT_S = 10          # 只读 git 探查子进程超时
+
+# #121 P3: script_aware 自动读目标脚本注入「被审脚本」段（T3 脚本档）
+_SCRIPT_CAP = 8000            # 脚本注入上限（字符）；超限不注入、判 narrow=False 保守
 
 
 def clear_review_cache() -> None:
@@ -104,6 +114,9 @@ def _probe_stage2(
     project_root: object,
     state: dict,
     requester: dict | None = None,
+    tier: str | None = None,
+    script_text: str = "",
+    script_ok: bool = False,
 ) -> tuple[dict, str]:
     """#22: context_aware 二阶段有界只读探查（只松动、不收紧）。
 
@@ -114,14 +127,14 @@ def _probe_stage2(
     """
     if not bool(cfg.get("context_aware")):
         return {}, ""
-    probe_prompt = _build_review_prompt(cfg, tool, args, request, user_text, project_root, probed=True, requester=requester)
+    probe_prompt = _build_review_prompt(cfg, tool, args, request, user_text, project_root, probed=True, requester=requester, script_text=script_text)
     v2, _n2 = _decide(cfg, state.get(PROXY_REVIEW_MODEL_KEY), probe_prompt)
     if not v2:
         return v2, "ask"
     return v2, review_outcome(
         str(v2.get("risk", "")),
         str(v2.get("authorization", "")),
-        scope_is_narrow(tool, args),
+        scope_is_narrow(tool, args, tier, script_ok),
     )
 
 
@@ -145,6 +158,35 @@ def _pending_requester(pending) -> dict | None:
     }
 
 
+def _record_breaker_fallback(state, tool, tid):
+    """#21 Record one fallback audit entry for a tripped per-thread breaker."""
+    rec = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "tool": tool,
+        "outcome": "ask",
+        "risk": "",
+        "authorization": "",
+        "rationale": "",
+        "note": "断路器已触发：该线程裁决层停用，回落人工审批",
+        "fingerprint": "",
+        "thread_id": tid,
+        "cache_hit": False,
+        "breaker_tripped": True,
+    }
+    _record_last(state, rec)
+
+
+def _apply_cached_verdict(state, fp):
+    """Copy the cached verdict into the last-record slot; None on cache miss."""
+    cached = _cache_lookup(fp)
+    if cached is None:
+        return None
+    last = dict(cached)
+    last["cache_hit"] = True
+    _record_last(state, last)
+    return last
+
+
 def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = None) -> bool:
     """裁决一次 ask 是否升级放行。True = 自动放行（when 不中断）；False = 维持原审批。"""
     if state is None or not tool:
@@ -154,45 +196,32 @@ def proxy_review_upgrade(state: dict, tool: str, args: dict, request: object = N
         return False
     # #21: 断路器已触发 → 该线程停用裁决层：不调模型 / 不写审计 / 不写缓存，回落人工审批
     if breaker_tripped(state, tid):
-        rec = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "tool": tool,
-            "outcome": "ask",
-            "risk": "",
-            "authorization": "",
-            "rationale": "",
-            "note": "断路器已触发：该线程裁决层停用，回落人工审批",
-            "fingerprint": "",
-            "thread_id": tid,
-            "cache_hit": False,
-            "breaker_tripped": True,
-        }
-        _record_last(state, rec)
+        _record_breaker_fallback(state, tool, tid)
         return False
     args = args if isinstance(args, dict) else {}
     user_text = _last_role_text(request, _USER_ROLES, _CONTEXT_CAP)
     fp = _fingerprint(tool, args, tid, user_text, state.get("project_root"))
-    cached = _cache_lookup(fp)
-    if cached is not None:
-        last = dict(cached)
-        last["cache_hit"] = True
-        _record_last(state, last)
-        # 缓存命中不推进断路器计数（非新的模型裁决）
+    last = _apply_cached_verdict(state, fp)
+    if last is not None:
+        # cache hits do not advance the breaker (not a fresh model verdict)
         return last.get("outcome") == "allow"
     cfg = state.get(PROXY_REVIEW_KEY) or {}
+    # #121 P3: 档位 + T3 脚本自动注入（分档 narrow + 被审脚本段）
+    tier, script_text, script_ok = _tier_context(state, tid, cfg)
     # ③: 主线有 pending 子代理审批时，把请求方（子代理名+任务）注入裁决 prompt
     requester = _pending_requester(subagent_pending_entry(state, tid))
-    prompt = _build_review_prompt(cfg, tool, args, request, user_text, state.get("project_root"), requester=requester)
+    prompt = _build_review_prompt(cfg, tool, args, request, user_text, state.get("project_root"), requester=requester, script_text=script_text)
     verdict, note = _decide(cfg, state.get(PROXY_REVIEW_MODEL_KEY), prompt)
     outcome = review_outcome(
         str(verdict.get("risk", "")),
         str(verdict.get("authorization", "")),
-        scope_is_narrow(tool, args),
+        scope_is_narrow(tool, args, tier, script_ok),
     )
     probed = False
     if outcome == "ask":
         v2, probe_outcome = _probe_stage2(
-            cfg, tool, args, request, user_text, state.get("project_root"), state, requester=requester
+            cfg, tool, args, request, user_text, state.get("project_root"), state, requester=requester,
+            tier=tier, script_text=script_text, script_ok=script_ok,
         )
         probed = bool(probe_outcome)
         if probe_outcome == "allow":
@@ -246,28 +275,65 @@ def review_outcome(risk: str, authorization: str, narrow: bool) -> str:
     return "deny"  # critical（#21）：模型否决
 
 
-def scope_is_narrow(tool: str, args: dict) -> bool:
-    """narrow-scope 纯字符串判定（不 resolve 路径、不碰文件系统）：
+def scope_is_narrow(
+    tool: str, args: dict, tier: str | None = None, script_ok: bool = False
+) -> bool:
+    """#121 P3 起 narrow-scope 判定分档化（执行档位 T0-T4 驱动）：
 
-    - write_file/edit_file：单一具体路径（非空、无 glob 通配、非逗号多路径）；
-      edit_file 另需锚点 old_str/pattern 非空（无锚点 = 盲改，不 narrow）；
-    - delete：单一具体文件路径；
-    - execute 与其他工具一律 False（命令副作用面无法按字符串收窄）。
+    - tier T0/T1/T2（只读 / 开发循环 / 未分档结构）→ True（副作用面有界）；
+    - tier T3（脚本档）→ 取 script_ok（目标脚本可读且 ≤_SCRIPT_CAP；inline
+      脚本内容已在参数段呈现，记 True；读失败 / 超限 → False 保守）；
+    - tier T4（危险）/ 无档位（None，未分类 fail-closed）→ False。
+
+    未传 tier（旧调用 / 纯字符串路径）→ False（保守，旧字符串规则退役）。
     """
     if not isinstance(args, dict):
         return False
-    if tool in ("write_file", "edit_file"):
-        path = args.get("file_path", args.get("path"))
-        if not _is_single_concrete_path(path):
-            return False
-        if tool == "edit_file":
-            anchor = args.get("old_str", args.get("pattern"))
-            if not isinstance(anchor, str) or not anchor.strip():
-                return False
+    if tier in ("T0", "T1", "T2"):
         return True
-    if tool == "delete":
-        return _is_single_concrete_path(args.get("path", args.get("file_path")))
+    if tier == "T3":
+        return bool(script_ok)
     return False
+
+
+def _tier_context(
+    state: dict, tid: str, cfg: dict
+) -> tuple[str | None, str, bool]:
+    """#121 P3: 取当前线程 classify 档位 + T3 脚本自动注入上下文。
+
+    返回 (tier, script_text, script_ok)：
+    - 档位读 P2 classify 缓存（state[PROXY_CLASSIFY_KEY][tid]），无档 → (None, "", False)；
+    - T3 且 cfg script_aware（缺省 True）→ 自动读目标脚本（inline 记 ok 不注入；
+      相对路径以 project_root 为基准；读失败 / 超限 → script_ok=False 保守）；
+    - 非 T3 / script_aware 关 → ("", False)（无「被审脚本」段）。
+    fail-closed：任何异常 / 缺数据 → (tier, "", False)，不炸裁决链路。
+    """
+    rec = (state.get(PROXY_CLASSIFY_KEY) or {}).get(tid)
+    tier = rec.get("tier") if isinstance(rec, dict) else None
+    if tier != "T3":
+        return (tier, "", False)
+    if not bool(cfg.get("script_aware", True)):
+        return ("T3", "", False)
+    try:
+        ev = rec.get("evidence") or {}
+        if not isinstance(ev, dict):
+            return ("T3", "", False)
+        if ev.get("inline"):
+            # inline 脚本内容已随参数段呈现，无需再读文件
+            return ("T3", "", True)
+        script = str(ev.get("script") or "").strip()
+        if not script:
+            return ("T3", "", False)
+        path = script if os.path.isabs(script) else os.path.join(
+            str(state.get("project_root") or ""), script)
+        if not os.path.isfile(path):
+            return ("T3", "", False)
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        ok = len(text) <= _SCRIPT_CAP
+        return ("T3", text if ok else "", ok)
+    except Exception:  # noqa: BLE001 - fail-closed，读失败判保守
+        return ("T3", "", False)
 
 
 def _gate_active(state: dict, tid: str) -> bool:
@@ -306,7 +372,7 @@ def _record_last(state: dict, record: dict) -> None:
 
 def _build_review_prompt(
     cfg: dict, tool: str, args: dict, request: object, user_text: str, project_root: object,
-    probed: bool = False, requester: dict | None = None,
+    probed: bool = False, requester: dict | None = None, script_text: str = "",
 ) -> str:
     reasoning_blind = bool(cfg.get("reasoning_blind", True))
     tool_result = "" if reasoning_blind else _last_role_text(request, _TOOL_ROLES, _CONTEXT_CAP)
@@ -343,6 +409,9 @@ def _build_review_prompt(
     policy_extra = str(cfg.get("policy_extra") or "").strip()
     if policy_extra:
         sections.append("### 额外策略（用户自定义）\n" + policy_extra)
+    if script_text:
+        # #121 P3: T3 脚本档 script_aware 自动注入被审脚本（≤_SCRIPT_CAP）
+        sections.append("### 被审脚本（自动注入）\n" + script_text)
     sections += [
         "判定口径：",
         "- risk = 该调用失败或被滥用时的潜在损害。low=几乎无害；medium=局部且可恢复；"
