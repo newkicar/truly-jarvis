@@ -41,6 +41,7 @@ from src.permissions import (
     build_permission_interrupts,
     build_permission_interrupts_extended,
     build_permission_interrupts_from_state,
+    inject_hard_sandbox_state,
     inject_proxy_review_deps,
     inject_proxy_rules,
     inject_proxy_tiers,
@@ -252,7 +253,7 @@ def _make_proxy_review_model(
     return main_model
 
 
-def _make_backend(config: Config, extra_skill_routes=None, *, soft_sandbox=None) -> CompositeBackend:
+def _make_backend(config: Config, extra_skill_routes=None, *, soft_sandbox=None, hard_sandbox=None) -> CompositeBackend:
     from src.path_policy import apply_unrestricted_paths
     from src.shell_backend import InheritedEnvShellBackend
 
@@ -299,6 +300,8 @@ def _make_backend(config: Config, extra_skill_routes=None, *, soft_sandbox=None)
         prefix_map=prefix_map,
         # #121 P4a：软沙箱（越界写标记而非拦截）；None = 未启用（零开销，harness_capabilities 探测路径）。
         soft_sandbox=soft_sandbox,
+        # #126 P4b：硬沙箱（OS 层拦截 best-effort）；None = 未启用（零开销）。
+        hard_sandbox=hard_sandbox,
     )
     # tui-ux4-hotfix #04: /workspace/ 路由专用虚拟模式 FilesystemBackend——
     # 共享 InheritedEnvShellBackend(virtual_mode=False) 时 ls/glob 上报真实磁盘绝对路径，
@@ -548,6 +551,37 @@ def build_agent(  # noqa: C901
             evidence=(str(record.get("evidence") or "") or None),
         )
 
+    # #126 P4b 硬沙箱：越界写 OS 层拦截（Windows Job 收容 / Linux Landlock+seccomp）；
+    # 事件进 proxy ledger（rule=hard-sandbox）；平台不支持自动降级 P4a 软语义（AC#5）。
+    from src.hard_sandbox import HardSandbox
+
+    def _hard_sandbox_sink(record: dict) -> None:
+        if permission_state is None:
+            return
+        proxy_record_event(
+            permission_state,
+            current_turn_tid(permission_state),
+            str(record.get("tier") or "N"),
+            str(record.get("cmd") or ""),
+            rule="hard-sandbox",
+            outcome=("OS层处置" if record.get("active") else "降级软语义"),
+            evidence=(str(record.get("evidence") or "") or None),
+        )
+
+    sandbox_cfg = config.sandbox if isinstance(getattr(config, "sandbox", None), dict) else {}
+    hard_sandbox = None
+    if bool(sandbox_cfg.get("hard", True)):
+        hard_sandbox = HardSandbox(
+            config.project_root,
+            write_roots=tuple(sandbox_cfg.get("write_roots") or ("project", "temp")),
+            network_default_off=bool(sandbox_cfg.get("network_default_off", True)),
+            network_whitelist=tuple(sandbox_cfg.get("network_whitelist") or ()),
+            ledger_sink=_hard_sandbox_sink,
+        )
+    inject_hard_sandbox_state(
+        permission_state,
+        hard_sandbox.caps if hard_sandbox is not None else None,
+    )
     backend = _make_backend(
         config,
         extra_skill_routes=profile_spec.skill_routes if profile_spec is not None else None,
@@ -556,6 +590,7 @@ def build_agent(  # noqa: C901
             tiers=config.proxy_tiers,
             ledger_sink=_soft_sandbox_sink,
         ),
+        hard_sandbox=hard_sandbox,
     )  # #08: 构造一次，模型 backend 与 skills middleware 共享
     skills = list(
         dict.fromkeys(

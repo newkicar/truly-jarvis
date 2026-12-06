@@ -37,6 +37,7 @@ from deepagents.backends.local_shell import DEFAULT_EXECUTE_TIMEOUT, LocalShellB
 from deepagents.backends.protocol import ExecuteResponse
 
 if TYPE_CHECKING:
+    from src.hard_sandbox import HardSandbox
     from src.soft_sandbox import SoftSandbox
 
 
@@ -152,6 +153,7 @@ class InheritedEnvShellBackend(LocalShellBackend):
         virtual_prefixes: tuple[str, ...] = (),
         prefix_map: dict[str, str] | None = None,
         soft_sandbox: SoftSandbox | None = None,
+        hard_sandbox: HardSandbox | None = None,
     ) -> None:
         super().__init__(
             root_dir=root_dir,
@@ -170,6 +172,8 @@ class InheritedEnvShellBackend(LocalShellBackend):
         self._virtual_path_re = re.compile(rf"(?<![:\w])/(?:{alt})(?![\w])", re.IGNORECASE)
         # #121 P4a：软沙箱（越界写标记而非拦截）；None = 未启用（零开销）。
         self.soft_sandbox = soft_sandbox
+        # #126 P4b：硬沙箱（OS 层拦截 best-effort）；None = 未启用（零开销）。
+        self.hard_sandbox = hard_sandbox
 
     def _resolve_path(self, key: str) -> Path:
         """覆写 virtual_mode=False 的路径解析（规则见 resolve_virtual_mode_false_path）。
@@ -248,6 +252,10 @@ class InheritedEnvShellBackend(LocalShellBackend):
             if self.soft_sandbox is not None
             else None
         )
+        # #126 P4b：执行前硬沙箱预判（越界才产出 pre dict；POSIX preexec 材料就绪）。
+        hard_sbx = self.hard_sandbox
+        hard_pre = hard_sbx.before_execute(command) if hard_sbx is not None else None
+        hard_pre_exec = (hard_sbx.popen_kwargs() or {}).get("preexec_fn") if hard_sbx is not None else None
 
         try:
             proc = subprocess.Popen(  # noqa: S603
@@ -261,7 +269,8 @@ class InheritedEnvShellBackend(LocalShellBackend):
                 errors="replace",  # GBK/UTF-8 混杂输出不炸管道（deepagents 未传此参）
                 env=self._env,
                 cwd=str(self.cwd),
-                start_new_session=_IS_POSIX,  # POSIX 新进程组 → killpg 整树停止；Windows 为 no-op
+                start_new_session=(_IS_POSIX and hard_pre_exec is None),  # #126 P4b 硬沙箱 preexec 自调 setsid，与 start_new_session 互斥；Windows 为 no-op
+                preexec_fn=hard_pre_exec,  # #126 P4b：POSIX 子进程侧 Landlock+seccomp；None=旧行为，Windows 上 Popen 忽略此参
             )
         except Exception as e:  # noqa: BLE001
             return ExecuteResponse(
@@ -273,6 +282,9 @@ class InheritedEnvShellBackend(LocalShellBackend):
         holder = _TrackedProc(proc)
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS[holder.proc.pid] = holder
+        # #126 P4b：Windows Job 进程树收容（惰性 SetInformationJobObject +
+        # AssignProcessToJobObject）；POSIX/降级 → ""。失败注记一次性 latch。
+        hard_attach_note = hard_sbx.attach(holder.proc) if hard_sbx is not None else ""
         timed_out = False
         try:
             try:
@@ -331,6 +343,12 @@ class InheritedEnvShellBackend(LocalShellBackend):
             advisory = self.soft_sandbox.after_execute(command, sandbox_pre)
             if advisory:
                 output = output + advisory
+        # #126 P4b：执行后硬沙箱处置（OS 层拦截/降级标记 + ledger rule=hard-sandbox；
+        # Popen 失败早退路径不附，与软沙箱同纪律）。
+        if hard_sbx is not None:
+            hnote = hard_sbx.after_execute(command, hard_pre, hard_attach_note)
+            if hnote:
+                output = output + hnote
 
         return ExecuteResponse(
             output=output,
