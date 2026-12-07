@@ -87,3 +87,8 @@ tests/.tmp_subagent_hitl/
 
 # 本机 pytest basetemp（绕过 base temp WinError 5 中毒的自建目录）
 /pytest-tmp/
+
+# 本地工作草稿（根级 scratch / 临时脚本，不入仓库）
+.scratch_*
+scratch_*
+_*.ps1
