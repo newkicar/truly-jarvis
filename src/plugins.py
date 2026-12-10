@@ -1,0 +1,318 @@
+"""Javis 插件系统核心（#132）：三层发现 / manifest 加载（fail-soft）/ 载荷合并——纯函数。
+
+设计决策 D1–D8 见 .scratch/javis-plugin/research.md。本模块零副作用：
+- 绝不创建目录（shared 层只读挂载；无插件时行为零差异）；
+- 不执行插件代码（manifest 纯数据，D6：载荷只能经 mcps / agents / skills 既有扩展点
+  流入，HITL 审批 / vault 写保护 / YOLO 线程级 / 虚拟前缀拦截等代码层地板均不可绕过）；
+- 不联网（marketplace 安装另由 #137 承担）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+from src.config_agents import RESERVED_AGENT_NAMES
+from src.project_paths import agents_home as _default_agents_home
+from src.project_paths import user_home as _default_user_home
+
+__all__ = [
+    "PluginManifest",
+    "PluginPayloads",
+    "PluginRoot",
+    "discover_plugin_roots",
+    "load_plugin_manifests",
+    "merged_plugin_payloads",
+]
+
+PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
+_MANIFEST_DIR = ".jarvis-plugin"
+_MANIFEST_FILE = "plugin.json"
+_KNOWN_KEYS = frozenset({"name", "mcps", "agents", "skills"})
+_LAYER_ORDER = ("shared", "project", "user")
+
+
+@dataclass(frozen=True)
+class PluginRoot:
+    """一层插件发现根：其下每个子目录 = 一个插件。"""
+
+    path: Path
+    layer: str
+
+
+@dataclass(frozen=True)
+class PluginManifest:
+    """单个插件的 fail-soft 解析结果；未知键原样保留在 raw（D2）。"""
+
+    name: str
+    layer: str
+    plugin_dir: Path
+    manifest_path: Path
+    mcps: dict = field(default_factory=dict)
+    agents: dict = field(default_factory=dict)
+    skills: tuple[Path, ...] = ()
+    raw: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ManifestLoadResult:
+    """加载结果：有效 manifest（shadow 消解后按低→高层排序）+ 全部 fail-soft 警告。"""
+
+    manifests: tuple[PluginManifest, ...]
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PluginPayloads:
+    """合并后的插件载荷：mcps {"servers": {...}} / agents {name: spec} / skills 去重路径元组。"""
+
+    mcps: dict
+    agents: dict
+    skills: tuple[Path, ...]
+    warnings: tuple[str, ...]
+
+
+def _layer_rank(layer: str) -> int:
+    """层序：shared < project < user（低层在前）；未知层排最后。"""
+    return _LAYER_ORDER.index(layer) if layer in _LAYER_ORDER else len(_LAYER_ORDER)
+
+
+def discover_plugin_roots(
+    project_root: Path,
+    *,
+    user_home: Path | None = None,
+    agents_home: Path | None = None,
+) -> tuple[PluginRoot, ...]:
+    """按低→高层序发现插件根（D1：三层发现）。
+
+    - shared: <agents_home>/plugins（默认 ~/.agents/plugins，只读挂载，最低优先）；
+    - project: <project_root>/.jarvis/plugins；
+    - user: <user_home>/plugins（默认 ~/.jarvis/plugins，最高优先）。
+
+    只返回实际存在的目录，本次调用不创建任何目录（shared 层 mkdir 越权，零差异保证）。
+    """
+    shared_home = Path(agents_home) if agents_home is not None else _default_agents_home()
+    global_home = Path(user_home) if user_home is not None else _default_user_home()
+    candidates = (
+        (shared_home / "plugins", "shared"),
+        (Path(project_root) / ".jarvis" / "plugins", "project"),
+        (global_home / "plugins", "user"),
+    )
+    return tuple(PluginRoot(path=p, layer=layer) for p, layer in candidates if p.is_dir())
+
+
+def load_plugin_manifests(
+    roots: Iterable[PluginRoot | Path],
+) -> ManifestLoadResult:
+    """按低→高层序遍历各根，加载并 fail-soft 解析每个插件的 manifest。
+
+    单个插件任何问题（缺 manifest / 不可读 / 顶层非对象 / name 缺失或不合法 /
+    段类型错误）都隔离告警，不影响其他插件（#134 安全地板 D6 的「坏插件隔离」项）。
+    同名插件按层序 last-write-wins，被 shadow 者出警告。
+    """
+    warnings: list[str] = []
+    loaded: list[PluginManifest] = []
+    for root in roots:
+        pr = root if isinstance(root, PluginRoot) else PluginRoot(path=Path(root), layer="project")
+        if not pr.path.is_dir():
+            continue
+        for child in sorted(pr.path.iterdir()):
+            if not child.is_dir() or child.name.startswith((".", "__")):
+                continue
+            manifest = _load_one_plugin(child, pr.layer, warnings)
+            if manifest is not None:
+                loaded.append(manifest)
+    winners = _resolve_shadowing(loaded, warnings)
+    return ManifestLoadResult(manifests=winners, warnings=tuple(warnings))
+
+
+def _load_one_plugin(child: Path, layer: str, warnings: list[str]) -> PluginManifest | None:
+    manifest_path = child / _MANIFEST_DIR / _MANIFEST_FILE
+    if not manifest_path.is_file():
+        warnings.append(f"插件「{child.name}」（{layer} 层）缺 manifest（{_MANIFEST_DIR}/{_MANIFEST_FILE}），已跳过")
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        warnings.append(f"插件「{child.name}」（{layer} 层）manifest 不可读（{exc}），已跳过")
+        return None
+    if not isinstance(raw, dict):
+        warnings.append(f"插件「{child.name}」（{layer} 层）manifest 顶层应为对象，实际为 {type(raw).__name__}，已跳过")
+        return None
+    name = raw.get("name")
+    if not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name):
+        warnings.append(f"插件「{child.name}」（{layer} 层）name 缺失或不合法（须匹配 {PLUGIN_NAME_RE.pattern}），已跳过")
+        return None
+    for key in raw:
+        if key not in _KNOWN_KEYS:
+            warnings.append(f"插件「{name}」（{layer} 层）manifest 未知键 {key!r}，已忽略")
+    return PluginManifest(
+        name=name,
+        layer=layer,
+        plugin_dir=child,
+        manifest_path=manifest_path,
+        mcps=_parse_mcps_section(raw.get("mcps"), name, layer, warnings),
+        agents=_parse_agents_section(raw.get("agents"), name, layer, warnings),
+        skills=_parse_skills_section(raw.get("skills"), child, name, layer, warnings),
+        raw=raw,
+    )
+
+
+def _parse_mcps_section(value: object, pname: str, layer: str, warnings: list[str]) -> dict:
+    """解析 mcps 段 → {"servers": {...}}；非对象 server 条目逐条剔除（D6：MCP 限 local-stdio/remote）。"""
+    if value is None:
+        return {"servers": {}}
+    if not isinstance(value, dict):
+        warnings.append(f"插件「{pname}」（{layer} 层）mcps 段应为对象，已忽略")
+        return {"servers": {}}
+    servers_raw = value.get("servers")
+    if servers_raw is None:
+        return {"servers": {}}
+    if not isinstance(servers_raw, dict):
+        warnings.append(f"插件「{pname}」（{layer} 层）mcps.servers 应为对象，已忽略")
+        return {"servers": {}}
+    servers: dict = {}
+    for sname, entry in servers_raw.items():
+        if isinstance(entry, dict):
+            servers[sname] = entry
+        else:
+            warnings.append(f"插件「{pname}」（{layer} 层）MCP server「{sname}」配置应为对象，已剔除")
+    return {"servers": servers}
+
+
+def _parse_agents_section(value: object, pname: str, layer: str, warnings: list[str]) -> dict:
+    """解析 agents 段 → {name: spec}；对象与数组两种写法都接受（数组项须有非空 name）。
+
+    保留名不在解析层拦截，统一由 merged_plugin_payloads 按 D6 剔除。
+    """
+    if value is None:
+        return {}
+    out: dict = {}
+    if isinstance(value, dict):
+        for aname, spec in value.items():
+            if isinstance(spec, dict):
+                out[aname] = spec
+            else:
+                warnings.append(f"插件「{pname}」（{layer} 层）子代理 {aname!r} 定义应为对象，已剔除")
+        return out
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            if not isinstance(item, dict):
+                warnings.append(f"插件「{pname}」（{layer} 层）agents 数组第 {idx} 项应为对象，已跳过")
+                continue
+            aname = item.get("name")
+            if not isinstance(aname, str) or not aname:
+                warnings.append(f"插件「{pname}」（{layer} 层）agents 数组第 {idx} 项缺 name，已跳过")
+                continue
+            out[aname] = item
+        return out
+    warnings.append(f"插件「{pname}」（{layer} 层）agents 段应为对象或数组，已忽略")
+    return {}
+
+
+def _parse_skills_section(
+    value: object, plugin_dir: Path, pname: str, layer: str, warnings: list[str]
+) -> tuple[Path, ...]:
+    """解析 skills 段 → 解析后路径元组；相对路径相对插件根目录，目录不存在即剔除（fail-soft 隔离）。"""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        warnings.append(f"插件「{pname}」（{layer} 层）skills 段应为字符串数组，已忽略")
+        return ()
+    skills: list[Path] = []
+    for entry in value:
+        target = Path(entry)
+        resolved = target if target.is_absolute() else plugin_dir / target
+        if resolved.is_dir():
+            skills.append(resolved)
+        else:
+            warnings.append(f"插件「{pname}」（{layer} 层）skills 条目 {entry!r} 不存在（{resolved}），已忽略")
+    return tuple(skills)
+
+
+def _resolve_shadowing(loaded: list[PluginManifest], warnings: list[str]) -> tuple[PluginManifest, ...]:
+    by_name: dict[str, PluginManifest] = {}
+    for manifest in loaded:
+        previous = by_name.get(manifest.name)
+        if previous is not None:
+            warnings.append(f"插件「{manifest.name}」：{manifest.layer} 层 shadow {previous.layer} 层同名插件，低层已忽略")
+        by_name[manifest.name] = manifest
+    return tuple(sorted(by_name.values(), key=lambda m: _layer_rank(m.layer)))
+
+
+def _merge_mcps(
+    ordered: tuple[PluginManifest, ...], config_mcps: dict | None, warnings: list[str]
+) -> dict:
+    """mcps 合并：插件低→高 update；jarvis.json config 最后应用，同名 config 胜出（出警告）。"""
+    servers: dict = {}
+    for manifest in ordered:
+        servers.update(manifest.mcps.get("servers", {}))
+    cfg_servers = config_mcps.get("servers") if isinstance(config_mcps, dict) else None
+    if not isinstance(cfg_servers, dict):
+        cfg_servers = {}
+    for name, entry in cfg_servers.items():
+        if name in servers:
+            warnings.append(f"jarvis.json 同名 MCP server「{name}」胜出，插件版本已忽略")
+        servers[name] = entry
+    return {"servers": servers}
+
+
+def _merge_agents(
+    ordered: tuple[PluginManifest, ...], config_agents: dict | None, warnings: list[str]
+) -> dict:
+    """agents 合并：保留名剔除（D6 地板）；跨插件同名高层胜；jarvis.json config 同名胜出。"""
+    agents: dict = {}
+    for manifest in ordered:
+        for aname, spec in manifest.agents.items():
+            if aname in RESERVED_AGENT_NAMES:
+                warnings.append(f"插件「{manifest.name}」子代理 {aname!r} 与内置保留名冲突，已剔除（D6：保留名不可覆盖）")
+                continue
+            if aname in agents:
+                warnings.append(f"子代理 {aname!r}：{manifest.layer} 层插件「{manifest.name}」版本覆盖先层版本")
+            agents[aname] = spec
+    if config_agents:
+        for aname, spec in config_agents.items():
+            if aname in agents:
+                warnings.append(f"jarvis.json 同名子代理 {aname!r} 胜出，插件版本已忽略")
+            agents[aname] = spec
+    return agents
+
+
+def _dedup_skills(ordered: tuple[PluginManifest, ...]) -> tuple[Path, ...]:
+    """skills 去重：同一路径（大小写/规范化不敏感）只保留首个（低层优先）。"""
+    seen: set[str] = set()
+    skills: list[Path] = []
+    for manifest in ordered:
+        for path in manifest.skills:
+            key = os.path.normcase(os.path.normpath(str(path)))
+            if key not in seen:
+                seen.add(key)
+                skills.append(path)
+    return tuple(skills)
+
+
+def merged_plugin_payloads(
+    manifests: Iterable[PluginManifest],
+    *,
+    config_mcps: dict | None = None,
+    config_agents: dict | None = None,
+) -> PluginPayloads:
+    """把有效 manifest 合并为插件载荷（D2/D3：mcps/agents 仅追加，P0 不新增工具/中间件/prompt）。
+
+    - mcps：插件按低→高层序依次 update（高层自然 shadow 低层）；jarvis.json 的
+      config_mcps 最后应用，同名时 config 胜出（出警告）；
+    - agents：保留名直接剔除（D6 地板）；跨插件同名高层胜（出警告）；
+      jarvis.json 的 config_agents 同名胜出（出警告）；
+    - skills：同一路径去重（大小写不敏感），保持低→高层序。
+    """
+    warnings: list[str] = []
+    ordered = tuple(sorted(list(manifests), key=lambda m: _layer_rank(m.layer)))
+    return PluginPayloads(
+        mcps=_merge_mcps(ordered, config_mcps, warnings),
+        agents=_merge_agents(ordered, config_agents, warnings),
+        skills=_dedup_skills(ordered),
+        warnings=tuple(warnings),
+    )
