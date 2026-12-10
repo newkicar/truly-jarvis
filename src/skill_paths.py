@@ -53,6 +53,7 @@ def discover_skill_layers(config: Config) -> tuple[SkillLayer, ...]:
     issue-133：插件 skill 层（shared < plugin < user 全局 < project）：每个插件
     skill 目录编号挂载 /plugin-skills/NN/ 虚拟路径；显式安装，不受
     share_agent_skills 门控（ADR 记一笔，#138）。只读挂载，绝不 mkdir；无插件时零差异。
+    #135：jarvis.json plugins 段透传（per-plugin enabled / path 覆盖，config 层最高优先），缺失 = 零 diff。
     """
     layers: list[SkillLayer] = []
 
@@ -66,7 +67,11 @@ def discover_skill_layers(config: Config) -> tuple[SkillLayer, ...]:
 
     # issue-133: 插件 skill 层——三层插件根（shared < project < user）的 manifest
     # skills 条目合并去重后逐目录编号挂载；无插件 = 空迭代，零差异。
-    for idx, plugin_dir in enumerate(discover_plugin_skill_paths(config.project_root), start=1):
+    # issue-135: 送 jarvis.json plugins 段（per-plugin enabled / path 覆盖；缺失 = 零 diff）
+    plugin_cfg = getattr(config, "plugins", None)
+    for idx, plugin_dir in enumerate(
+        discover_plugin_skill_paths(config.project_root, plugin_cfg=plugin_cfg), start=1
+    ):
         layers.append(SkillLayer(f"{PLUGIN_SKILLS_VPATH}{idx:02d}/", plugin_dir.resolve()))
 
     user_skills = user_home() / "skills"

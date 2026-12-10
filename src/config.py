@@ -202,6 +202,9 @@ class Config:
     rag_embed_model: str
     execution_max_steps: int
     tui: dict[str, object]
+    # #135: jarvis.json 顶层 plugins 段（per-plugin enabled / path 覆盖；config > manifest；
+    # 未知键保留不 fail，消费端 src.plugins 逐条 fail-soft 解析）；缺省 {} = 零 diff
+    plugins: dict = field(default_factory=dict)
     # #03: 模型图片输入能力门（auto/on/off，缺省 auto：首发多模态，被拒后路径引用重试一次）。
     model_image_input: str = "auto"
     # tui-ux15: 梦境沉淀（dream 段：enabled/cron，缺省 enabled=True、cron='0 3 * * *'）
@@ -445,6 +448,13 @@ def load_config(  # noqa: C901
     if not isinstance(agents, dict):
         agents = {}
 
+    # #135: jarvis.json 顶层 plugins 段（per-plugin enabled / path 覆盖）；原样保留（含未知键，
+    # 零破坏现有配置）；非对象 fail-soft 置空并告警
+    plugins = data.get("plugins", {})
+    if not isinstance(plugins, dict):
+        logging.warning("plugins 段应为对象，回落空配置: %r", plugins)
+        plugins = {}
+
     hooks = data.get("hooks", {})
     if not isinstance(hooks, dict):
         hooks = {}
@@ -590,6 +600,7 @@ def load_config(  # noqa: C901
         permissions=data.get("permissions", {}),
         hooks=hooks,
         agents=agents,
+        plugins=plugins,
         rag_ollama_base_url=str(rag_cfg.get("ollama_base_url", "http://localhost:11434")),
         rag_embed_model=str(rag_cfg.get("embed_model", "quentinz/bge-small-zh-v1.5")),
         execution_max_steps=max_steps,

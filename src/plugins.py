@@ -26,6 +26,9 @@ __all__ = [
     "PluginWiring",
     "discover_plugin_roots",
     "discover_plugin_skill_paths",
+    "disabled_plugin_names",
+    "filter_disabled_plugin_manifests",
+    "load_config_plugin_manifests",
     "load_plugin_manifests",
     "load_plugin_wiring",
     "merged_plugin_payloads",
@@ -35,7 +38,8 @@ PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
 _MANIFEST_DIR = ".jarvis-plugin"
 _MANIFEST_FILE = "plugin.json"
 _KNOWN_KEYS = frozenset({"name", "mcps", "agents", "skills"})
-_LAYER_ORDER = ("shared", "project", "user")
+# #135: config 层 = jarvis.json plugins.<name>.path 覆盖层（config > manifest，最高优先）
+_LAYER_ORDER = ("shared", "project", "user", "config")
 
 
 @dataclass(frozen=True)
@@ -79,7 +83,7 @@ class PluginPayloads:
 
 
 def _layer_rank(layer: str) -> int:
-    """层序：shared < project < user（低层在前）；未知层排最后。"""
+    """层序：shared < project < user < config（低层在前）；未知层排最后。"""
     return _LAYER_ORDER.index(layer) if layer in _LAYER_ORDER else len(_LAYER_ORDER)
 
 
@@ -320,13 +324,97 @@ def merged_plugin_payloads(
         warnings=tuple(warnings),
     )
 
+
+def disabled_plugin_names(plugin_cfg: dict | None) -> tuple[str, ...]:
+    """config plugins 段（jarvis.json 顶层，#135）中显式 disabled 的插件名（enabled 假值）。
+
+    条目语义：{"enabled": false} / 显式假值（False/0/""）= 禁用；缺键或缺 enabled = 启用。
+    非 dict 条目不视为禁用（由 load_config_plugin_manifests 逐条告警）。
+    """
+    if not isinstance(plugin_cfg, dict):
+        return ()
+    disabled: list[str] = []
+    for key, entry in plugin_cfg.items():
+        if isinstance(entry, dict) and not entry.get("enabled", True):
+            disabled.append(key)
+    return tuple(disabled)
+
+
+def load_config_plugin_manifests(
+    plugin_cfg: dict | None,
+    *,
+    project_root: Path,
+) -> tuple[tuple[PluginManifest, ...], tuple[str, ...]]:
+    """config plugins.<name>.path 覆盖逐条加载（layer=config 最高优先，#135 D4）。
+
+    - path 相对条目以 project_root 为基准解析、绝对条目原样（jarvis.json 路径语义一致）；
+    - 条目非对象 / path 非非空字符串 / 目标目录不存在 → 逐条 warning 跳过（fail-soft，
+      单条坏配置不影响其他条目与主流程）；
+    - 条目 enabled=false 时不加载（「disabled 优先」：载荷统一由
+      filter_disabled_plugin_manifests 剔除，path 覆盖不再生效，零告警）；
+    - 目录内 manifest name 与 config 键不同 → 告警，以 manifest name 为身份（D1）；
+    - 条目内未知键保留忽略（零破坏）。
+    返回 (有效 manifest 元组, 警告元组)。
+    """
+    warnings: list[str] = []
+    loaded: list[PluginManifest] = []
+    if not isinstance(plugin_cfg, dict):
+        return (), ()
+    for key, entry in plugin_cfg.items():
+        if not isinstance(entry, dict):
+            warnings.append(f"jarvis.json plugins 段条目 {key!r} 应为对象，已忽略")
+            continue
+        if not entry.get("enabled", True):
+            continue
+        path_raw = entry.get("path")
+        if path_raw is None:
+            continue
+        if not isinstance(path_raw, str) or not path_raw:
+            warnings.append(f"jarvis.json plugins 段 {key!r} 的 path 应为非空字符串，条目已忽略")
+            continue
+        target = Path(path_raw)
+        target = target if target.is_absolute() else Path(project_root) / target
+        if not target.is_dir():
+            warnings.append(f"jarvis.json plugins 段 {key!r} 的 path {path_raw!r} 目录不存在，已跳过")
+            continue
+        manifest = _load_one_plugin(target, "config", warnings)
+        if manifest is None:
+            continue
+        if manifest.name != key:
+            warnings.append(
+                f"jarvis.json plugins 段键 {key!r} 与目录内 manifest name {manifest.name!r} 不一致，以 manifest name 为准（D1）"
+            )
+        loaded.append(manifest)
+    return tuple(loaded), tuple(warnings)
+
+
+def filter_disabled_plugin_manifests(
+    manifests: tuple[PluginManifest, ...],
+    disabled: tuple[str, ...],
+) -> tuple[tuple[PluginManifest, ...], tuple[str, ...]]:
+    """从生效 manifest 集合剔除 config 禁用（enabled=false）的插件（#135）。
+
+    返回 (剩余 manifest, 通知文案)：每剔除一个插件出一条「已禁用」通知（disabled 匹配
+    不到任何插件时零通知 = 零 diff 保证）；被剔除插件的 mcps/agents/skills 载荷不进入合并结果。
+    """
+    disabled_set = set(disabled)
+    kept = tuple(m for m in manifests if m.name not in disabled_set)
+    notices = tuple(
+        f"插件「{m.name}」已在 jarvis.json 禁用（plugins.{m.name}.enabled=false），其载荷已剔除"
+        for m in manifests
+        if m.name in disabled_set
+    )
+    return kept, notices
+
+
 @dataclass(frozen=True)
 class PluginWiring:
     """启动接线结果（#133）：合并载荷 + 全部 fail-soft 警告 + 有效插件名。
 
     - mcps / agents 是「config 胜出」合并结果（jarvis.json 同名优先，保留名已剔除）；
       未安装插件时分别等价于 config 自身载荷（零 diff 保证，#133 AC#2）；
-    - skills 为插件 skill 目录元组（合并去重，层序 shared < project < user）。
+    - skills 为插件 skill 目录元组（合并去重，层序 shared < project < user < config）；
+      #135：config plugins 段 path 覆盖 = config 层（最高优先），enabled=false 插件已剔除。
     """
 
     mcps: dict
@@ -341,15 +429,23 @@ def discover_plugin_skill_paths(
     *,
     user_home: Path | None = None,
     agents_home: Path | None = None,
+    plugin_cfg: dict | None = None,
 ) -> tuple[Path, ...]:
-    """插件 skill 目录（#133）：三层插件根 → manifest skills 条目 → 合并去重（低→高层序）。
+    """插件 skill 目录（#133/#135）：三层插件根 + config path 覆盖 → manifest skills 条目 → 合并去重（低→高层序）。
 
+    plugin_cfg（jarvis.json 顶层 plugins 段，#135）：enabled=false 剔除载荷，
+    path 覆盖按 config 层（最高优先）加载，未知键保留不 fail。
     供 skill_paths.discover_skill_layers 挂插件 skill 层消费；只读、绝不建目录
     （无插件 = 空元组，skill 层与现状零 diff）。
     """
+    if not isinstance(plugin_cfg, dict):
+        plugin_cfg = {}
     roots = discover_plugin_roots(project_root, user_home=user_home, agents_home=agents_home)
     result = load_plugin_manifests(roots)
-    return merged_plugin_payloads(result.manifests).skills
+    cfg_manifests, _ = load_config_plugin_manifests(plugin_cfg, project_root=Path(project_root))
+    shadowed = _resolve_shadowing(tuple(result.manifests) + cfg_manifests, [])
+    kept, _ = filter_disabled_plugin_manifests(shadowed, disabled_plugin_names(plugin_cfg))
+    return merged_plugin_payloads(kept).skills
 
 
 def load_plugin_wiring(
@@ -358,16 +454,25 @@ def load_plugin_wiring(
     user_home: Path | None = None,
     agents_home: Path | None = None,
 ) -> PluginWiring:
-    """启动接线入口（#133）：三层发现 → fail-soft 加载 → 合并（config 同名胜出）。
+    """启动接线入口（#133/#135）：三层发现 + config path 覆盖 → fail-soft 加载 →
+    config enabled=false 剔除 → 合并（config 同名胜出）。
 
     纯函数零副作用；main.py（MCP 载荷 + 警告打印）、agent.py（子代理合并）各自独立
-    调用——只读重算，不共享状态。config 鸭子类型：仅用 project_root / mcps / agents。
+    调用——只读重算，不共享状态。config 鸭子类型：仅用 project_root / mcps / agents /
+    plugins（plugins 缺失或非 dict = 零 diff，#135 零破坏保证）。
     """
     project_root = Path(getattr(config, "project_root", ".")).expanduser()
+    plugin_cfg = getattr(config, "plugins", None)
+    if not isinstance(plugin_cfg, dict):
+        plugin_cfg = {}
     roots = discover_plugin_roots(project_root, user_home=user_home, agents_home=agents_home)
     result = load_plugin_manifests(roots)
+    cfg_manifests, cfg_warnings = load_config_plugin_manifests(plugin_cfg, project_root=project_root)
+    shadow_warnings: list[str] = []
+    shadowed = _resolve_shadowing(tuple(result.manifests) + cfg_manifests, shadow_warnings)
+    kept, notices = filter_disabled_plugin_manifests(shadowed, disabled_plugin_names(plugin_cfg))
     payloads = merged_plugin_payloads(
-        result.manifests,
+        kept,
         config_mcps=getattr(config, "mcps", None),
         config_agents=getattr(config, "agents", None),
     )
@@ -375,6 +480,12 @@ def load_plugin_wiring(
         mcps=payloads.mcps,
         agents=payloads.agents,
         skills=payloads.skills,
-        warnings=tuple(result.warnings) + payloads.warnings,
-        plugin_names=tuple(m.name for m in result.manifests),
+        warnings=(
+            tuple(result.warnings)
+            + tuple(cfg_warnings)
+            + tuple(shadow_warnings)
+            + tuple(notices)
+            + tuple(payloads.warnings)
+        ),
+        plugin_names=tuple(m.name for m in kept),
     )
