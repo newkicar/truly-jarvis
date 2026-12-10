@@ -225,7 +225,7 @@ class TestPluginsCommandUsage:
     def test_unknown_subcommand_shows_usage(self, sb):
         cfg = _Cfg(sb.root)
         assert plugins_command(cfg, ["/plugins", "bogus"]) == \
-            "用法: /plugins [list | validate | on <name> | off <name>]"
+            "用法: /plugins [list | validate | on <name> | off <name> | install <name> [--approve]]"
 
     def test_dispatch_plugins_list_branch(self, sb, monkeypatch):
         """dispatch_command /plugins 分支：纯文本返回、新 thread/replay 均为 None。"""

@@ -46,7 +46,7 @@ _HELP_COMMANDS = """\
   /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id）
   /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用）
   /skills       列出可用 skills（manual 需 /use 手动触发）
-  /plugins      插件管理：列 / 校验 / 启停（写回 jarvis.json plugins 段，重启生效）
+  /plugins      插件管理：列 / 校验 / 启停 / marketplace 安装（写回 jarvis.json plugins 段，重启生效）
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
   /model [名称] [档位]  运行中切模型（无参列候选；live 切换优先、必要时整 agent 重建回落）
@@ -1843,6 +1843,17 @@ def plugins_list_report(cfg) -> str:
     if disabled:
         lines.append("已禁用（jarvis.json plugins.<name>.enabled=false）: " + "、".join(disabled))
     lines.append("插件变更重启生效；启停用 /plugins on <name> | /plugins off <name>")
+
+    from src.marketplace import load_marketplace_index
+
+    entries, _index_warnings = load_marketplace_index(cfg.project_root)
+    if entries:
+        plugins_dir = cfg.project_root / ".jarvis" / "plugins"
+        installed = {p.name for p in plugins_dir.iterdir() if p.is_dir()} if plugins_dir.is_dir() else set()
+        lines.append(f"marketplace 索引（{len(entries)} 条）:")
+        for e in entries:
+            state = "已安装" if e.name in installed else "未安装"
+            lines.append(f"  - {e.name} [{e.source_type}] {state}")
     return "\n".join(lines)
 
 
@@ -1878,8 +1889,43 @@ def plugins_toggle_text(cfg, name: str, enable: bool) -> str:
             "重启生效（内存配置不自动刷新）")
 
 
+def plugins_install_report(cfg, name: str, approve: bool) -> str:
+    """#137: /plugins install <name> [--approve] — 从 marketplace 索引安装插件（纯文件）。
+
+    索引 = {project_root}/.jarvis/plugins/marketplace.json（local/url/git 三种源）。
+    网络源走 HITL 门（permissions.marketplace，默认 ask；--approve 或 allow 规则放行，
+    deny 为地板）；local 源免门。安装先进系统临时 staging、通过 manifest 校验才落盘。
+    """
+    from src.marketplace import (
+        install_marketplace_entry,
+        load_marketplace_index,
+        resolve_marketplace_entry,
+    )
+
+    entries, warnings = load_marketplace_index(cfg.project_root)
+    if not entries:
+        lines = ["无 marketplace 索引（.jarvis/plugins/marketplace.json，先创建）"]
+        lines.extend(warnings)
+        return "\n".join(lines)
+    entry = resolve_marketplace_entry(entries, name)
+    if entry is None:
+        lines = ["未找到插件 " + name + "；可用: " + "、".join(e.name for e in entries)]
+        lines.extend(warnings)
+        return "\n".join(lines)
+    result = install_marketplace_entry(
+        cfg.project_root, entry, approve=approve,
+        permissions=getattr(cfg, "permissions", None),
+    )
+    if result.ok:
+        out = [result.message, "插件已安装，重启生效"]
+        if result.manifest_warning:
+            out.append(result.manifest_warning)
+        return "\n".join(out)
+    return result.message
+
+
 def plugins_command(cfg, parts: list[str]) -> str:
-    """#136: /plugins [list|validate|on <name>|off <name>] — 插件管理（CLI 与 TUI 共用）。"""
+    """#136/#137: /plugins [list|validate|on <name>|off <name>|install <name> [--approve]] — 插件管理（CLI 与 TUI 共用）。"""
     sub = parts[1].lower() if len(parts) > 1 else "list"
     if sub in ("", "list"):
         return plugins_list_report(cfg)
@@ -1889,7 +1935,12 @@ def plugins_command(cfg, parts: list[str]) -> str:
         if len(parts) != 3:
             return "用法: /plugins on <name> | /plugins off <name>"
         return plugins_toggle_text(cfg, parts[2], sub == "on")
-    return "用法: /plugins [list | validate | on <name> | off <name>]"
+    if sub == "install":
+        rest = parts[2:]
+        if len(rest) < 1 or (len(rest) == 2 and rest[1] != "--approve"):
+            return "用法: /plugins install <name> [--approve]"
+        return plugins_install_report(cfg, rest[0], len(rest) == 2)
+    return "用法: /plugins [list | validate | on <name> | off <name> | install <name> [--approve]]"
 
 
 def yolo_command_text(permission_state: dict | None, thread_id: str, raw_command: str) -> str:
