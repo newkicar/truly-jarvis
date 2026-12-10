@@ -119,3 +119,17 @@ middleware / 工具 / prompt 的假设**成立**。插件功能与 deepagents �
 5. #137 marketplace install 只做纯文件操作（对标 codex `install_remote_plugin_bundle`
    的缓存拷贝语义；URL 源人工审批后才拉取，无代码执行）。
 6. 测试纪律：新测试 `os.makedirs` 自建目录，禁用 `tmp_path` / `tempfile.mkdtemp`。
+
+
+## 五、D6 安全地板逐条核对（#134，tests/test_plugin_security.py 一一对应）
+
+| D6 地板项 | 核对测试 |
+| --- | --- |
+| manifest 纯数据、无代码执行 | `TestSecurityFloor.test_no_exec_eval_import_primitives`（AST 扫描无 exec/eval/__import__）、`test_plugin_core_import_closure_is_inert`（import 闭包 = {src.config_agents, src.project_paths} ∪ stdlib，不触碰 permissions/vault/shell/resilience 地板模块）、`test_hostile_manifest_stays_inert_data`（敌意 manifest 合并后全载荷叶子无可调用对象） |
+| 只可追加三类载荷，不可删/覆盖内置 | `TestSecurityFloor.test_payload_has_only_three_appendable_kinds`（PluginPayloads 字段恰为 mcps/agents/skills/warnings）+ `TestAppendOnlySemantics`（config 同名胜出 + warning；跨层只追加）+ `TestAgentBuilderFloor.test_reserved_names_double_floor`（保留名 researcher/knowledge_keeper/general-purpose 在合并层与构建层双重剔除） |
+| 不绕过 HITL 默认 ask | `TestAgentBuilderFloor.test_arbitrary_tools_key_dropped`（deny middleware 随源注入，插件 agents 走与 jarvis.json 相同管道）、`test_permissions_go_through_same_hitl_pipeline`（permissions 段走 build_permission_interrupts，无审批旁路） |
+| VaultWriteGuard / sandbox tiers / YOLO 线程级 / InheritedEnvShellBackend 虚拟前缀守卫 / doom-loop + no-progress 熔断 | 插件载荷仅经 mcps/agents/skills 三个既有扩展点流入；`src/plugins.py` 的 import 闭包不触碰任何地板模块（`test_plugin_core_import_closure_is_inert`）；agent 构建路径 `build_config_subagents` 统一包裹 ToolErrorBoundary/Deny/Sanitize 中间件（`test_error_boundary_and_sanitize_middleware_injected`），熔断与守卫对插件 agent 同等生效 |
+| 插件 agent 不可开任意 tools | `TestAgentBuilderFloor.test_arbitrary_tools_key_dropped`（spec 的 tools 键被丢弃，输出 spec 仅 description/system_prompt/middleware[/interrupt_on]） |
+| MCP 止步 local-stdio / remote(streamable_http) | `TestMcpTransportFloor`（unknown type 解析层 ValueError；load_mcp_tools fail-soft 跳过不 spawn）+ tests/test_mcps.py::TestParseServerConfig（local→stdio、remote→streamable_http 映射） |
+| 坏插件 fail-soft 隔离 | `TestFailSoftIsolation`（manifest 级 5 例整插件跳过 + warning；section 级 3 例剔段留插件 + warning；skills 缺失目录剔除；零插件零载荷） |
+| shadow / 未知键 warning | `TestShadowAndUnknownKey`（高层 shadow 低层 + warning；未知键 warn + 保留 raw、不入载荷） |
