@@ -46,6 +46,7 @@ _HELP_COMMANDS = """\
   /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id）
   /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用）
   /skills       列出可用 skills（manual 需 /use 手动触发）
+  /plugins      插件管理：列 / 校验 / 启停（写回 jarvis.json plugins 段，重启生效）
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
   /model [名称] [档位]  运行中切模型（无参列候选；live 切换优先、必要时整 agent 重建回落）
@@ -1823,6 +1824,74 @@ def skills_report(config) -> str:
 
 
 
+def plugins_list_report(cfg) -> str:
+    """#136: /plugins list — 列出已发现（生效）插件及载荷概况（重启生效）。"""
+    from src.plugins import active_plugin_manifests, disabled_plugin_names
+
+    kept, _warnings = active_plugin_manifests(cfg)
+    disabled = disabled_plugin_names(getattr(cfg, "plugins", None))
+    lines: list[str]
+    if not kept:
+        lines = ["无生效插件（三层发现目录为空或全部被 jarvis.json 禁用）"]
+    else:
+        lines = [f"生效插件（{len(kept)}）:"]
+        for m in kept:
+            servers = m.mcps.get("servers", {}) if isinstance(m.mcps, dict) else {}
+            n_mcp = len(servers) if isinstance(servers, dict) else 0
+            n_ag = len(m.agents) if isinstance(m.agents, dict) else 0
+            lines.append(f"  - {m.name}（{m.layer} 层）  MCP×{n_mcp} 子代理×{n_ag} skills×{len(m.skills)}")
+    if disabled:
+        lines.append("已禁用（jarvis.json plugins.<name>.enabled=false）: " + "、".join(disabled))
+    lines.append("插件变更重启生效；启停用 /plugins on <name> | /plugins off <name>")
+    return "\n".join(lines)
+
+
+def plugins_validate_report(cfg) -> str:
+    """#136: /plugins validate — manifest fail-soft 校验结果（全部警告可见）。"""
+    from src.plugins import active_plugin_manifests
+
+    _kept, warnings = active_plugin_manifests(cfg)
+    if not warnings:
+        return "manifest 校验通过（无 fail-soft 警告）"
+    lines = [f"manifest 校验：{len(warnings)} 条 fail-soft 警告（已隔离，不影响启动）:"]
+    lines.extend(f"  - {w}" for w in warnings)
+    return "\n".join(lines)
+
+
+def plugins_toggle_text(cfg, name: str, enable: bool) -> str:
+    """#136: /plugins on|off <name> — 写回项目级 jarvis.json plugins.<name>.enabled。"""
+    from src.config import save_plugin_enabled
+    from src.plugins import active_plugin_manifests
+
+    section = getattr(cfg, "plugins", None)
+    kept, _warnings = active_plugin_manifests(cfg)
+    known = {m.name for m in kept}
+    known |= set(section) if isinstance(section, dict) else set()
+    try:
+        target = save_plugin_enabled(cfg.project_root, name, enable)
+    except Exception as exc:
+        return f"写回失败: {exc}"
+    note = "" if name in known else f"（提示: {name} 不在已发现插件清单，配置已写入，插件出现后生效）"
+    verb = "已启用" if enable else "已禁用"
+    val = "true" if enable else "false"
+    return (f"{verb}插件 {name}: 已写 plugins.{name}.enabled={val} → {target}{note}\n"
+            "重启生效（内存配置不自动刷新）")
+
+
+def plugins_command(cfg, parts: list[str]) -> str:
+    """#136: /plugins [list|validate|on <name>|off <name>] — 插件管理（CLI 与 TUI 共用）。"""
+    sub = parts[1].lower() if len(parts) > 1 else "list"
+    if sub in ("", "list"):
+        return plugins_list_report(cfg)
+    if sub == "validate":
+        return plugins_validate_report(cfg)
+    if sub in ("on", "off"):
+        if len(parts) != 3:
+            return "用法: /plugins on <name> | /plugins off <name>"
+        return plugins_toggle_text(cfg, parts[2], sub == "on")
+    return "用法: /plugins [list | validate | on <name> | off <name>]"
+
+
 def yolo_command_text(permission_state: dict | None, thread_id: str, raw_command: str) -> str:
     """tui-ux12: /yolo on | off | 裸查询——线程级 YOLO 开关（本会话免审批）。
 
@@ -2324,6 +2393,14 @@ def dispatch_command(  # noqa: C901
         except Exception as exc:
             return f"读取配置失败: {exc}", None, None
         return skills_report(cfg), None, None
+    if cmd == "/plugins":
+        from src.config import load_config
+
+        try:
+            cfg = load_config()
+        except Exception as exc:
+            return f"读取配置失败: {exc}", None, None
+        return plugins_command(cfg, parts), None, None
     if cmd == "/doctor":
         from src.config import load_config
         from src.mcps import load_mcp_tools

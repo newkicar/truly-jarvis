@@ -24,6 +24,7 @@ __all__ = [
     "PluginPayloads",
     "PluginRoot",
     "PluginWiring",
+    "active_plugin_manifests",
     "discover_plugin_roots",
     "discover_plugin_skill_paths",
     "disabled_plugin_names",
@@ -448,6 +449,31 @@ def discover_plugin_skill_paths(
     return merged_plugin_payloads(kept).skills
 
 
+def active_plugin_manifests(
+    config: object,
+    *,
+    user_home: Path | None = None,
+    agents_home: Path | None = None,
+) -> tuple[tuple[PluginManifest, ...], tuple[str, ...]]:
+    """(#136) 生效 manifest 集合 + 全部 fail-soft 警告（供 /plugins list / validate 报告）。
+
+    与 load_plugin_wiring 同语义的纯函数重算：三层发现 + config path 覆盖 → shadow 消解
+    → enabled=false 剔除，返回剔除后的 PluginManifest 元组（保留 layer/载荷字段）与完整
+    警告（manifest 加载 + config 层 + shadow + 禁用通知）。只读重算、无共享状态。
+    """
+    project_root = Path(getattr(config, "project_root", ".")).expanduser()
+    plugin_cfg = getattr(config, "plugins", None)
+    if not isinstance(plugin_cfg, dict):
+        plugin_cfg = {}
+    roots = discover_plugin_roots(project_root, user_home=user_home, agents_home=agents_home)
+    result = load_plugin_manifests(roots)
+    cfg_manifests, cfg_warnings = load_config_plugin_manifests(plugin_cfg, project_root=project_root)
+    shadow_warnings: list[str] = []
+    shadowed = _resolve_shadowing(tuple(result.manifests) + cfg_manifests, shadow_warnings)
+    kept, notices = filter_disabled_plugin_manifests(shadowed, disabled_plugin_names(plugin_cfg))
+    return kept, tuple(result.warnings) + tuple(cfg_warnings) + tuple(shadow_warnings) + tuple(notices)
+
+
 def load_plugin_wiring(
     config: object,
     *,
@@ -460,17 +486,11 @@ def load_plugin_wiring(
     纯函数零副作用；main.py（MCP 载荷 + 警告打印）、agent.py（子代理合并）各自独立
     调用——只读重算，不共享状态。config 鸭子类型：仅用 project_root / mcps / agents /
     plugins（plugins 缺失或非 dict = 零 diff，#135 零破坏保证）。
+    #136：核心计算抽至 active_plugin_manifests（/plugins 报告与其共用，零漂移）。
     """
-    project_root = Path(getattr(config, "project_root", ".")).expanduser()
-    plugin_cfg = getattr(config, "plugins", None)
-    if not isinstance(plugin_cfg, dict):
-        plugin_cfg = {}
-    roots = discover_plugin_roots(project_root, user_home=user_home, agents_home=agents_home)
-    result = load_plugin_manifests(roots)
-    cfg_manifests, cfg_warnings = load_config_plugin_manifests(plugin_cfg, project_root=project_root)
-    shadow_warnings: list[str] = []
-    shadowed = _resolve_shadowing(tuple(result.manifests) + cfg_manifests, shadow_warnings)
-    kept, notices = filter_disabled_plugin_manifests(shadowed, disabled_plugin_names(plugin_cfg))
+    kept, load_warnings = active_plugin_manifests(
+        config, user_home=user_home, agents_home=agents_home
+    )
     payloads = merged_plugin_payloads(
         kept,
         config_mcps=getattr(config, "mcps", None),
@@ -480,12 +500,6 @@ def load_plugin_wiring(
         mcps=payloads.mcps,
         agents=payloads.agents,
         skills=payloads.skills,
-        warnings=(
-            tuple(result.warnings)
-            + tuple(cfg_warnings)
-            + tuple(shadow_warnings)
-            + tuple(notices)
-            + tuple(payloads.warnings)
-        ),
+        warnings=load_warnings + tuple(payloads.warnings),
         plugin_names=tuple(m.name for m in kept),
     )

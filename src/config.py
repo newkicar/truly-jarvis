@@ -657,3 +657,36 @@ def save_auto_compaction(value: int) -> Path:
     data["auto_compaction"] = n
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return target
+
+
+def save_plugin_enabled(project_root: Path, name: str, enabled: bool) -> Path:
+    """#136: /plugins on|off — 写回项目级 jarvis.json 的 plugins.<name>.enabled。
+
+    读-改-写只动目标段（条目内未知键保留，文件其余顶层键原样）；
+    项目 jarvis.json 不存在则新建（plugins 段为唯一内容）；不改内存 Config，下次重启生效。
+    既有文件顶层非对象/不可解析则抛 ValueError 不覆盖。返回写入路径。
+    """
+    target = resolve_jarvis_json(Path(project_root))
+    data: dict = {}
+    if target.is_file():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            raise ValueError(
+                f"既有项目 jarvis.json 不可解析，写回中止：{target} ({exc})"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ValueError(f"项目 jarvis.json 顶层必须为对象(dict)，无法写回 plugins：{target}")
+        data = raw
+    section = data.get("plugins")
+    if not isinstance(section, dict):
+        section = {}
+    entry = section.get(name)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["enabled"] = bool(enabled)
+    section[name] = entry
+    data["plugins"] = section
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return target
