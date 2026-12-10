@@ -6,10 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.config import Config
+from src.plugins import discover_plugin_skill_paths
 from src.project_paths import agents_home, install_root, user_home
 
 USER_SKILLS_VPATH = "/skills/"
 SHARED_SKILLS_VPATH = "/shared-skills/"
+PLUGIN_SKILLS_VPATH = "/plugin-skills/"
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,9 @@ def discover_skill_layers(config: Config) -> tuple[SkillLayer, ...]:
 
     issue-12：共享层最低优先级；仅目录存在时挂载（只读语义，绝不 mkdir）；
     getattr(config, "share_agent_skills", True) 为 False 时不挂共享层。
+    issue-133：插件 skill 层（shared < plugin < user 全局 < project）：每个插件
+    skill 目录编号挂载 /plugin-skills/NN/ 虚拟路径；显式安装，不受
+    share_agent_skills 门控（ADR 记一笔，#138）。只读挂载，绝不 mkdir；无插件时零差异。
     """
     layers: list[SkillLayer] = []
 
@@ -58,6 +63,11 @@ def discover_skill_layers(config: Config) -> tuple[SkillLayer, ...]:
         shared = agents_home() / "skills"
         if shared.is_dir():
             layers.append(SkillLayer(SHARED_SKILLS_VPATH, shared.resolve()))
+
+    # issue-133: 插件 skill 层——三层插件根（shared < project < user）的 manifest
+    # skills 条目合并去重后逐目录编号挂载；无插件 = 空迭代，零差异。
+    for idx, plugin_dir in enumerate(discover_plugin_skill_paths(config.project_root), start=1):
+        layers.append(SkillLayer(f"{PLUGIN_SKILLS_VPATH}{idx:02d}/", plugin_dir.resolve()))
 
     user_skills = user_home() / "skills"
     user_skills.mkdir(parents=True, exist_ok=True)

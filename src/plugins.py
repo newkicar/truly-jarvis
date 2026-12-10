@@ -23,8 +23,11 @@ __all__ = [
     "PluginManifest",
     "PluginPayloads",
     "PluginRoot",
+    "PluginWiring",
     "discover_plugin_roots",
+    "discover_plugin_skill_paths",
     "load_plugin_manifests",
+    "load_plugin_wiring",
     "merged_plugin_payloads",
 ]
 
@@ -315,4 +318,63 @@ def merged_plugin_payloads(
         agents=_merge_agents(ordered, config_agents, warnings),
         skills=_dedup_skills(ordered),
         warnings=tuple(warnings),
+    )
+
+@dataclass(frozen=True)
+class PluginWiring:
+    """启动接线结果（#133）：合并载荷 + 全部 fail-soft 警告 + 有效插件名。
+
+    - mcps / agents 是「config 胜出」合并结果（jarvis.json 同名优先，保留名已剔除）；
+      未安装插件时分别等价于 config 自身载荷（零 diff 保证，#133 AC#2）；
+    - skills 为插件 skill 目录元组（合并去重，层序 shared < project < user）。
+    """
+
+    mcps: dict
+    agents: dict
+    skills: tuple[Path, ...]
+    warnings: tuple[str, ...]
+    plugin_names: tuple[str, ...]
+
+
+def discover_plugin_skill_paths(
+    project_root: Path,
+    *,
+    user_home: Path | None = None,
+    agents_home: Path | None = None,
+) -> tuple[Path, ...]:
+    """插件 skill 目录（#133）：三层插件根 → manifest skills 条目 → 合并去重（低→高层序）。
+
+    供 skill_paths.discover_skill_layers 挂插件 skill 层消费；只读、绝不建目录
+    （无插件 = 空元组，skill 层与现状零 diff）。
+    """
+    roots = discover_plugin_roots(project_root, user_home=user_home, agents_home=agents_home)
+    result = load_plugin_manifests(roots)
+    return merged_plugin_payloads(result.manifests).skills
+
+
+def load_plugin_wiring(
+    config: object,
+    *,
+    user_home: Path | None = None,
+    agents_home: Path | None = None,
+) -> PluginWiring:
+    """启动接线入口（#133）：三层发现 → fail-soft 加载 → 合并（config 同名胜出）。
+
+    纯函数零副作用；main.py（MCP 载荷 + 警告打印）、agent.py（子代理合并）各自独立
+    调用——只读重算，不共享状态。config 鸭子类型：仅用 project_root / mcps / agents。
+    """
+    project_root = Path(getattr(config, "project_root", ".")).expanduser()
+    roots = discover_plugin_roots(project_root, user_home=user_home, agents_home=agents_home)
+    result = load_plugin_manifests(roots)
+    payloads = merged_plugin_payloads(
+        result.manifests,
+        config_mcps=getattr(config, "mcps", None),
+        config_agents=getattr(config, "agents", None),
+    )
+    return PluginWiring(
+        mcps=payloads.mcps,
+        agents=payloads.agents,
+        skills=payloads.skills,
+        warnings=tuple(result.warnings) + payloads.warnings,
+        plugin_names=tuple(m.name for m in result.manifests),
     )

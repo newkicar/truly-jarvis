@@ -12,6 +12,7 @@ from src.checkpoint_router import RoutingCheckpointer
 from src.config import ensure_utf8_stdout, load_config
 from src.mcps import load_mcp_tools
 from src.permissions import build_permission_interrupts
+from src.plugins import load_plugin_wiring
 from src.project_init import run_init_cli
 
 ensure_utf8_stdout()
@@ -373,7 +374,10 @@ def main(argv=None) -> int:  # noqa: C901
             thread_id = rest[0]
 
     config.checkpoint_db.parent.mkdir(parents=True, exist_ok=True)
-    mcp_tools = load_mcp_tools(config.mcps)
+    plugin_wiring = load_plugin_wiring(config)
+    for _w in plugin_wiring.warnings:
+        print(f"[plugins] {_w}", file=sys.stderr)
+    mcp_tools = load_mcp_tools(plugin_wiring.mcps)
 
     with RoutingCheckpointer(config.checkpoint_db) as checkpointer:
         # tui-ux14 #04: 插队消息缓存（TUI 与主代理 before_model 注入共用；CLI 无排队 UI 恒空 → 零开销）

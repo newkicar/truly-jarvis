@@ -47,6 +47,7 @@ from src.permissions import (
     inject_proxy_tiers,
     merge_permissions_deny_wins,
 )
+from src.plugins import load_plugin_wiring
 from src.rag import make_semantic_search_tool
 from src.skill_discovery import manual_only_skill_names
 from src.skill_paths import skill_backend_routes, skill_virtual_sources
@@ -503,7 +504,7 @@ def build_agent(  # noqa: C901
         media_guard=media_guard,
     )
     config_subagents = build_config_subagents(
-        config.agents,
+        load_plugin_wiring(config).agents,
         default_deny_middleware=deny_middleware,
         media_guard=media_guard,
     )
