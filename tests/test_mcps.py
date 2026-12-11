@@ -3,9 +3,18 @@
 Seam: src.mcps 的公开接口 load_mcp_tools / _parse_server_config / _enabled_servers。
 mock MultiServerMCPClient 避免真实连接，验证配置解析、enabled 过滤、失败跳过。
 """
+import asyncio
+import threading
+import time
+
 import pytest
 
-from src.mcps import _enabled_servers, _parse_server_config, load_mcp_tools
+from src.mcps import (
+    _enabled_servers,
+    _parse_server_config,
+    load_mcp_tools,
+    probe_mcp_servers,
+)
 
 
 class TestParseServerConfig:
@@ -98,3 +107,146 @@ class TestLoadMcpTools:
     def test_all_disabled_returns_empty(self, monkeypatch):
         config = {"servers": {"a": {"type": "local", "command": ["x"], "enabled": False}}}
         assert load_mcp_tools(config) == []
+
+# ---- #141：逐 server 连通性探测（probe_mcp_servers 内核；fake client 注入）----
+
+
+class _FakeTool:
+    def __init__(self, name):
+        self.name = name
+
+
+def _fake_client_factory(specs, records=None, concurrency=None):
+    """fake client 工厂：get_tools 为协程；specs = {name: {tools | raise | delay}}。
+
+    - records：收集 (server_name, 传给工厂的 connection, 工厂 kwargs)，断言构造参数；
+    - concurrency：{"lock","active","peak"} 跨线程并发峰值追踪（断言池上限 ≤ 4）。
+    """
+
+    def factory(connections, **kwargs):
+        name = next(iter(connections))
+        if records is not None:
+            records.append((name, dict(connections), dict(kwargs)))
+        spec = specs.get(name, {})
+        if concurrency is not None:
+            with concurrency["lock"]:
+                concurrency["active"] += 1
+                concurrency["peak"] = max(concurrency["peak"], concurrency["active"])
+
+        class _Client:
+            async def get_tools(self, server_name=None):
+                assert server_name == name
+                if spec.get("delay"):
+                    await asyncio.sleep(spec["delay"])
+                if spec.get("raise"):
+                    raise RuntimeError(spec["raise"])
+                if concurrency is not None:
+                    with concurrency["lock"]:
+                        concurrency["active"] -= 1
+                return [_FakeTool(t) for t in spec.get("tools", [])]
+
+        return _Client()
+
+    return factory
+
+
+class TestProbeMcpServers:
+    """#141 探测内核：四态 / 单 server 隔离 / 并发 ≤ 4 / 形状守卫。"""
+
+    def test_probe_ok_returns_prefixed_tool_names(self):
+        """local stdio 握手成功 → ok + 工具名（与注入侧同口径，带 server 前缀）。"""
+        records = []
+        factory = _fake_client_factory(
+            {"git": {"tools": ["git_get_file", "git_list"]}}, records
+        )
+        res = probe_mcp_servers(
+            {"servers": {"git": {"type": "local", "command": ["git-mcp"]}}},
+            client_factory=factory,
+        )
+        assert res["git"].status == "ok"
+        assert res["git"].tool_names == ["git_get_file", "git_list"]
+        assert res["git"].error == ""
+        assert len(records) == 1
+        name, conn, kwargs = records[0]
+        assert name == "git"
+        assert conn["git"]["transport"] == "stdio"
+        assert kwargs["tool_name_prefix"] is True
+        assert kwargs["handle_tool_errors"] is True
+
+    def test_probe_error_isolated(self):
+        """单 server 握手失败 → error 态（错误首句可读），不影响调用方。"""
+        factory = _fake_client_factory({"git": {"raise": "connection refused"}})
+        res = probe_mcp_servers(
+            {"servers": {"git": {"type": "remote", "url": "http://x"}}},
+            client_factory=factory,
+        )
+        assert res["git"].status == "error"
+        assert "connection refused" in res["git"].error
+
+    def test_probe_timeout_bounded(self):
+        """逐 server 超时：慢 server 不挂住调用方（wall < timeout + 余量）。"""
+        factory = _fake_client_factory({"git": {"delay": 1.0}})
+        t0 = time.monotonic()
+        res = probe_mcp_servers(
+            {"servers": {"git": {"type": "remote", "url": "http://x"}}},
+            timeout=0.2,
+            client_factory=factory,
+        )
+        wall = time.monotonic() - t0
+        assert res["git"].status == "timeout"
+        assert "超时" in res["git"].error
+        assert wall < 0.9
+
+    def test_probe_disabled_no_io(self):
+        """enabled: false → disabled 态，不产生任何 I/O（工厂未被调用）。"""
+        records = []
+        factory = _fake_client_factory({"git": {"tools": ["x"]}}, records)
+        res = probe_mcp_servers(
+            {
+                "servers": {
+                    "git": {"type": "local", "command": ["git-mcp"], "enabled": False}
+                }
+            },
+            client_factory=factory,
+        )
+        assert res["git"].status == "disabled"
+        assert res["git"].tool_names == []
+        assert records == []
+
+    def test_probe_bad_config_is_error(self):
+        """未知 type → error 态（错误文案含原始信息）；非 dict server 段 → 无效配置。"""
+        factory = _fake_client_factory({})
+        res = probe_mcp_servers(
+            {"servers": {"bad": {"type": "carrier-pigeon"}}},
+            client_factory=factory,
+        )
+        assert res["bad"].status == "error"
+        assert "carrier-pigeon" in res["bad"].error
+        res2 = probe_mcp_servers({"servers": {"x": 1}})
+        assert res2["x"].status == "error"
+        assert "dict" in res2["x"].error
+
+    def test_probe_concurrency_capped(self):
+        """6 个 server 并行：并发 ≤ 4（线程池上限），全部成功，快于串行。"""
+        specs = {f"s{i}": {"delay": 0.2, "tools": [f"s{i}_tool"]} for i in range(6)}
+        conc = {"lock": threading.Lock(), "active": 0, "peak": 0}
+        factory = _fake_client_factory(specs, concurrency=conc)
+        servers = {
+            f"s{i}": {"type": "remote", "url": f"http://s{i}.local"} for i in range(6)
+        }
+        t0 = time.monotonic()
+        res = probe_mcp_servers({"servers": servers}, client_factory=factory)
+        wall = time.monotonic() - t0
+        assert all(r.status == "ok" for r in res.values())
+        assert conc["peak"] <= 4
+        assert wall < 1.0  # 串行 ≥ 1.2s；4 并行 ≈ 0.4s
+
+    def test_probe_shape_guards(self):
+        """形状守卫：无 servers / None / 平铺段 / 非 dict servers → {}；非 dict 条目 → error 行。"""
+        assert probe_mcp_servers({}) == {}
+        assert probe_mcp_servers({"servers": {}}) == {}
+        assert probe_mcp_servers(None) == {}
+        assert probe_mcp_servers({"git": {"type": "local", "command": ["x"]}}) == {}
+        assert probe_mcp_servers({"servers": "nope"}) == {}
+        res = probe_mcp_servers({"servers": {"x": 1}})
+        assert res["x"].status == "error"
