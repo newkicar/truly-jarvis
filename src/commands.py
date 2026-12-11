@@ -4,6 +4,7 @@
 所有函数「接收 agent/thread_id → 返回文本」，可被 CLI 与 TUI 直接复用。
 """
 import json
+import logging
 import os
 import re
 import subprocess
@@ -696,12 +697,43 @@ def _turn_state_present(agent, thread_id: str) -> bool:
     except Exception:
         return False
 
-def finalize_turn(agent, thread_id: str) -> bool:
+
+def _checkpoint_highwater_warn(
+    checkpointer,
+    warn_gb: int | None,
+    status_cb: Callable[[str], None] | None,
+) -> None:
+    """#144 模块 D：checkpoint 库高水位检测（stat-only：只报警不 GC）。
+
+    warn_gb / status_cb 任一为 None 时零自骤；超阈值 -> 日志 warning + status_cb 一行。
+    """
+    if warn_gb is None or status_cb is None:
+        return
+    from src.checkpoint_router import checkpoint_highwater_line
+
+    hw_line = checkpoint_highwater_line(checkpointer, warn_gb)
+    if hw_line is None:
+        return
+    warning = f"⚠ Checkpoint 库高水位: {hw_line}"
+    logging.getLogger(__name__).warning(warning)
+    status_cb(warning)
+
+
+def finalize_turn(
+    agent,
+    thread_id: str,
+    *,
+    status_cb: Callable[[str], None] | None = None,
+    warn_gb: int | None = None,
+) -> bool:
     """Turn 结束清理：取消/放弃/HITL 中断后避免脏 checkpoint 污染下轮。返回是否做了 repair。
 
     新会话（只有1个 checkpoint，agent 第一轮还没跑完）直接跳过——
     没有「已完成 turn」可回退，回滚必然失败且可能导致会话丢失。
     sched-* 线程回滚失败时仍可 delete_thread（scheduler 清理契约）。
+
+    #144 模块 D：warn_gb + status_cb 齐备时每次收尾跑 checkpoint 高水位检查
+    （stat-only、只报警不 GC；早退路径也覆盖）：超阈值 -> 日志 + 状态行。
     """
     # #143: 回合结束 = 一次活动记录，驱动 checkpoint GC 的空闲触发点（30min 无活动才跑）
     try:
@@ -713,6 +745,7 @@ def finalize_turn(agent, thread_id: str) -> bool:
     checkpointer = getattr(agent, "checkpointer", None)
     if checkpointer is None:
         return False
+    _checkpoint_highwater_warn(checkpointer, warn_gb, status_cb)
     if checkpoint_config_stuck(checkpointer, thread_id):
         return _rollback_thread_to_last_usable_checkpoint(agent, thread_id)
     if not _turn_state_present(agent, thread_id):
@@ -859,6 +892,20 @@ def _mcp_enabled_count(mcps: dict) -> int:
     return count
 
 
+def _checkpoint_highwater_doctor_lines(config, agent) -> list[str]:
+    """#144 模块 D：/doctor 高水位行（仅超阈值时返回 1 行，否则 []）。"""
+    checkpointer = getattr(agent, "checkpointer", None)
+    if checkpointer is None:
+        return []
+    warn_gb = int(getattr(config, "execution_checkpoint_warn_gb", 1) or 1)
+    from src.checkpoint_router import checkpoint_highwater_line
+
+    line = checkpoint_highwater_line(checkpointer, warn_gb)
+    if line is None:
+        return []
+    return [f"高水位:   {line}"]
+
+
 def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int | None = None) -> str:
     """生成 /doctor 只读诊断报告（CLI/TUI 共用）。"""
     stuck = turn_needs_finalize(agent, thread_id)
@@ -880,6 +927,7 @@ def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int |
         f"API Key:    {_mask_secret(config.api_key)}",
         mcp_tools_line,
         f"Checkpoint: {config.checkpoint_db}",
+        *_checkpoint_highwater_doctor_lines(config, agent),
         "",
         "配置来源:",
         *_config_layer_lines(config.project_root),

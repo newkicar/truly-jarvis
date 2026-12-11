@@ -49,6 +49,7 @@ from src.permissions import (
 )
 from src.plugins import load_plugin_wiring
 from src.rag import make_semantic_search_tool
+from src.resilience import ToolResultGuardMiddleware
 from src.skill_discovery import manual_only_skill_names
 from src.skill_paths import skill_backend_routes, skill_virtual_sources
 from src.subagent_hitl import wrap_subagents_with_hitl
@@ -493,20 +494,33 @@ def build_agent(  # noqa: C901
     # ToolMessage，网关回传即 400「Unsupported content part」（整轮死亡）。
     # auto/off 自动降级为占位文本继续运行；model_image_input="on"（真多模态）不挂载。
     media_guard = None if config.model_image_input == "on" else MediaGuardMiddleware()
+    # #144 模块 A：工具结果尺寸护栏（L1 read_file 大二进制预拦截 + L2 全工具结果截断）。
+    # 无状态，一份实例共享主代理 + 全部子代理（media_guard 同款纪律）。
+    _result_guard_vroots = {"/workspace/": str(root), "/memories/": str(config.memory_dir)}
+    if config.vault_path is not None:
+        _result_guard_vroots["/vault/"] = str(config.vault_path)
+    result_guard = ToolResultGuardMiddleware(
+        limit_kb=config.execution_tool_result_limit_kb,
+        block_mb=config.execution_read_file_block_above_mb,
+        path_roots=[str(root)],
+        virtual_roots=_result_guard_vroots,
+    )
     researcher = build_researcher(
         search_tools=search_tools, wiki_tools=wiki_tools, rag_tool=rag_tool,
-        deny_middleware=deny_middleware, media_guard=media_guard,
+        deny_middleware=deny_middleware, media_guard=media_guard, result_guard=result_guard,
     )
     knowledge_keeper = build_knowledge_keeper(
         deny_middleware=deny_middleware,
         project_root=root,
         vault_path=config.vault_path,
         media_guard=media_guard,
+        result_guard=result_guard,
     )
     config_subagents = build_config_subagents(
         load_plugin_wiring(config).agents,
         default_deny_middleware=deny_middleware,
         media_guard=media_guard,
+        result_guard=result_guard,
     )
 
     memory_files = [
@@ -632,7 +646,8 @@ def build_agent(  # noqa: C901
     # ToolMessage（见 src/sanitize_history.py，拼在 core 中间件之后运行）
     from src.sanitize_history import SanitizeHistoryMiddleware
 
-    middleware: list = [ToolErrorBoundaryMiddleware()]
+    # #144: 结果护栏放错误边界内层（第一个看到工具结果的层，先于 NoProgress/Stagnation 指纹器）。
+    middleware: list = [ToolErrorBoundaryMiddleware(), result_guard]
     middleware.extend(
         [
             SanitizeHistoryMiddleware(),
@@ -752,6 +767,8 @@ def build_agent(  # noqa: C901
     # 步数上限强制交接（streaming.force_handoff）复用同一模型实例；
     # 不进 graph 状态，不污染历史。
     setattr(compiled, "_jarvis_model", model)
+    # #144 模块 D：checkpoint 高水位阈值（finalize_turn stat 检查 + /doctor 展示；只报警不 GC）
+    setattr(compiled, "_jarvis_checkpoint_warn_gb", config.execution_checkpoint_warn_gb)
     setattr(compiled, "_jarvis_profile_snapshot", profile_spec.snapshot if profile_spec is not None else None)
     setattr(compiled, "_jarvis_middlewares", middleware)
     # #111: /model 重建回落上下文（引用共享；live 切换不需要，重建路径用）

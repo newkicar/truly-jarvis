@@ -78,6 +78,7 @@ tests/.tmp_cp_router/
 tests/.tmp_side_fork/
 tests/.tmp_subagent_hitl/
 tests/.tmp_checkpoint_gc/
+tests/.tmp_tool_guard/
 
 
 # 侧会话残留快照目录（side-session 探针输出，不入仓库）

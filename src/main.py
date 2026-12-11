@@ -8,7 +8,7 @@ import sys
 
 from src import checkpoint_gc, commands, scheduler, startup, streaming
 from src.agent import build_agent
-from src.checkpoint_router import RoutingCheckpointer
+from src.checkpoint_router import RoutingCheckpointer, install_wal_checkpoint_atexit
 from src.config import ensure_utf8_stdout, load_config
 from src.mcps import load_mcp_tools
 from src.permissions import build_permission_interrupts
@@ -380,6 +380,8 @@ def main(argv=None) -> int:  # noqa: C901
     mcp_tools = load_mcp_tools(plugin_wiring.mcps)
 
     with RoutingCheckpointer(config.checkpoint_db) as checkpointer:
+        # #144 模块 C：正常退出时 atexit 收尾 checkpoint db 的 -wal（best-effort、每目录幂等）
+        install_wal_checkpoint_atexit(config.checkpoint_db)
         # tui-ux14 #04: 插队消息缓存（TUI 与主代理 before_model 注入共用；CLI 无排队 UI 恒空 → 零开销）
         from src.jump_in_queue import JumpInRegistry
 

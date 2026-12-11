@@ -765,8 +765,17 @@ def run_agent_turn(  # noqa: C901
     replay_pending = checkpoint_id is not None
     outcome = "complete"
 
+    # #144 模块 D：checkpoint 库高水位监控挂在每次 finalize（stat-only、只报警不 GC）。
+    def _finalize_with_watch() -> None:
+        commands.finalize_turn(
+            agent,
+            thread_id,
+            status_cb=callbacks.get("on_status"),
+            warn_gb=int(getattr(agent, "_jarvis_checkpoint_warn_gb", 1) or 1),
+        )
+
     def _finalize_if_needed() -> None:
-        commands.finalize_turn(agent, thread_id)
+        _finalize_with_watch()
         if on_turn_incomplete:
             on_turn_incomplete()
 
@@ -855,9 +864,9 @@ def run_agent_turn(  # noqa: C901
                 if not should_retry:
                     # 不重试的异常（fatal/auth/取消/resume）：先清理 checkpoint 再上抛，
                     # 避免脏状态污染下一轮（恢复原 400-repair 时代的行为）。
-                    commands.finalize_turn(agent, thread_id)
+                    _finalize_with_watch()
                     raise
-                commands.finalize_turn(agent, thread_id)
+                _finalize_with_watch()
                 wait = resilience.backoff_delay(
                     attempt, retry_after=resilience.extract_retry_after(exc)
                 )
@@ -886,13 +895,13 @@ def run_agent_turn(  # noqa: C901
                 }
                 replay_pending = False
             else:
-                commands.finalize_turn(agent, thread_id)
+                _finalize_with_watch()
                 stream_input = {"messages": [{"role": "user", "content": user_input}]}
                 config = base_config
             try:
                 consumed, stream = _stream_with_resilience(stream_input, config)
             except GraphRecursionError:
-                commands.finalize_turn(agent, thread_id)
+                _finalize_with_watch()
                 # 到顶不许摆烂（对标 opencode）：强制一次结构化交接（不写历史）。
                 handoff = commands.force_handoff(agent, thread_id, max_steps)
                 if handoff:

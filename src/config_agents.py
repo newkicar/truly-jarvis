@@ -20,11 +20,41 @@ _ERROR_BOUNDARY = ToolErrorBoundaryMiddleware()
 _SANITIZE = SanitizeHistoryMiddleware()
 
 
+def _base_middleware(default_deny_middleware, media_guard=None, result_guard=None) -> list:
+    """#144: 基础 middleware 堆（错误边界包拦 与 防 400 自愈）；结果护栏放错误边界内层；None 不挂。"""
+    mw: list = [_ERROR_BOUNDARY, default_deny_middleware, _SANITIZE]
+    if result_guard is not None:
+        mw.insert(1, result_guard)
+    if media_guard is not None:
+        mw = [*mw, media_guard]
+    return mw
+
+
+def _guarded_middleware(
+    agent_state,
+    default_deny_middleware,
+    media_guard=None,
+    result_guard=None,
+) -> list:
+    """#144: 自定义 permissions 段时的 middleware 堆（deny 中间件随规则重建，防护栏随堆补充）。"""
+    extra: list = []
+    if result_guard is not None:
+        extra.append(result_guard)
+    if media_guard is not None:
+        extra.append(media_guard)
+    return [
+        _ERROR_BOUNDARY,
+        build_permission_deny_middleware(agent_state),
+        _SANITIZE,
+    ] + extra
+
+
 def build_config_subagents(
     agents_config: dict | None,
     *,
     default_deny_middleware,
     media_guard=None,
+    result_guard=None,
 ) -> list[dict]:
     """把 javis.json agents 段转为 deepagents SubAgent dict 列表（仅追加）。"""
     if not isinstance(agents_config, dict):
@@ -48,9 +78,7 @@ def build_config_subagents(
             log.warning("跳过 agents.%s：缺少 description 或 system_prompt", name)
             continue
 
-        middleware: list = [_ERROR_BOUNDARY, default_deny_middleware, _SANITIZE]
-        if media_guard is not None:
-            middleware = [*middleware, media_guard]
+        middleware = _base_middleware(default_deny_middleware, media_guard, result_guard)
         spec: dict[str, object] = {
             "name": name,
             "description": description,
@@ -62,11 +90,9 @@ def build_config_subagents(
         if isinstance(perms, dict) and perms:
             interrupt_on, agent_state = build_permission_interrupts(perms)
             spec["interrupt_on"] = interrupt_on
-            spec["middleware"] = [
-                _ERROR_BOUNDARY,
-                build_permission_deny_middleware(agent_state),
-                _SANITIZE,
-            ] + ([media_guard] if media_guard is not None else [])
+            spec["middleware"] = _guarded_middleware(
+                agent_state, default_deny_middleware, media_guard, result_guard
+            )
 
         specs.append(spec)
     return specs

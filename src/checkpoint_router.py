@@ -22,6 +22,7 @@ sha1 前 12 位；同名冲突（如 `a.b` 与 `a-b`）逐档加长 hash 后缀�
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
@@ -664,3 +665,98 @@ class RoutingCheckpointer(BaseCheckpointSaver):
                 saver.conn.close()
             except Exception:  # noqa: BLE001 — 释放尽力而为
                 pass
+# ---------------------------------------------------------------------------
+# #144 模块 C：checkpoint 库 WAL 收尾（atexit best-effort）
+# ---------------------------------------------------------------------------
+
+_WAL_ATEXIT_DIRS: set[Path] = set()
+_WAL_ATEXIT_LOCK = threading.Lock()
+
+
+def wal_checkpoint_dir(dir_path) -> list[Path]:
+    """#144 模块 C：best-effort 收尾目录下各顶层 checkpoint db 的 -wal。
+
+    仅扫顶层 `*.db`（不递归 archived/ 等子目录）；只处理**非空** `-wal` 伴生
+    （`PRAGMA wal_checkpoint(TRUNCATE)`）；失败仅 warning，成功静默。
+    返回实际处理过的 db 文件列表。
+    """
+    target = Path(dir_path)
+    processed: list[Path] = []
+    if not target.is_dir():
+        return processed
+    for db in sorted(target.glob("*.db")):
+        if not db.is_file():
+            continue
+        wal = db.with_name(db.name + "-wal")
+        if not wal.is_file() or wal.stat().st_size == 0:
+            continue
+        try:
+            conn = sqlite3.connect(str(db))
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            processed.append(db)
+        except sqlite3.Error:
+            logger.warning("#144 WAL 收尾失败: %s", db)
+    return processed
+
+
+def install_wal_checkpoint_atexit(checkpoint_db) -> None:
+    """#144 模块 C：正常退出时 atexit 收尾该 checkpoint 目录的 -wal（每目录幂等）。
+
+    `checkpoint_db` 为文件路径，实际存储目录为其父目录（见模块 docstring）；
+    CLI（src/main.py）与 GUI（src/gui/runtime.py）两进程各注册一次。
+    """
+    directory = Path(checkpoint_db).expanduser().parent.resolve()
+    with _WAL_ATEXIT_LOCK:
+        if directory in _WAL_ATEXIT_DIRS:
+            return
+        _WAL_ATEXIT_DIRS.add(directory)
+
+    def _finalizer() -> None:
+        try:
+            wal_checkpoint_dir(directory)
+        except Exception:  # noqa: BLE001 — atexit 不得抛异常
+            pass
+
+    atexit.register(_finalizer)
+
+
+# ---------------------------------------------------------------------------
+# #144 模块 D：checkpoint 库高水位监控（stat-only、只报警不 GC；
+# 自动 GC 属 P1 姊妹工单模块 B，届时在本处开 gc_all 单点）
+# ---------------------------------------------------------------------------
+
+
+def checkpoint_highwater_line(checkpointer, warn_gb) -> str | None:
+    """#144 模块 D：只读 stat 各 checkpoint db 总大小；任一 > 阈值返回报警行，否则 None。
+
+    不做任何 SQL；仅扫 `checkpointer._dir` 顶层 `*.db` 及其 `-wal` 伴生；
+    `_dir` 缺失/非目录 -> None。
+    """
+    directory = getattr(checkpointer, "_dir", None)
+    if directory is None:
+        return None
+    directory = Path(directory)
+    if not directory.is_dir():
+        return None
+    try:
+        threshold_gb = max(1, int(warn_gb))
+    except (TypeError, ValueError):
+        threshold_gb = 1
+    threshold = threshold_gb * 1024 ** 3
+    for db in sorted(directory.glob("*.db")):
+        if not db.is_file():
+            continue
+        size = db.stat().st_size
+        wal = db.with_name(db.name + "-wal")
+        if wal.is_file():
+            size += wal.stat().st_size
+        if size > threshold:
+            return (
+                f"{db.name} ≈ {size / 1024 ** 3:.2f}GB > 阈值 {threshold_gb}GB，"
+                f"建议 /delete-session 清理（自动 GC 属 P1 模块 B）"
+            )
+    return None
+

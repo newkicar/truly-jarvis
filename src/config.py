@@ -47,7 +47,15 @@ GLOBAL_DEFAULTS: dict = {
         "ollama_base_url": "http://localhost:11434",
         "embed_model": "quentinz/bge-small-zh-v1.5",
     },
-    "execution": {"max_steps": 200, "auto_compact_on_overflow": True, "auto_compact_max_attempts": 1, "checkpoint_keep": 50},
+    "execution": {
+        "max_steps": 200,
+        "auto_compact_on_overflow": True,
+        "auto_compact_max_attempts": 1,
+        "checkpoint_keep": 50,
+        "tool_result_limit_kb": 256,
+        "read_file_block_above_mb": 10,
+        "checkpoint_warn_gb": 1,
+    },
     "goals": {"max_turns": 200},
     "tui": {"copy_on_select": True},
     "share_agent_skills": True,
@@ -248,6 +256,11 @@ class Config:
     execution_checkpoint_keep: int = 50
     # #111: /model 模型候选表（jarvis.json models 段；条目 {name, reasoning?}；缺省空 = 现状零变化）
     models: list = field(default_factory=list)
+    # #144 P0 护栏套件模块 A：工具结果护栏（jarvis.json execution 段；ToolResultGuardMiddleware L1/L2 阈值）
+    execution_tool_result_limit_kb: int = 256
+    execution_read_file_block_above_mb: int = 10
+    # #144 P0 护栏套件模块 D：checkpoint 库高水位报警阈值（GB；finalize_turn 每步只读 stat + /doctor 展示；只报警不 GC）
+    execution_checkpoint_warn_gb: int = 1
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -489,6 +502,25 @@ def load_config(  # noqa: C901
         logging.warning("execution.checkpoint_keep 非整数，回落默认 50: %r", execution_cfg.get("checkpoint_keep"))
         checkpoint_keep = 50
     checkpoint_keep = max(1, min(checkpoint_keep, 10000))
+    # #144 P0 护栏套件模块 A/D：工具结果护栏阈值 + checkpoint 高水位阈值（三键均可 jarvis.json 覆盖）
+    try:
+        tool_result_limit_kb = int(execution_cfg.get("tool_result_limit_kb", 256))
+    except (TypeError, ValueError):
+        logging.warning("execution.tool_result_limit_kb 非整数，回落默认 256: %r", execution_cfg.get("tool_result_limit_kb"))
+        tool_result_limit_kb = 256
+    tool_result_limit_kb = max(1, min(tool_result_limit_kb, 10240))
+    try:
+        read_file_block_above_mb = int(execution_cfg.get("read_file_block_above_mb", 10))
+    except (TypeError, ValueError):
+        logging.warning("execution.read_file_block_above_mb 非整数，回落默认 10: %r", execution_cfg.get("read_file_block_above_mb"))
+        read_file_block_above_mb = 10
+    read_file_block_above_mb = max(1, min(read_file_block_above_mb, 1024))
+    try:
+        checkpoint_warn_gb = int(execution_cfg.get("checkpoint_warn_gb", 1))
+    except (TypeError, ValueError):
+        logging.warning("execution.checkpoint_warn_gb 非整数，回落默认 1: %r", execution_cfg.get("checkpoint_warn_gb"))
+        checkpoint_warn_gb = 1
+    checkpoint_warn_gb = max(1, min(checkpoint_warn_gb, 4096))
 
     tui_cfg = data.get("tui", {})
     if not isinstance(tui_cfg, dict):
@@ -612,6 +644,9 @@ def load_config(  # noqa: C901
         rag_ollama_base_url=str(rag_cfg.get("ollama_base_url", "http://localhost:11434")),
         rag_embed_model=str(rag_cfg.get("embed_model", "quentinz/bge-small-zh-v1.5")),
         execution_max_steps=max_steps,
+        execution_tool_result_limit_kb=tool_result_limit_kb,
+        execution_read_file_block_above_mb=read_file_block_above_mb,
+        execution_checkpoint_warn_gb=checkpoint_warn_gb,
         tui=tui_cfg,
         model_image_input=str(model_cfg.get("image_input", "auto")),
         dream=dream_cfg,
