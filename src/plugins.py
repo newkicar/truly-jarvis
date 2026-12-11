@@ -21,12 +21,14 @@ from src.project_paths import user_home as _default_user_home
 
 __all__ = [
     "PluginManifest",
+    "PluginMenuRow",
     "PluginPayloads",
     "PluginRoot",
     "PluginWiring",
     "active_plugin_manifests",
     "discover_plugin_roots",
     "discover_plugin_skill_paths",
+    "discovered_plugin_rows",
     "disabled_plugin_names",
     "filter_disabled_plugin_manifests",
     "load_config_plugin_manifests",
@@ -503,3 +505,153 @@ def load_plugin_wiring(
         warnings=load_warnings + tuple(payloads.warnings),
         plugin_names=tuple(m.name for m in kept),
     )
+
+
+@dataclass(frozen=True)
+class PluginMenuRow:
+    """「插件」菜单行（#142）：发现到的插件展示态（含坏 manifest 行 / shadow 行）。
+
+    - ``layer`` ∈ shared/project/user/config（config = jarvis.json plugins 段 path 覆盖层）；
+    - ``enabled`` 为终态启用态 = 不在 config 段 disabled_plugin_names 中（config > manifest）；
+    - 坏 manifest 行（bad=True）与 shadow 行（shadowed=True）同样列出（fail-soft：菜单不崩）；
+    - n_mcp/n_agents/n_skills = 该 manifest 声明的载荷计数（disabled 行仅列出、不参与合并）。
+    """
+
+    name: str
+    layer: str
+    enabled: bool
+    bad: bool = False
+    shadowed: bool = False
+    warning: str | None = None
+    n_mcp: int = 0
+    n_agents: int = 0
+    n_skills: int = 0
+
+
+def _collect_root_discovery(
+    project_root: Path,
+    *,
+    user_home: Path | None,
+    agents_home: Path | None,
+) -> tuple[list[PluginManifest], list[tuple[str, str, str]]]:
+    """发现层（shared / 用户全局 / 项目）扫描：返回 (valid, bad_rows)。"""
+    valid: list[PluginManifest] = []
+    bad_rows: list[tuple[str, str, str]] = []
+    for root in discover_plugin_roots(project_root, user_home=user_home, agents_home=agents_home):
+        for child in sorted(root.path.iterdir()):
+            if not child.is_dir() or child.name.startswith((".", "__")):
+                continue
+            probe: list[str] = []
+            manifest = _load_one_plugin(child, root.layer, probe)
+            if manifest is None:
+                bad_rows.append((child.name, root.layer, probe[0] if probe else "manifest 不可用"))
+            else:
+                valid.append(manifest)
+    return valid, bad_rows
+
+
+def _collect_config_layer(
+    plugin_cfg: dict,
+    project_root: Path,
+    disabled_set: set[str],
+) -> tuple[list[PluginManifest], list[PluginManifest], list[tuple[str, str, str]]]:
+    """config 层（jarvis.json plugins.<key> path 覆盖）扫描：返回 (valid, disabled_cfg, bad_rows)。"""
+    valid: list[PluginManifest] = []
+    disabled_cfg: list[PluginManifest] = []
+    bad_rows: list[tuple[str, str, str]] = []
+    for _key, entry in plugin_cfg.items():
+        if not isinstance(entry, dict) or entry.get("path") is None:
+            continue
+        path_raw = entry.get("path")
+        if not isinstance(path_raw, str) or not path_raw:
+            continue
+        target = Path(path_raw)
+        target = target if target.is_absolute() else project_root / target
+        if not target.is_dir():
+            continue
+        probe: list[str] = []
+        manifest = _load_one_plugin(target, "config", probe)
+        if manifest is None:
+            bad_rows.append((target.name, "config", probe[0] if probe else "manifest 不可用"))
+        elif _key not in disabled_set:
+            valid.append(manifest)
+        else:
+            disabled_cfg.append(manifest)
+    return valid, disabled_cfg, bad_rows
+
+
+def _build_plugin_rows(
+    valid: list[PluginManifest],
+    disabled_cfg: list[PluginManifest],
+    bad_rows: list[tuple[str, str, str]],
+    disabled_set: set[str],
+) -> tuple[PluginMenuRow, ...]:
+    """由三类集合组装并排序 PluginMenuRow。"""
+    winners = {m.name: m for m in _resolve_shadowing(valid, [])}
+    rows: list[PluginMenuRow] = []
+    for m in valid:
+        winner = winners.get(m.name)
+        shadowed = winner is not None and winner is not m
+        rows.append(
+            PluginMenuRow(
+                name=m.name,
+                layer=m.layer,
+                enabled=m.name not in disabled_set,
+                shadowed=shadowed,
+                warning=(f"被 {winner.layer} 层同名插件 shadow，载荷未生效" if shadowed else None),
+                n_mcp=len(m.mcps.get("servers", {})),
+                n_agents=len(m.agents),
+                n_skills=len(m.skills),
+            )
+        )
+    for m in disabled_cfg:
+        rows.append(
+            PluginMenuRow(
+                name=m.name,
+                layer="config",
+                enabled=False,
+                n_mcp=len(m.mcps.get("servers", {})),
+                n_agents=len(m.agents),
+                n_skills=len(m.skills),
+            )
+        )
+    for name, layer, warning in bad_rows:
+        rows.append(PluginMenuRow(name=name, layer=layer, enabled=False, bad=True, warning=warning))
+    rows.sort(key=lambda r: (_layer_rank(r.layer), r.name))
+    return tuple(rows)
+
+
+def discovered_plugin_rows(
+    config: object,
+    *,
+    user_home: Path | None = None,
+    agents_home: Path | None = None,
+) -> tuple[PluginMenuRow, ...]:
+    """GUI「插件」菜单三层发现全量列表（#142 数据层，与 /plugins 报告同源）。
+
+    与 active_plugin_manifests 的差异：
+    - 坏 manifest 目录出 ⚠ 行（bad=True，warning 携带首条告警）——fail-soft 不崩；
+    - shadow 行保留在列表中（shadowed=True + warning 指认胜出层）；
+    - config 层 path 覆盖逐条出行（目标目录不存在 → 跳过该行，不崩、零行）；
+    - disabled（enabled=false）条目列出且 enabled=False。
+    shadow 判定与运行时合并语义一致：disabled config path 条目不参与 shadow 消解
+    （与 #135 load_config_plugin_manifests 的 disabled 跳过同源）。
+
+    config 鸭子类型：project_root / plugins（缺失或非 dict = 零 diff）；
+    返回按 (_layer_rank, name) 排序的元组。
+    """
+    project_root = Path(getattr(config, "project_root", ".")).expanduser()
+    plugin_cfg = getattr(config, "plugins", None)
+    if not isinstance(plugin_cfg, dict):
+        plugin_cfg = {}
+    disabled_set = set(disabled_plugin_names(plugin_cfg))
+
+    valid, bad_rows = _collect_root_discovery(
+        project_root, user_home=user_home, agents_home=agents_home
+    )
+    cfg_valid, disabled_cfg, cfg_bad = _collect_config_layer(
+        plugin_cfg, project_root, disabled_set
+    )
+    valid.extend(cfg_valid)
+    bad_rows.extend(cfg_bad)
+    return _build_plugin_rows(valid, disabled_cfg, bad_rows, disabled_set)
