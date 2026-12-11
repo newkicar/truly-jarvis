@@ -54,6 +54,7 @@ def discover_skill_layers(config: Config) -> tuple[SkillLayer, ...]:
     skill 目录编号挂载 /plugin-skills/NN/ 虚拟路径；显式安装，不受
     share_agent_skills 门控（ADR 记一笔，#138）。只读挂载，绝不 mkdir；无插件时零差异。
     #135：jarvis.json plugins 段透传（per-plugin enabled / path 覆盖，config 层最高优先），缺失 = 零 diff。
+    #139：全链路零缓存（env 读取 + rglob 重扫每次全量）：skill 增/改/删（含插件层）免重启可见；MCP 工具/子代理不在此热路径，保持重启生效（tests/test_skills_hot_reload.py）。
     """
     layers: list[SkillLayer] = []
 
