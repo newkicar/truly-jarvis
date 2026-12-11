@@ -387,6 +387,49 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         finally:
             conn.close()
 
+    def purge_thread(self, thread_id: str) -> bool:
+        """彻底清除该线程：删行 + 删其独占 .db 文件（#143 GC 纪律，全程不抛）。
+
+        - 未知 tid → False no-op（不新建文件）；
+        - 先 delete_thread（删两表行 + .meta.json 侧车 + 关闭热 saver）；
+        - 再 scan_checkpoint_file 复查：文件里仍有其他 tid 行（共享/遗留数据）
+          → 保留文件返回 False（零误删）；
+        - 文件已空 → 摘除 _file_map/_file_owners 登记，unlink 四文件
+          （.db / -wal / -shm / .meta.json，缺者容忍）→ True；
+        - 任何异常仅 logger.warning，不影响调用方返回值。
+        """
+        tid = str(thread_id or "default")
+        with self._lock:
+            fname = self._file_map.get(tid)
+        if fname is None:
+            return False
+        try:
+            self.delete_thread(tid)
+        except Exception:  # noqa: BLE001 — GC 纪律：清理失败不冒泡
+            logger.warning("purge_thread %s: delete_thread 失败，跳过清文件", tid, exc_info=True)
+            return False
+        remaining, _ = scan_checkpoint_file(self._dir / fname)
+        if remaining:
+            return False  # 文件仍含其他线程数据（共享/遗留）→ 不动文件
+        with self._lock:
+            self._file_map.pop(tid, None)
+            owners = self._file_owners.get(fname)
+            if owners is not None:
+                owners.discard(tid)
+                if not owners:
+                    self._file_owners.pop(fname, None)
+        for name in (
+            fname,
+            f"{fname}-wal",
+            f"{fname}-shm",
+            fname[: -len(".db")] + ".meta.json",
+        ):
+            try:
+                (self._dir / name).unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning("purge_thread %s: 侧文件 %s 删除失败: %s", tid, name, e)
+        return True
+
     def archive_thread(self, thread_id: str, dest_dir: Path | None = None) -> bool:
         """归档该线程的 .db（移入 archived/ 子目录 = 逻辑停用，非删除）。
 

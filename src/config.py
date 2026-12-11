@@ -47,7 +47,7 @@ GLOBAL_DEFAULTS: dict = {
         "ollama_base_url": "http://localhost:11434",
         "embed_model": "quentinz/bge-small-zh-v1.5",
     },
-    "execution": {"max_steps": 200, "auto_compact_on_overflow": True, "auto_compact_max_attempts": 1},
+    "execution": {"max_steps": 200, "auto_compact_on_overflow": True, "auto_compact_max_attempts": 1, "checkpoint_keep": 50},
     "goals": {"max_turns": 200},
     "tui": {"copy_on_select": True},
     "share_agent_skills": True,
@@ -244,6 +244,8 @@ class Config:
     # 主代理回合捕获 context_overflow 时自动 /compact 并重放用户输入；缺省开、单回合至多 1 次（0=关闭）
     execution_auto_compact_on_overflow: bool = True
     execution_auto_compact_max_attempts: int = 1
+    # #143: checkpoint 保留策略（execution.checkpoint_keep；GC 按线程保留最近 N 个边界点，缺省 50）
+    execution_checkpoint_keep: int = 50
     # #111: /model 模型候选表（jarvis.json models 段；条目 {name, reasoning?}；缺省空 = 现状零变化）
     models: list = field(default_factory=list)
 
@@ -481,6 +483,12 @@ def load_config(  # noqa: C901
         logging.warning("execution.auto_compact_max_attempts 非整数，回落默认 1: %r", execution_cfg.get("auto_compact_max_attempts"))
         auto_compact_max_attempts = 1
     auto_compact_max_attempts = max(0, min(auto_compact_max_attempts, 10))
+    try:
+        checkpoint_keep = int(execution_cfg.get("checkpoint_keep", 50))
+    except (TypeError, ValueError):
+        logging.warning("execution.checkpoint_keep 非整数，回落默认 50: %r", execution_cfg.get("checkpoint_keep"))
+        checkpoint_keep = 50
+    checkpoint_keep = max(1, min(checkpoint_keep, 10000))
 
     tui_cfg = data.get("tui", {})
     if not isinstance(tui_cfg, dict):
@@ -622,6 +630,7 @@ def load_config(  # noqa: C901
         sandbox=sandbox,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
         execution_auto_compact_max_attempts=auto_compact_max_attempts,
+        execution_checkpoint_keep=checkpoint_keep,
         pricing=pricing_cfg,
         models=models,
     )

@@ -114,6 +114,11 @@ def build_runtime(
     except Exception:
         checkpointer.close()
         raise
+    # #143: checkpoint 保留策略 GC daemon（幂等注册表；触发点1=启动即跑一次、空闲触发点2自驱动；
+    # P0 高水位接缝 on_high_watermark 属 #144-D；GUI 不显式 stop，daemon 随进程退出）
+    from src import checkpoint_gc
+
+    checkpoint_gc.spawn_gc(config.checkpoint_db.parent, config.execution_checkpoint_keep)
     runtime = GuiRuntime(
         config=config,
         agent=agent,

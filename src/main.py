@@ -6,7 +6,7 @@ CLI 支持 /exit、/sessions、/delete-session、/use、/skills、/history、/re
 """
 import sys
 
-from src import commands, scheduler, startup, streaming
+from src import checkpoint_gc, commands, scheduler, startup, streaming
 from src.agent import build_agent
 from src.checkpoint_router import RoutingCheckpointer
 from src.config import ensure_utf8_stdout, load_config
@@ -399,6 +399,9 @@ def main(argv=None) -> int:  # noqa: C901
 
         sched = scheduler.make_scheduler(agent, config)
         sched.start()
+        # #143: checkpoint 保留策略 GC daemon（幂等注册表；触发点1=启动即跑一次；
+        # 空闲 30min 触发点2 由 daemon 自驱动；P0 高水位接缝 on_high_watermark 属 #144-D）
+        gc_handle = checkpoint_gc.spawn_gc(config.checkpoint_db.parent, config.execution_checkpoint_keep)
         jobs = sched.get_jobs()
         if (
             "--continue" in args
@@ -440,6 +443,10 @@ def main(argv=None) -> int:  # noqa: C901
             else:
                 _run_session(agent, thread_id, sched, permission_state, config)
         finally:
+            try:
+                gc_handle.stop()
+            except Exception:  # noqa: BLE001 — GC 纪律：收尾异常不阻断 shutdown 链
+                pass
             sched.shutdown(wait=False)
     return 0
 

@@ -22,6 +22,7 @@ deepagents 的 ``create_sub_agent`` 不给子代理图传 ``checkpointer``，导
 "general-purpose" 的 spec 会压制 create_deep_agent 的自动 GP（自动 GP 编译时不带
 checkpointer，即本 bug 的默认面）。
 """
+import logging
 import time
 from typing import Any
 
@@ -34,6 +35,8 @@ from langgraph.types import Command, interrupt
 from src.permissions import subagent_pending_clear, subagent_pending_set
 
 _GP_NAME = "general-purpose"
+
+logger = logging.getLogger(__name__)
 
 
 def _task_desc(state: Any, limit: int = 80) -> str:
@@ -158,6 +161,35 @@ class SubAgentHitlWrapper(Runnable):
         subagent_pending_set(self.permission_state, main_tid, entry)
         self.ledger[main_tid] = {"payload": payload, "task_desc": desc}
 
+    def _cleanup_sub_thread(self, sub_cfg: dict) -> None:
+        """M5 (#143): 子线程终结（task 正常返回且无 pending interrupt）时删子线程行数据
+        + 其独占 .db（RoutingCheckpointer.purge_thread；无 purge 能力的 checkpointer
+        回落 delete_thread）。
+
+        双条件 fail-safe：get_state 异常 = 状态不确定，不删；子线程残留 pending
+        interrupt（悬挂 HITL）不删——重启后审批卡片依赖子线程 checkpoint 再水化
+        （ADR-0024/0026）。全程不向调用方抛。
+        """
+        try:
+            snap = self.inner.get_state(sub_cfg)
+        except Exception:  # noqa: BLE001
+            return
+        if _pending_snapshot_value(snap) is not None:
+            return  # 残留 pending HITL：不删（重启再水化）
+        if self.checkpointer is None:
+            return
+        try:
+            sub_tid = str(((sub_cfg or {}).get("configurable") or {}).get("thread_id") or "")
+            if not sub_tid:
+                return
+            cp = self.checkpointer
+            if hasattr(cp, "purge_thread"):
+                cp.purge_thread(sub_tid)
+            else:
+                cp.delete_thread(sub_tid)
+        except Exception:  # noqa: BLE001
+            logger.warning("subagent thread cleanup failed (%s)", self.name, exc_info=True)
+
     def _park(self, main_tid: str, desc: str, value: dict | None) -> Any:
         """挂起主图：登记双账本后 interrupt（GraphInterrupt 抛出，正常不返回）。"""
         payload = dict(value or {})
@@ -212,7 +244,9 @@ class SubAgentHitlWrapper(Runnable):
             if _first_interrupt_value(res) is not None:
                 self._park(main_tid, desc, _first_interrupt_value(res))  # 子代理中途再次挂起
             if self._rejected(decisions):
+                self._cleanup_sub_thread(sub_cfg)
                 return self._reject_marker()
+            self._cleanup_sub_thread(sub_cfg)
             return self._ok(res)
         # fresh：先探子线程残留 pending（main 重启再浮现），有则直接重挂不新启
         pending = _pending_snapshot_value(self.inner.get_state(sub_cfg))
@@ -221,6 +255,7 @@ class SubAgentHitlWrapper(Runnable):
         res = self.inner.invoke({"messages": ((input or {}).get("messages")) or []}, sub_cfg)
         if _first_interrupt_value(res) is not None:
             self._park(main_tid, desc, _first_interrupt_value(res))
+        self._cleanup_sub_thread(sub_cfg)
         return self._ok(res)
 
     async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> dict:
@@ -236,7 +271,9 @@ class SubAgentHitlWrapper(Runnable):
             if _first_interrupt_value(res) is not None:
                 self._park(main_tid, desc, _first_interrupt_value(res))
             if self._rejected(decisions):
+                self._cleanup_sub_thread(sub_cfg)
                 return self._reject_marker()
+            self._cleanup_sub_thread(sub_cfg)
             return self._ok(res)
         pending = _pending_snapshot_value(self.inner.get_state(sub_cfg))
         if pending is not None:
@@ -244,6 +281,7 @@ class SubAgentHitlWrapper(Runnable):
         res = await self.inner.ainvoke({"messages": ((input or {}).get("messages")) or []}, sub_cfg)
         if _first_interrupt_value(res) is not None:
             self._park(main_tid, desc, _first_interrupt_value(res))
+        self._cleanup_sub_thread(sub_cfg)
         return self._ok(res)
 
 

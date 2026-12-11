@@ -30,6 +30,25 @@ def thread_config(thread_id: str, checkpoint_id: str | None = None) -> dict:
         configurable["checkpoint_id"] = checkpoint_id
     return {"configurable": configurable}
 
+
+# #143: checkpoint 保留策略（execution.checkpoint_keep，GC 保留最近 N 个边界点）。
+# 惰性读 config + 进程内缓存：本模块被 CLI/TUI/GUI 共用于启动前路径，避免顶部
+# 触发 load_config；异常回落默认 50，永不阻断命令分发。
+_CHECKPOINT_KEEP_CACHE: int | None = None
+
+
+def checkpoint_keep() -> int:
+    global _CHECKPOINT_KEEP_CACHE
+    if _CHECKPOINT_KEEP_CACHE is not None:
+        return _CHECKPOINT_KEEP_CACHE
+    try:
+        from src.config import load_config
+
+        _CHECKPOINT_KEEP_CACHE = int(load_config().execution_checkpoint_keep)
+    except Exception:  # noqa: BLE001
+        _CHECKPOINT_KEEP_CACHE = 50
+    return _CHECKPOINT_KEEP_CACHE
+
 _HELP_COMMANDS = """\
 命令：
   /exit           退出
@@ -41,10 +60,10 @@ _HELP_COMMANDS = """\
   /copy-session   复制当前会话 ID 到剪贴板
   /copy           复制最近 AI 回复 / 代码块 / 整段会话到剪贴板（TUI）
   /doctor         诊断配置与会话健康（模型/权限/checkpoint）
-  /history        查看当前会话时间线（带序号，可用于回退）
-  /replay <id>    从指定 checkpoint 重跑（序号 / 短 id / 完整 id）
-  /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id）
-  /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用）
+  /history        查看当前会话时间线（带序号，可用于回退；GC 仅保留最近 50 个边界点）
+  /replay <id>    从指定 checkpoint 重跑（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
+  /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
+  /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用；GC 仅保留最近 50 个边界点）
   /skills       列出可用 skills（manual 需 /use 手动触发）
   /plugins      插件管理：列 / 校验 / 启停 / marketplace 安装（写回 jarvis.json plugins 段，重启生效）
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
@@ -59,7 +78,7 @@ _HELP_COMMANDS = """\
   /snapshot       记录当前文件状态到当前 checkpoint（git 快照）
   /snapshots      列出文件快照（git）
   /diff [file]     对比工作区与最近 /snapshot 基线（无参=文件级变更清单，带文件=单文件 diff）
-  /rollback <id>  按 checkpoint 回退项目文件到对应 git 提交（序号 / 短 id）
+  /rollback <id>  按 checkpoint 回退项目文件到对应 git 提交（序号 / 短 id；GC 仅保留最近 50 个边界点）
   /reload-schedules  重载 schedules/*.json 定时任务配置（无需重启）
   /init        生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）
   /profiles [id] [--validate]  诊断 Agent Profile（列/校验/记忆/skill/权限）
@@ -660,18 +679,10 @@ def turn_needs_finalize(agent, thread_id: str) -> bool:
         return False
 
 
-def finalize_turn(agent, thread_id: str) -> bool:
-    """Turn 结束清理：取消/放弃/HITL 中断后避免脏 checkpoint 污染下轮。返回是否做了 repair。
 
-    新会话（只有1个 checkpoint，agent 第一轮还没跑完）直接跳过——
-    没有「已完成 turn」可回退，回滚必然失败且可能导致会话丢失。
-    sched-* 线程回滚失败时仍可 delete_thread（scheduler 清理契约）。
-    """
-    checkpointer = getattr(agent, "checkpointer", None)
-    if checkpointer is None:
-        return False
-    if checkpoint_config_stuck(checkpointer, thread_id):
-        return _rollback_thread_to_last_usable_checkpoint(agent, thread_id)
+
+def _turn_state_present(agent, thread_id: str) -> bool:
+    """线程是否已存在完整回合（>=2 个 checkpoint 且 next 非空）；异常视为无。"""
     try:
         count = 0
         for _ in agent.get_state_history(config=thread_config(thread_id)):
@@ -681,9 +692,30 @@ def finalize_turn(agent, thread_id: str) -> bool:
         if count < 2:
             return False
         state = agent.get_state(thread_config(thread_id))
-        if not getattr(state, "next", None):
-            return False
+        return bool(getattr(state, "next", None))
     except Exception:
+        return False
+
+def finalize_turn(agent, thread_id: str) -> bool:
+    """Turn 结束清理：取消/放弃/HITL 中断后避免脏 checkpoint 污染下轮。返回是否做了 repair。
+
+    新会话（只有1个 checkpoint，agent 第一轮还没跑完）直接跳过——
+    没有「已完成 turn」可回退，回滚必然失败且可能导致会话丢失。
+    sched-* 线程回滚失败时仍可 delete_thread（scheduler 清理契约）。
+    """
+    # #143: 回合结束 = 一次活动记录，驱动 checkpoint GC 的空闲触发点（30min 无活动才跑）
+    try:
+        from src import checkpoint_gc
+
+        checkpoint_gc.note_activity()
+    except Exception:  # noqa: BLE001 — GC 纪律：留痕失败不阻断回合收尾
+        pass
+    checkpointer = getattr(agent, "checkpointer", None)
+    if checkpointer is None:
+        return False
+    if checkpoint_config_stuck(checkpointer, thread_id):
+        return _rollback_thread_to_last_usable_checkpoint(agent, thread_id)
+    if not _turn_state_present(agent, thread_id):
         return False
     ok = _rollback_thread_to_last_usable_checkpoint(agent, thread_id)
     # sched-* 线程回滚失败时清理（scheduler 契约）；用户会话保留原样
@@ -1062,6 +1094,7 @@ def list_history(agent, thread_id: str) -> str:
         lines.append(f"  {i}. [{src:5s}] {label:<60} {short}")
     last = len(checkpoints)
     lines.append(f"   → /replay {last} 或 /fork {last}（也可用短 id / 完整 id）")
+    lines.append(f"   注：GC 保留策略只保留最近 {checkpoint_keep()} 个边界点，更早的已自动清理")
     return "\n".join(lines)
 
 
@@ -1071,7 +1104,7 @@ def prepare_replay(agent, thread_id: str, checkpoint_id: str) -> tuple[str | Non
     if full_id is None:
         if checkpoint_id.strip().isdigit():
             n = len(boundary_checkpoints(agent, thread_id))
-            return f"重跑失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点）", None
+            return f"重跑失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点；GC 策略仅保留最近 {checkpoint_keep()} 个边界点）", None
         return f"重跑失败: 找不到 checkpoint {checkpoint_id}", None
     return None, full_id
 
@@ -1113,7 +1146,7 @@ def fork(agent, thread_id: str, checkpoint_id: str):  # noqa: C901
     if full_id is None:
         if checkpoint_id.strip().isdigit():
             n = len(boundary_checkpoints(agent, thread_id))
-            return f"分叉失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点）", None
+            return f"分叉失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点；GC 策略仅保留最近 {checkpoint_keep()} 个边界点）", None
         return f"分叉失败: 找不到 checkpoint {checkpoint_id}", None
     try:
         target = None
@@ -1700,7 +1733,7 @@ def _diff_render_lines(baseline: str, rel_path: str, old_text: str, new_text: st
 def rollback(agent, thread_id: str, checkpoint_id: str, vault_path: Path | None = None) -> str:
     full_id = resolve_checkpoint_id(agent, thread_id, checkpoint_id)
     if not full_id:
-        return f"回退失败: 未找到 checkpoint {checkpoint_id}"
+        return f"回退失败: 未找到 checkpoint {checkpoint_id}（可能已被 GC 清理；GC 策略仅保留最近 {checkpoint_keep()} 个边界点）"
 
     lines: list[str] = []
     commit = time_travel.resolve_commit(project_root(), full_id)
