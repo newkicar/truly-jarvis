@@ -26,6 +26,9 @@ def new_home() -> Path:
     (home / "jarvis.json").write_text(
         json.dumps({
             "permissions": {"execute": {"*": "ask"}, "write_file": {"*": "ask"}},
+            # 钉住步数预算 = 内置默认 200：项目级配置覆盖用户全局 ~/.jarvis/jarvis.json
+            # 的 execution.max_steps（本机 0 会被 clamp 到 10，fork 出的并发图确定性超步崩）。
+            "execution": {"max_steps": 200},
         }),
         encoding="utf-8",
     )
