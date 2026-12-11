@@ -136,25 +136,45 @@ def test_theme_toggle_persists_and_applies(qapp, monkeypatch):
 
 
 # ---------------------------------------------------------------- MCP 菜单
-def test_mcp_menu_readonly_list(qapp):
+def test_mcp_menu_readonly_list(qapp, monkeypatch):
+    """#141：菜单行 = 五态展示（探测结果 + 工具列表），唯一启用行「↻ 重新探测」。"""
     from PySide6.QtWidgets import QMenu
 
-    home = new_home()
+    import src.mcps
+    from src.mcps import ProbeResult
+
+    rt = _fake_runtime()
+    home = rt._home
     try:
-        rt = _fake_runtime()
         p = GuiPresenter(rt, UiBridge())
-        # 换成带 mcps 的 config（presenter 建好后再换，避免 registry 读 project_root 缺失）
         rt.config.mcps = {
-            "git": {"type": "local", "command": ["git-mcp"], "enabled": True},
-            "docs": {"type": "remote", "url": "http://x", "enabled": False},
+            "servers": {
+                "git": {"type": "local", "command": ["git-mcp"], "enabled": True},
+                "docs": {"type": "remote", "url": "http://x", "enabled": False},
+            }
         }
+        rt.mcp_injected = True
+        monkeypatch.setattr(
+            src.mcps,
+            "probe_mcp_servers",
+            lambda cfg, timeout=5.0, client_factory=None: {
+                "git": ProbeResult("ok", ["git_get_file"], ""),
+                "docs": ProbeResult("disabled", [], ""),
+            },
+        )
         win = MainWindow(p, p.bridge)
+        assert wait_until(lambda: win._mcp_probe_cache is not None, timeout=10.0)
         menu = QMenu()
         win._build_mcp_menu(menu)
+        win._populate_mcp_menu(menu)
         texts = [a.text() for a in menu.actions() if a.text()]
-        assert any("git" in t and "启用" in t for t in texts)
-        assert any("docs" in t and "停用" in t for t in texts)
-        assert all(not a.isEnabled() for a in menu.actions() if a.text().startswith(("git", "docs")))
+        assert any(t.startswith("● git") and "可用" in t for t in texts)
+        assert any(t.startswith("⊘ docs") and "已停用" in t for t in texts)
+        enabled = [
+            a.text() for a in menu.actions()
+            if a.text() and a.isEnabled() and a.menu() is None
+        ]
+        assert enabled == ["↻ 重新探测"]
     finally:
         cleanup_home(home)
 
