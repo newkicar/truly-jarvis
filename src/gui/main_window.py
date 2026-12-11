@@ -223,6 +223,10 @@ class MainWindow(QMainWindow):
         mcp_menu = self.menuBar().addMenu("MCP 工具")
         self._build_mcp_menu(mcp_menu)
 
+        plugin_menu = self.menuBar().addMenu("插件")
+        self._plugin_menu = plugin_menu
+        self._build_plugin_menu(plugin_menu)
+
         sched_menu = self.menuBar().addMenu("定时任务")
         sched_open = sched_menu.addAction("打开定时任务面板")
         sched_open.triggered.connect(self._on_scheduler_panel)
@@ -919,6 +923,144 @@ class MainWindow(QMainWindow):
         if self._mcp_menu is not None and self._mcp_menu.isVisible():
             self._populate_mcp_menu(self._mcp_menu)
 
+    # ---- 「插件」菜单（#142）：三层发现列表 + 启用态切换写回 jarvis.json
+    _PLUGIN_LAYER_ZH = {"shared": "共享", "project": "项目", "user": "用户全局", "config": "jarvis.json"}
+
+    def _build_plugin_menu(self, menu) -> None:
+        # QMenu.aboutToShow 是无参信号：直接连 1 参槽会在信号触发时
+        # 因缺少 menu 位置参数抛 TypeError（启动即崩），用 lambda 包一层
+        #（与 _build_open_project_menu 同规约）。
+        menu.aboutToShow.connect(lambda: self._populate_plugin_menu(menu))
+        self._populate_plugin_menu(menu)
+
+    def _plugin_rows(self) -> tuple | None:
+        if self.presenter is None:
+            return None
+        from src.plugins import discovered_plugin_rows
+
+        return discovered_plugin_rows(self.presenter.runtime.config)
+
+    def _plugin_row_label(self, row) -> str:
+        layer_zh = self._PLUGIN_LAYER_ZH.get(row.layer, row.layer)
+        state = "启用" if row.enabled else "停用"
+        parts = [
+            p
+            for p in (
+                f"mcp {row.n_mcp}" if row.n_mcp else None,
+                f"子代理 {row.n_agents}" if row.n_agents else None,
+                f"技能 {row.n_skills}" if row.n_skills else None,
+            )
+            if p
+        ]
+        text = f"{row.name}（{layer_zh}层 · {state}"
+        if parts:
+            text += " · " + " / ".join(parts)
+        text += "）"
+        if row.shadowed:
+            text += " · 被 shadow"
+        return text
+
+    def _plugin_row_hints(self, row) -> str:
+        hints: list[str] = []
+        if row.warning:
+            hints.append(row.warning)
+        if row.n_mcp or row.n_agents:
+            hints.append("MCP / 子代理载荷重启生效")
+        if row.n_skills:
+            hints.append("技能热加载即时生效")
+        return "\n".join(hints)
+
+    def _populate_plugin_menu(self, menu) -> None:
+        menu.clear()
+        rows = self._plugin_rows()
+        if rows is None:
+            act = menu.addAction("（尚未关联项目，插件未扫描）")
+            act.setEnabled(False)
+        elif not rows:
+            act = menu.addAction("尚未发现插件")
+            act.setEnabled(False)
+        else:
+            for row in rows:
+                if row.bad:
+                    layer_zh = self._PLUGIN_LAYER_ZH.get(row.layer, row.layer)
+                    act = menu.addAction(f"⚠ {row.name}（{layer_zh}层，manifest 异常）")
+                    act.setEnabled(False)
+                    act.setToolTip(row.warning or "manifest 不可用")
+                    continue
+                act = menu.addAction(self._plugin_row_label(row))
+                act.setCheckable(True)
+                act.setChecked(row.enabled)
+                tooltip = self._plugin_row_hints(row)
+                if tooltip:
+                    act.setToolTip(tooltip)
+                act.triggered.connect(
+                    lambda _on=False, n=row.name, e=row.enabled: self._on_plugin_toggle(n, e)
+                )
+        rescan = menu.addAction("↻ 重新扫描")
+        rescan.triggered.connect(self._on_plugin_rescan)
+
+    def _on_plugin_toggle(self, name: str, prev_enabled: bool) -> None:
+        if self.presenter is None:
+            return
+        new = not prev_enabled
+        from src.config import save_plugin_enabled
+
+        cfg = self.presenter.runtime.config
+        try:
+            save_plugin_enabled(cfg.project_root, name, new)
+        except ValueError as exc:
+            self._slot_set_persistent("main", f"插件「{name}」写回失败: {exc}")
+            self._refresh_plugin_config()
+            self._populate_plugin_menu(self._plugin_menu)
+            return
+        self._refresh_plugin_config()
+        self._populate_plugin_menu(self._plugin_menu)
+        rows = self._plugin_rows()
+        same = [r for r in (rows or ()) if r.name == name and not r.bad]
+        eff = next((r for r in same if not r.shadowed), same[0] if same else None)
+        hints: list[str] = []
+        if eff is not None:
+            if eff.n_mcp or eff.n_agents:
+                hints.append("MCP / 子代理载荷重启生效")
+            if eff.n_skills:
+                hints.append("技能热加载即时生效")
+        text = f"已{'启用' if new else '停用'}插件「{name}」（jarvis.json plugins.{name}.enabled 已写回）"
+        if hints:
+            text += "；" + "；".join(hints)
+        self._slot_set_persistent("main", text)
+
+    def _on_plugin_rescan(self) -> None:
+        self._refresh_plugin_config()
+        self._populate_plugin_menu(self._plugin_menu)
+        rows = self._plugin_rows()
+        n = 0 if rows is None else len(rows)
+        self._slot_set_persistent("main", f"插件已重新扫描：发现 {n} 个插件")
+
+    def _refresh_plugin_config(self) -> None:
+        """写回 / 重新扫描后重读项目 jarvis.json 的 plugins 段进内存 Config。
+
+        save_plugin_enabled 只改盘上文件、不动内存 Config（#136 语义），不刷即菜单
+        状态滞后；fail-soft：读失败保持原 plugins（不清空、不崩）。
+        """
+        from src.project_paths import resolve_jarvis_json
+
+        cfg = self.presenter.runtime.config
+        if getattr(cfg, "plugins", None) is None:
+            cfg.plugins = {}
+        if not hasattr(cfg, "project_root"):
+            return
+        p = resolve_jarvis_json(Path(cfg.project_root))
+        if not p.is_file():
+            return
+        import json as _json
+
+        try:
+            data = _json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return
+        section = data.get("plugins") if isinstance(data, dict) else None
+        cfg.plugins = section if isinstance(section, dict) else {}
+
     def _on_theme(self, theme: str) -> None:
         from PySide6.QtWidgets import QApplication
 
@@ -1526,6 +1668,9 @@ class MainWindow(QMainWindow):
         self.input_bar.btn_send.setEnabled(True)
         self._teardown_panes()
         self._update_title()
+        # #142：切项目后重载目标项目 jarvis.json 的 plugins 段 + 重填「插件」菜单
+        self._refresh_plugin_config()
+        self._populate_plugin_menu(self._plugin_menu)
         # #80/ADR-0023：focus_tid 仅当仍属目标项目会话列表才信任；否则回退新会话 + 提示
         #（pick_start 已自校验 last-active 存活；new_session_id 为新会话，按定义免校验）
         focus = focus_tid
