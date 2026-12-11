@@ -46,6 +46,7 @@ _HELP_COMMANDS = """\
   /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id）
   /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用）
   /skills       列出可用 skills（manual 需 /use 手动触发）
+  /plugins      插件管理：列 / 校验 / 启停 / marketplace 安装（写回 jarvis.json plugins 段，重启生效）
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
   /model [名称] [档位]  运行中切模型（无参列候选；live 切换优先、必要时整 agent 重建回落）
@@ -1823,6 +1824,125 @@ def skills_report(config) -> str:
 
 
 
+def plugins_list_report(cfg) -> str:
+    """#136: /plugins list — 列出已发现（生效）插件及载荷概况（重启生效）。"""
+    from src.plugins import active_plugin_manifests, disabled_plugin_names
+
+    kept, _warnings = active_plugin_manifests(cfg)
+    disabled = disabled_plugin_names(getattr(cfg, "plugins", None))
+    lines: list[str]
+    if not kept:
+        lines = ["无生效插件（三层发现目录为空或全部被 jarvis.json 禁用）"]
+    else:
+        lines = [f"生效插件（{len(kept)}）:"]
+        for m in kept:
+            servers = m.mcps.get("servers", {}) if isinstance(m.mcps, dict) else {}
+            n_mcp = len(servers) if isinstance(servers, dict) else 0
+            n_ag = len(m.agents) if isinstance(m.agents, dict) else 0
+            lines.append(f"  - {m.name}（{m.layer} 层）  MCP×{n_mcp} 子代理×{n_ag} skills×{len(m.skills)}")
+    if disabled:
+        lines.append("已禁用（jarvis.json plugins.<name>.enabled=false）: " + "、".join(disabled))
+    lines.append("插件变更重启生效；启停用 /plugins on <name> | /plugins off <name>")
+
+    from src.marketplace import load_marketplace_index
+
+    entries, _index_warnings = load_marketplace_index(cfg.project_root)
+    if entries:
+        plugins_dir = cfg.project_root / ".jarvis" / "plugins"
+        installed = {p.name for p in plugins_dir.iterdir() if p.is_dir()} if plugins_dir.is_dir() else set()
+        lines.append(f"marketplace 索引（{len(entries)} 条）:")
+        for e in entries:
+            state = "已安装" if e.name in installed else "未安装"
+            lines.append(f"  - {e.name} [{e.source_type}] {state}")
+    return "\n".join(lines)
+
+
+def plugins_validate_report(cfg) -> str:
+    """#136: /plugins validate — manifest fail-soft 校验结果（全部警告可见）。"""
+    from src.plugins import active_plugin_manifests
+
+    _kept, warnings = active_plugin_manifests(cfg)
+    if not warnings:
+        return "manifest 校验通过（无 fail-soft 警告）"
+    lines = [f"manifest 校验：{len(warnings)} 条 fail-soft 警告（已隔离，不影响启动）:"]
+    lines.extend(f"  - {w}" for w in warnings)
+    return "\n".join(lines)
+
+
+def plugins_toggle_text(cfg, name: str, enable: bool) -> str:
+    """#136: /plugins on|off <name> — 写回项目级 jarvis.json plugins.<name>.enabled。"""
+    from src.config import save_plugin_enabled
+    from src.plugins import active_plugin_manifests
+
+    section = getattr(cfg, "plugins", None)
+    kept, _warnings = active_plugin_manifests(cfg)
+    known = {m.name for m in kept}
+    known |= set(section) if isinstance(section, dict) else set()
+    try:
+        target = save_plugin_enabled(cfg.project_root, name, enable)
+    except Exception as exc:
+        return f"写回失败: {exc}"
+    note = "" if name in known else f"（提示: {name} 不在已发现插件清单，配置已写入，插件出现后生效）"
+    verb = "已启用" if enable else "已禁用"
+    val = "true" if enable else "false"
+    return (f"{verb}插件 {name}: 已写 plugins.{name}.enabled={val} → {target}{note}\n"
+            "重启生效（内存配置不自动刷新）")
+
+
+def plugins_install_report(cfg, name: str, approve: bool) -> str:
+    """#137: /plugins install <name> [--approve] — 从 marketplace 索引安装插件（纯文件）。
+
+    索引 = {project_root}/.jarvis/plugins/marketplace.json（local/url/git 三种源）。
+    网络源走 HITL 门（permissions.marketplace，默认 ask；--approve 或 allow 规则放行，
+    deny 为地板）；local 源免门。安装先进系统临时 staging、通过 manifest 校验才落盘。
+    """
+    from src.marketplace import (
+        install_marketplace_entry,
+        load_marketplace_index,
+        resolve_marketplace_entry,
+    )
+
+    entries, warnings = load_marketplace_index(cfg.project_root)
+    if not entries:
+        lines = ["无 marketplace 索引（.jarvis/plugins/marketplace.json，先创建）"]
+        lines.extend(warnings)
+        return "\n".join(lines)
+    entry = resolve_marketplace_entry(entries, name)
+    if entry is None:
+        lines = ["未找到插件 " + name + "；可用: " + "、".join(e.name for e in entries)]
+        lines.extend(warnings)
+        return "\n".join(lines)
+    result = install_marketplace_entry(
+        cfg.project_root, entry, approve=approve,
+        permissions=getattr(cfg, "permissions", None),
+    )
+    if result.ok:
+        out = [result.message, "插件已安装，重启生效"]
+        if result.manifest_warning:
+            out.append(result.manifest_warning)
+        return "\n".join(out)
+    return result.message
+
+
+def plugins_command(cfg, parts: list[str]) -> str:
+    """#136/#137: /plugins [list|validate|on <name>|off <name>|install <name> [--approve]] — 插件管理（CLI 与 TUI 共用）。"""
+    sub = parts[1].lower() if len(parts) > 1 else "list"
+    if sub in ("", "list"):
+        return plugins_list_report(cfg)
+    if sub == "validate":
+        return plugins_validate_report(cfg)
+    if sub in ("on", "off"):
+        if len(parts) != 3:
+            return "用法: /plugins on <name> | /plugins off <name>"
+        return plugins_toggle_text(cfg, parts[2], sub == "on")
+    if sub == "install":
+        rest = parts[2:]
+        if len(rest) < 1 or (len(rest) == 2 and rest[1] != "--approve"):
+            return "用法: /plugins install <name> [--approve]"
+        return plugins_install_report(cfg, rest[0], len(rest) == 2)
+    return "用法: /plugins [list | validate | on <name> | off <name> | install <name> [--approve]]"
+
+
 def yolo_command_text(permission_state: dict | None, thread_id: str, raw_command: str) -> str:
     """tui-ux12: /yolo on | off | 裸查询——线程级 YOLO 开关（本会话免审批）。
 
@@ -2324,6 +2444,14 @@ def dispatch_command(  # noqa: C901
         except Exception as exc:
             return f"读取配置失败: {exc}", None, None
         return skills_report(cfg), None, None
+    if cmd == "/plugins":
+        from src.config import load_config
+
+        try:
+            cfg = load_config()
+        except Exception as exc:
+            return f"读取配置失败: {exc}", None, None
+        return plugins_command(cfg, parts), None, None
     if cmd == "/doctor":
         from src.config import load_config
         from src.mcps import load_mcp_tools

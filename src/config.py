@@ -202,6 +202,9 @@ class Config:
     rag_embed_model: str
     execution_max_steps: int
     tui: dict[str, object]
+    # #135: jarvis.json 顶层 plugins 段（per-plugin enabled / path 覆盖；config > manifest；
+    # 未知键保留不 fail，消费端 src.plugins 逐条 fail-soft 解析）；缺省 {} = 零 diff
+    plugins: dict = field(default_factory=dict)
     # #03: 模型图片输入能力门（auto/on/off，缺省 auto：首发多模态，被拒后路径引用重试一次）。
     model_image_input: str = "auto"
     # tui-ux15: 梦境沉淀（dream 段：enabled/cron，缺省 enabled=True、cron='0 3 * * *'）
@@ -445,6 +448,13 @@ def load_config(  # noqa: C901
     if not isinstance(agents, dict):
         agents = {}
 
+    # #135: jarvis.json 顶层 plugins 段（per-plugin enabled / path 覆盖）；原样保留（含未知键，
+    # 零破坏现有配置）；非对象 fail-soft 置空并告警
+    plugins = data.get("plugins", {})
+    if not isinstance(plugins, dict):
+        logging.warning("plugins 段应为对象，回落空配置: %r", plugins)
+        plugins = {}
+
     hooks = data.get("hooks", {})
     if not isinstance(hooks, dict):
         hooks = {}
@@ -590,6 +600,7 @@ def load_config(  # noqa: C901
         permissions=data.get("permissions", {}),
         hooks=hooks,
         agents=agents,
+        plugins=plugins,
         rag_ollama_base_url=str(rag_cfg.get("ollama_base_url", "http://localhost:11434")),
         rag_embed_model=str(rag_cfg.get("embed_model", "quentinz/bge-small-zh-v1.5")),
         execution_max_steps=max_steps,
@@ -644,5 +655,38 @@ def save_auto_compaction(value: int) -> Path:
         except (json.JSONDecodeError, OSError):
             logging.warning("既有全局 jarvis.json 不可读，仅写回 auto_compaction: %s", target)
     data["auto_compaction"] = n
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
+def save_plugin_enabled(project_root: Path, name: str, enabled: bool) -> Path:
+    """#136: /plugins on|off — 写回项目级 jarvis.json 的 plugins.<name>.enabled。
+
+    读-改-写只动目标段（条目内未知键保留，文件其余顶层键原样）；
+    项目 jarvis.json 不存在则新建（plugins 段为唯一内容）；不改内存 Config，下次重启生效。
+    既有文件顶层非对象/不可解析则抛 ValueError 不覆盖。返回写入路径。
+    """
+    target = resolve_jarvis_json(Path(project_root))
+    data: dict = {}
+    if target.is_file():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            raise ValueError(
+                f"既有项目 jarvis.json 不可解析，写回中止：{target} ({exc})"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ValueError(f"项目 jarvis.json 顶层必须为对象(dict)，无法写回 plugins：{target}")
+        data = raw
+    section = data.get("plugins")
+    if not isinstance(section, dict):
+        section = {}
+    entry = section.get(name)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["enabled"] = bool(enabled)
+    section[name] = entry
+    data["plugins"] = section
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return target

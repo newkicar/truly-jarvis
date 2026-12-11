@@ -48,7 +48,10 @@ def _skill_virtual_path(layer_vpath: str, skill_md: Path, layer_fs: Path) -> str
 
 
 def discover_skill_catalog(config: Config) -> list[SkillMeta]:
-    """扫描各 skill 层的 SKILL.md，返回 name/description（后层覆盖同名）。"""
+    """扫描各 skill 层的 SKILL.md，返回 name/description（后层覆盖同名）。
+    
+    #139：纯函数零缓存——每次调用全量重扫（rglob；插件 skill 层经
+    plugins.discover_plugin_skill_paths 重算）→ skill 增/改/删（含插件层）免重启可见；MCP 工具/子代理不在热路径内，保持重启生效（见 tests/test_skills_hot_reload.py、ADR-0025 残余风险）。"""
     by_name: dict[str, SkillMeta] = {}
     for layer in discover_skill_layers(config):
         if not layer.fs_path.is_dir():

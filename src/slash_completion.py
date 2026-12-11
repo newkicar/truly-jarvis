@@ -16,6 +16,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/exit", "/exit", "退出 JARVIS"),
     SlashCommand("/sessions", "/sessions", "列出历史会话"),
     SlashCommand("/skills", "/skills", "列出可用 skills（manual 需 /use 手动触发）"),
+    SlashCommand("/plugins", "/plugins [list|validate|on <name>|off <name>|install <name> [--approve]]", "插件管理：列 / 校验 / 启停 / marketplace 安装（网络源 HITL；写回 jarvis.json plugins 段，重启生效）"),
     SlashCommand("/delete-session", "/delete-session [id]", "删除历史会话（可写序号）"),
     SlashCommand("/new", "/new", "新建会话（当前 UI 清屏，项目配置保留）"),
     SlashCommand("/resume", "/resume [序号或 thread_id]", "恢复历史会话（无参列出；短 id 前缀唯一匹配）"),

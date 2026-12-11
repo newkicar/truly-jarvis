@@ -2529,7 +2529,7 @@ class JarvisApp(App):
         return self.query_one("#path_completion", PathCompletionOverlay)
 
     def _skills_catalog(self):
-        """tui-ux9: /use skill 补全候选——逐键重扫、不缓存（新增 skill 下次按键即现）；config 缺失/异常 → None（功能关闭、不崩）。"""
+        """tui-ux9: /use skill 补全候选——逐键重扫、不缓存（新增 skill / 插件层 skill 增改删下次按键即现，#139）；config 缺失/异常 → None（功能关闭、不崩）。"""
         if not self.config:
             return None
         try:
