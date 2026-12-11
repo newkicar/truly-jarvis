@@ -43,6 +43,7 @@ class GuiRuntime:
     permission_state: dict
     registry: JumpInRegistry
     mcp_tool_count: int = 0
+    mcp_injected: bool = False  # #141：--mcp 启动时 MCP 工具已注入 agent（菜单「未注入」叠加态）
     model_label: str = ""
     cancel_reasons: dict = field(default_factory=dict)
     saver_ctx: Any = None
@@ -120,6 +121,7 @@ def build_runtime(
         permission_state=permission_state,
         registry=registry,
         mcp_tool_count=len(mcp_tools or []),
+        mcp_injected=enable_mcp,  # #141
         model_label=label or config.model_id,
         saver_ctx=None,
     )

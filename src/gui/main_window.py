@@ -6,10 +6,12 @@
 """
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -58,6 +60,34 @@ IMMEDIATE_SLASH = frozenset({
 })
 
 
+# ---- #141：MCP 菜单动态重填 + 逐 server 连通性探测（内核 src/mcps.py；线程先例 wizard.py）
+_MCP_PROBE_TTL = 30.0          # 新鲜缓存秒数：TTL 内重开菜单零 I/O
+_MCP_PROBE_TIMEOUT = 5.0      # 单 server 探测超时（秒）
+_MCP_STATUS_COLORS = {"ok": "#2ea043", "error": "#d1242f", "timeout": "#d1242f",
+                      "disabled": "#8b949e"}
+_MCP_NOT_INJECTED_COLOR = "#d29922"  # ○ 已配置、未加载进 agent（未带 --mcp 启动）
+_MCP_PENDING_COLOR = "#8b949e"       # 探测中…
+
+
+class _McpProbeEvents(QObject):
+    """探测 worker 线程 → 主线程信号（QObject 自动队列；对标 wizard.py 先例）。"""
+
+    done = Signal(object, object)  # (results: dict[name, ProbeResult], probed_root)
+
+
+def _mcp_dot_pixmap(color: str) -> QPixmap:
+    """12px 状态圆点（QPainter 抗锯齿实心圆；每次新建，无跨 QApplication 缓存）。"""
+    pm = QPixmap(12, 12)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(1, 1, 10, 10)
+    p.end()
+    return pm
+
+
 def make_text_dialog(title: str, text: str, parent=None) -> None:
     """长文报告对话框（gui15 G7：/help 等命令输出）——可滚动 + 可拖选，不再压状态栏。"""
     from PySide6.QtWidgets import QDialog, QScrollArea
@@ -99,6 +129,13 @@ class MainWindow(QMainWindow):
         self.active_tid: str | None = None
         self._last_input_text = ""
         self._drafts: dict[str, tuple[str, list[str]]] = {}  # #1: 每会话未提交草稿（文本+图片）
+        # #141：MCP 探测状态（后台 worker + TTL 缓存；切项目/空态即时失效）
+        self._mcp_probe_events = _McpProbeEvents()
+        self._mcp_probe_events.done.connect(self._on_mcp_probe_done)
+        self._mcp_probe_cache: dict | None = None
+        self._mcp_probe_ts: float = 0.0
+        self._mcp_probe_inflight_roots: set = set()
+        self._mcp_menu = None
         self._build_ui()
         self._wire_bridge()
         # 启动即应用已持久化主题（taste-skill token QSS；切主题零重建、全量跟随）
@@ -752,25 +789,139 @@ class MainWindow(QMainWindow):
         SchedulerPanel(self.presenter, self).exec()
 
     def _build_mcp_menu(self, menu) -> None:
+        # #141：动态重填——每次打开菜单刷新（aboutToShow 无参 lambda；同 open-project 菜单的无参陷阱约定）
+        self._mcp_menu = menu
+        menu.aboutToShow.connect(lambda: self._populate_mcp_menu(menu))
+        self._populate_mcp_menu(menu)
+
+    def _mcp_servers_cfg(self) -> dict:
         if self.presenter is None:
-            act = menu.addAction("\uff08\u5c1a\u672a\u5173\u8054\u9879\u76ee\uff0cMCP \u672a\u52a0\u8f7d\uff09")
+            return {}
+        mcps = getattr(self.presenter.runtime.config, "mcps", None) or {}
+        if not isinstance(mcps, dict):
+            return {}
+        servers = mcps.get("servers", {})
+        return servers if isinstance(servers, dict) else {}
+
+    def _mcp_current_root(self):
+        if self.presenter is None:
+            return None
+        return Path(str(self.presenter.runtime.config.project_root))
+
+    def _invalidate_mcp_probe_cache(self) -> None:
+        """#141：切项目/空态即时失效探测缓存（在途的旧结果由 root 比对丢弃）。"""
+        self._mcp_probe_cache = None
+        self._mcp_probe_ts = 0.0
+
+    @staticmethod
+    def _mcp_row_state(raw, result, injected: bool):
+        """五态映射：(mark, color, suffix, tool_rows, tooltip)。"""
+        enabled_flag = raw.get("enabled", True) if isinstance(raw, dict) else True
+        if not enabled_flag or (result is not None and result.status == "disabled"):
+            return ("⊘", _MCP_PENDING_COLOR, "（已停用）", ["（已停用）"], "")
+        if not injected:
+            return ("○", _MCP_NOT_INJECTED_COLOR, "（已配置，未加载进 agent）", ["（未加载进 agent）"], "")
+        if result is None:
+            return ("○", _MCP_PENDING_COLOR, "（探测中…）", ["（探测中…）"], "")
+        if result.status == "ok":
+            n = len(result.tool_names)
+            suffix = f"（可用 · {n} 工具）" if n else "（可用）"
+            rows = [f"✓ {t}" for t in result.tool_names] or ["（无工具）"]
+            return ("●", _MCP_STATUS_COLORS["ok"], suffix, rows, "")
+        if result.status == "timeout":
+            tip = result.error or f"探测超时（{_MCP_PROBE_TIMEOUT:g}s）"
+            return ("✗", _MCP_STATUS_COLORS["timeout"], f"（超时 {_MCP_PROBE_TIMEOUT:g}s）",
+                    ["✗ （工具列表不可用）"], tip)
+        first = ""
+        for line in (result.error or "").splitlines():
+            line = line.strip()
+            if line:
+                first = line
+                break
+        if len(first) > 60:
+            first = first[:60] + "…"
+        suffix = f"（不可用：{first}）" if first else "（不可用）"
+        return ("✗", _MCP_STATUS_COLORS["error"], suffix, ["✗ （工具列表不可用）"], result.error or "")
+
+    def _populate_mcp_menu(self, menu) -> None:
+        menu.clear()
+        rt = self.presenter.runtime if self.presenter is not None else None
+        if rt is None:
+            act = menu.addAction("（尚未关联项目，MCP 未加载）")
             act.setEnabled(False)
             return
-        cfg = self.presenter.runtime.config
-        servers = cfg.mcps or {}
+        servers = self._mcp_servers_cfg()
         if not servers:
             act = menu.addAction("（未配置 mcps.servers）")
             act.setEnabled(False)
             return
-        for name, spec in servers.items():
-            enabled = spec.get("enabled", True) if isinstance(spec, dict) else True
-            act = menu.addAction(f"{name}（{'启用' if enabled else '停用'}）")
-            act.setEnabled(False)  # 只读展示；改 jarvis.json 的 mcps.servers 后重启生效
-            act.setToolTip(str(spec))
-        count = getattr(self.presenter.runtime, "mcp_tool_count", 0)
+        injected = bool(getattr(rt, "mcp_injected", False))
+        if not injected:
+            act = menu.addAction("未启用 --mcp：探测仅验证连通性，工具对 agent 不可见")
+            act.setEnabled(False)
+        results = self._mcp_probe_cache or {}
+        for name, raw in servers.items():
+            result = results.get(name)
+            mark, color, suffix, rows, tooltip = self._mcp_row_state(raw, result, injected)
+            sub = menu.addMenu(f"{mark} {name}{suffix}")
+            sub.setIcon(QIcon(_mcp_dot_pixmap(color)))
+            if tooltip:
+                sub.setToolTip(tooltip)
+            for row in rows:
+                act = sub.addAction(row)
+                act.setEnabled(False)
+        count = getattr(rt, "mcp_tool_count", 0)
         if count:
-            note = menu.addAction(f"已加载 {count} 个 MCP 工具（工具行带 server 前缀）")
-            note.setEnabled(False)
+            act = menu.addAction(f"已加载 {count} 个 MCP 工具（工具行带 server 前缀）")
+            act.setEnabled(False)
+        if self._mcp_probe_inflight_roots:
+            act = menu.addAction("（探测中… 完成后原位刷新）")
+            act.setEnabled(False)
+        refresh = menu.addAction("↻ 重新探测")
+        refresh.triggered.connect(lambda _on=False: self._start_mcp_probe(force=True))
+        self._start_mcp_probe(force=False)
+
+    def _start_mcp_probe(self, force: bool = False) -> None:
+        if self.presenter is None:
+            return
+        rt = self.presenter.runtime
+        root = self._mcp_current_root()
+        servers = self._mcp_servers_cfg()
+        if not servers:
+            self._mcp_probe_cache = {}
+            self._mcp_probe_ts = time.monotonic()
+            return
+        if not force and self._mcp_probe_cache is not None:
+            if time.monotonic() - self._mcp_probe_ts < _MCP_PROBE_TTL:
+                return
+        if root in self._mcp_probe_inflight_roots:
+            return
+        self._mcp_probe_inflight_roots.add(root)
+        mcps_cfg = dict(getattr(rt.config, "mcps", None) or {})
+
+        def run() -> None:
+            # call-time import：便于测试 monkeypatch 模块属性
+            from src.mcps import ProbeResult, probe_mcp_servers
+            try:
+                res = probe_mcp_servers(mcps_cfg, timeout=_MCP_PROBE_TIMEOUT)
+            except Exception as exc:  # noqa: BLE001
+                res = {n: ProbeResult("error", error=f"探测内核异常：{exc}") for n in servers}
+            try:
+                self._mcp_probe_events.done.emit(res, root)
+            except Exception:  # noqa: BLE001 —— 窗口已销毁
+                pass
+
+        threading.Thread(target=run, daemon=True, name="jarvis-mcp-probe").start()
+
+    def _on_mcp_probe_done(self, results, probed_root) -> None:
+        self._mcp_probe_inflight_roots.discard(probed_root)
+        cur = self._mcp_current_root()
+        if cur is None or Path(str(probed_root)) != cur:
+            return  # #141：跨项目旧结果 → 静默丢弃，不写缓存
+        self._mcp_probe_cache = results
+        self._mcp_probe_ts = time.monotonic()
+        if self._mcp_menu is not None and self._mcp_menu.isVisible():
+            self._populate_mcp_menu(self._mcp_menu)
 
     # ---- 「插件」菜单（#142）：三层发现列表 + 启用态切换写回 jarvis.json
     _PLUGIN_LAYER_ZH = {"shared": "共享", "project": "项目", "user": "用户全局", "config": "jarvis.json"}
@@ -1509,6 +1660,7 @@ class MainWindow(QMainWindow):
                 self._slot_set_persistent("main", reason)
             return
         self.presenter = pres
+        self._invalidate_mcp_probe_cache()  # #141：切项目即时失效探测缓存
         self._compact_action.setEnabled(True)  # 空态→活跃：恢复自动压缩菜单项
         self._notifier.policy = self._active_policy()
         # 空态恢复：刚无关联项目时（启动落空态）切项目后重新启用输入区
@@ -1616,6 +1768,7 @@ class MainWindow(QMainWindow):
         """空态（无活动项目）：置灰输入区 / 自动压缩菜单，清 pane，标题回落 JARVIS；
         空态提示由 refresh_tree 里的 _refresh_empty_hint 显示。打开/新建项目时由 _do_switch_project 恢复。"""
         self.presenter = None
+        self._invalidate_mcp_probe_cache()  # #141：空态即时失效探测缓存
         self.active_tid = None
         self._compact_action.setEnabled(False)
         self.input_bar.edit.setEnabled(False)

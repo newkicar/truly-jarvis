@@ -12,8 +12,12 @@
 配置值支持 `${ENV_VAR}` 语法引用环境变量（jarvis.json → .env）。
 """
 import asyncio
+import math
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import cast
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -111,3 +115,99 @@ def load_mcp_tools(mcps_config: dict) -> list:
         except Exception as exc:  # noqa: BLE001
             print(f"[MCP] 跳过 server '{name}': {exc}")
     return tools
+
+
+@dataclass
+class ProbeResult:
+    """单个 MCP server 的连通性探测结果（GUI「MCP 工具」菜单 5 态展示用，#141）。
+
+    status ∈ ok | error | timeout | disabled；
+    tool_names 与注入侧同口径（client 以 tool_name_prefix=True 构造，名称带 server 前缀）；
+    error 为可读错误首句（ok/disabled 为空串）。
+    """
+
+    status: str
+    tool_names: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+def _default_probe_client(connections: dict, **kwargs):
+    """缺省探测 client 工厂（= load_mcp_tools 同一构造参数；测试可注入 fake）。"""
+    return MultiServerMCPClient(connections, **kwargs)
+
+
+def _probe_one_server(name: str, raw_cfg: dict, factory, timeout: float) -> ProbeResult:
+    """对单个 enabled server 做一次握手（initialize + tools/list）。
+
+    单 server 失败/超时不影响其他 server（与 load_mcp_tools 容错语义一致）。
+    """
+    try:
+        conn = _parse_server_config(_interpolate_config(raw_cfg))
+    except Exception as exc:  # noqa: BLE001 —— 配置错同样记「不可用」态
+        return ProbeResult("error", error=str(exc))
+    client = factory({name: conn}, tool_name_prefix=True, handle_tool_errors=True)
+    try:
+        tools = asyncio.run(
+            asyncio.wait_for(client.get_tools(server_name=name), timeout=timeout)
+        )
+    except TimeoutError:
+        return ProbeResult("timeout", error=f"探测超时（{timeout:g}s）")
+    except Exception as exc:  # noqa: BLE001
+        return ProbeResult("error", error=str(exc))
+    return ProbeResult("ok", tool_names=[tool.name for tool in tools])
+
+
+def probe_mcp_servers(
+    mcps_config: dict,
+    timeout: float = 5.0,
+    client_factory=None,
+) -> dict[str, ProbeResult]:
+    """逐 MCP server 探测连通性（纯内核，零 Qt 依赖；GUI 菜单后台线程调用，#141）。
+
+    - enabled: false → 直接记 disabled，不产生任何 I/O；
+    - 单 server 失败/超时不影响其他 server（与 load_mcp_tools 容错语义一致）；
+    - 线程池并行（并发 ≤ 4）：stdio 探测 spawn 进程，逐 server 内层超时 + 外层总守卫，
+      死掉的命令不会挂住调用方；
+    - client_factory 可注入（测试用 fake MultiServerMCPClient）；缺省构造真实 client；
+    - 探测与 load_mcp_tools 是独立路径：探测只回答「当前连通性」，不代表「已加载」。
+
+    mcps_config = jarvis.json 的 mcps 段（OpenCode 风格 {"servers": {...}}）。
+    """
+    servers = (mcps_config or {}).get("servers", {})
+    if not isinstance(servers, dict):
+        return {}
+    factory = client_factory or _default_probe_client
+    results: dict[str, ProbeResult] = {}
+    pending: list[tuple[str, dict]] = []
+    for name, raw in servers.items():
+        if not isinstance(raw, dict):
+            results[name] = ProbeResult("error", error="无效配置（server 段须为 dict）")
+            continue
+        if not raw.get("enabled", True):
+            results[name] = ProbeResult("disabled")
+            continue
+        pending.append((name, raw))
+    if not pending:
+        return results
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-probe")
+    try:
+        futures = {
+            name: pool.submit(_probe_one_server, name, raw, factory, timeout)
+            for name, raw in pending
+        }
+        # 外层总守卫：内层逐 server 超时 + 池上限 4 → 理论最坏 = 批数 × 单超时 + 余量
+        deadline = time.monotonic() + timeout * math.ceil(len(pending) / 4) + 2.0
+        for name, fut in futures.items():
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                results[name] = fut.result(timeout=remaining)
+            except TimeoutError:
+                results[name] = ProbeResult(
+                    "timeout", error=f"探测超时（{timeout:g}s）"
+                )
+            except Exception as exc:  # noqa: BLE001
+                results[name] = ProbeResult("error", error=str(exc))
+    finally:
+        # 死掉的 stdio worker 线程无法强杀；不 join，避免挂住调用方（GUI 主线程）
+        pool.shutdown(wait=False)
+    return results
