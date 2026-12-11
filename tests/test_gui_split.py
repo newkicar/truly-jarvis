@@ -172,9 +172,9 @@ def test_real_graph_dual_concurrent_sqlite_persist(qapp, monkeypatch):
         assert side_tid and p.is_side(side_tid) and not p.is_side(main_tid)
         fin_calls = []
         real = commands.finalize_turn
-        def spy(agent, thread_id):
+        def spy(agent, thread_id, **kw):
             fin_calls.append((thread_id, threading.current_thread().name))
-            return real(agent, thread_id)
+            return real(agent, thread_id, **kw)
         monkeypatch.setattr(commands, "finalize_turn", spy)
         assert p.start_turn(main_tid, "主线第二轮") == "started"
         assert p.start_turn(side_tid, "侧线任务") == "started"

@@ -768,3 +768,212 @@ class NoProgressGuardMiddleware(AgentMiddleware):
     def reset(self) -> None:
         self._streaks.clear()
         self._last_fp.clear()
+
+# ---------------------------------------------------------------------------
+# #144 P0 护栏套件 模块 A：工具结果尺寸护栏（ToolResultGuardMiddleware）
+#
+# 背景事故：模型 read_file 整读 229MB PPTX -> 305MB base64 单条 ToolMessage ->
+# checkpoint 库膨胀 252GB。两级防御：
+#   L1 预拦截：read_file 目标 > block_mb 的二进制文件不执行，返回错误数据 +
+#      换方案引导（execute 抽大纲落盘小 .md 再读）；文本文件与不可解析路径放行。
+#   L2 截断：任何工具结果 payload > limit_kb 时，替换为 头 8KB + 标记（含原始
+#      字节数）+ 尾 4KB 的字符串内容（字节安全切分），正常结果零改动零开销。
+# 无状态 -> 一份实例共享主代理 + 全部子代理（media_guard 同款纪律）。
+# ---------------------------------------------------------------------------
+
+TOOL_RESULT_HEAD_BYTES = 8192
+TOOL_RESULT_TAIL_BYTES = 4096
+
+TOOL_RESULT_GUARD_MARKER = (
+    "\n[#144 工具结果护栏：原始结果 {n} 字节 > 限额 {limit_kb}KB，仅保留头 8KB + 尾 4KB；"
+    "完整内容请改用 execute 把输出写进小文件再按需 read_file]\n"
+)
+
+# 已知二进制后缀（L1 判定；已知文本后缀永不阻断；未知后缀首 8KB 嗅探 NUL 字节）
+_BINARY_EXTS = frozenset({
+    ".pptx", ".ppt", ".pptm", ".docx", ".doc", ".docm",
+    ".xlsx", ".xls", ".xlsm", ".xltx",
+    ".pdf", ".epub",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".tif", ".webp", ".ico",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".msi",
+    ".exe", ".dll", ".pyd", ".so", ".dylib", ".o", ".a", ".obj", ".lib", ".class",
+    ".bin", ".dat", ".nib", ".asar",
+    ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v",
+    ".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a",
+    ".wasm", ".jar",
+    ".db", ".sqlite", ".sqlite3", ".parquet", ".npy", ".npz", ".h5", ".hdf5",
+    ".apk",
+})
+
+_TEXT_EXTS = frozenset({
+    ".md", ".txt", ".log", ".json", ".jsonl", ".csv", ".tsv",
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".html", ".htm", ".css", ".xml", ".svg",
+    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties",
+    ".rst", ".adoc", ".tex", ".ipynb", ".sql", ".sh", ".bat", ".cmd", ".ps1",
+    ".c", ".h", ".cpp", ".cc", ".hpp", ".cs", ".go", ".rs", ".rb", ".java",
+    ".kt", ".swift", ".lua", ".php", ".scala", ".proto",
+})
+
+_SNIFF_CHUNK = 8192
+
+
+def _result_payload_bytes(content: object) -> int:
+    """工具结果内容的 payload 字节数（str = utf-8；blocks/dict = JSON 编码长度）。"""
+    if isinstance(content, str):
+        return len(content.encode("utf-8"))
+    if isinstance(content, (list, dict)):
+        try:
+            return len(json.dumps(content, ensure_ascii=False, default=str).encode("utf-8"))
+        except (TypeError, ValueError):
+            return len(repr(content).encode("utf-8"))
+    return 0
+
+
+def _utf8_head(s: str, n: int) -> str:
+    """前 n 字节的字节安全切分（不截断半个多字节字符）。"""
+    return s.encode("utf-8")[:n].decode("utf-8", "ignore")
+
+
+def _utf8_tail(s: str, n: int) -> str:
+    return s.encode("utf-8")[-n:].decode("utf-8", "ignore")
+
+
+def _is_binary_file(path) -> bool:
+    """已知文本后缀 -> 否；已知二进制后缀 -> 是；未知 -> 首 8KB 嗅探 NUL 字节。"""
+    ext = str(getattr(path, "suffix", "")).lower()
+    if ext in _TEXT_EXTS:
+        return False
+    if ext in _BINARY_EXTS:
+        return True
+    try:
+        with open(path, "rb") as f:
+            return b"\x00" in f.read(_SNIFF_CHUNK)
+    except OSError:
+        return False
+
+
+class ToolResultGuardMiddleware(AgentMiddleware):
+    """工具结果尺寸护栏（#144 模块 A，"提示词是建议，代码才是边界"）。
+
+    L1（wrap_tool_call 预检）：read_file 目标文件 > block_mb MB 且为二进制 ->
+    不执行 handler，直接返回 error ToolMessage + 抽大纲引导；文本文件（后缀表）
+    与路径不可解析（虚拟前缀映射失败等）放行——L2 兜底。
+    L2（handler 之后）：任何工具结果 payload > limit_kb KB -> 内容替换为
+    头 8KB + 护栏标记（含原始字节数）+ 尾 4KB 的字符串（字节安全切分）；
+    未超限结果按原对象返回（零开销）。
+    阈值可经 jarvis.json execution.tool_result_limit_kb /
+    execution.read_file_block_above_mb 覆盖。无状态，实例可共享。
+    """
+
+    def __init__(
+        self,
+        limit_kb: int = 256,
+        block_mb: int = 10,
+        path_roots: tuple[str, ...] = (),
+        virtual_roots: dict[str, str] | None = None,
+    ):
+        super().__init__()
+        self.limit_kb = max(1, int(limit_kb))
+        self.block_mb = max(1, int(block_mb))
+        self.path_roots = [str(r) for r in path_roots]
+        self.virtual_roots = dict(virtual_roots or {})
+
+    @property
+    def name(self) -> str:
+        return "tool-result-guard"
+
+    # ---- L1：read_file 大二进制预拦截 ------------------------------------------------
+
+    def _resolve_candidates(self, raw_path: str) -> list:
+        """虚拟前缀（最长匹配优先）-> 绝对路径 -> 各 path_root 相对解析。"""
+        from pathlib import Path
+
+        best_prefix = ""
+        for prefix in self.virtual_roots:
+            if raw_path.startswith(prefix) and len(prefix) > len(best_prefix):
+                best_prefix = prefix
+        if best_prefix:
+            return [Path(self.virtual_roots[best_prefix]) / raw_path[len(best_prefix):]]
+        p = Path(raw_path)
+        if p.is_absolute():
+            return [p]
+        return [Path(root) / raw_path for root in self.path_roots]
+
+    def _pre_block(self, request):
+        """命中 L1 -> 返回 error ToolMessage；否则 None（放行，L2 仍兜底）。"""
+        tool_call = getattr(request, "tool_call", None) or {}
+        if tool_call.get("name") != "read_file":
+            return None
+        args = tool_call.get("args") or {}
+        raw = args.get("file_path")
+        if not isinstance(raw, str) or not raw:
+            return None
+        for cand in self._resolve_candidates(raw):
+            if not cand.exists():
+                continue
+            try:
+                size = cand.stat().st_size
+            except OSError:
+                return None
+            if size > self.block_mb * 1024 * 1024 and _is_binary_file(cand):
+                return self._block_message(tool_call, raw, size)
+            return None  # 文本文件 / 未超限 / 已定位到具体文件 -> 不拦
+        return None  # 不可解析 -> 放行，交给 L2 兜底
+
+    def _block_message(self, tool_call: dict, raw_path: str, size: int):
+        from langchain_core.messages import ToolMessage
+
+        mb = max(1, int(size // (1024 * 1024)))
+        content = (
+            f"Error: read_file 预拦截：{raw_path} 约 {mb}MB > 限额 {self.block_mb}MB，"
+            f"且为二进制文件——整读会产出巨型 base64 块撑爆 checkpoint 库，本次调用未执行。"
+            f"请换方法：1) 用 execute 运行脚本抽取结构/大纲（如 PPTX 用 python zipfile 读 "
+            f"ppt/slides/slideN.xml 取每页标题与要点；docx 读 word/document.xml；xlsx 读 "
+            f"xl/sharedStrings.xml）；2) write_file 把结果写成 <100KB 的 .md；"
+            f"3) read_file 该 .md。"
+            f"（阈值可经 jarvis.json execution.read_file_block_above_mb 调整）"
+        )
+        return ToolMessage(
+            content=content,
+            name=str(tool_call.get("name", "read_file")),
+            tool_call_id=str(tool_call.get("id", "")),
+            status="error",
+        )
+
+    # ---- L2：结果 payload 截断 -------------------------------------------------------
+
+    def _truncate(self, result):
+        content = getattr(result, "content", None)
+        if content is None or not hasattr(result, "model_copy"):
+            return result
+        payload = _result_payload_bytes(content)
+        limit = self.limit_kb * 1024
+        if payload <= limit:
+            return result
+        s = (
+            content
+            if isinstance(content, str)
+            else json.dumps(content, ensure_ascii=False, default=str)
+        )
+        truncated = (
+            _utf8_head(s, TOOL_RESULT_HEAD_BYTES)
+            + TOOL_RESULT_GUARD_MARKER.format(n=payload, limit_kb=self.limit_kb)
+            + _utf8_tail(s, TOOL_RESULT_TAIL_BYTES)
+        )
+        return result.model_copy(update={"content": truncated})
+
+    def wrap_tool_call(self, request, handler):
+        blocked = self._pre_block(request)
+        if blocked is not None:
+            return blocked
+        result = handler(request)
+        return self._truncate(result)
+
+    async def awrap_tool_call(self, request, handler):
+        blocked = self._pre_block(request)
+        if blocked is not None:
+            return blocked
+        result = await handler(request)
+        return self._truncate(result)
+

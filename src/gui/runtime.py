@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from src import commands, permissions, streaming
 from src.agent import build_agent
-from src.checkpoint_router import RoutingCheckpointer
+from src.checkpoint_router import RoutingCheckpointer, install_wal_checkpoint_atexit
 from src.config import Config
 from src.gui.events import UiBridge
 from src.gui.session_registry import (
@@ -96,6 +96,8 @@ def build_runtime(
     # #91: 每线程独立 .db 文件（RoutingCheckpointer 懒建连接；app close() 统一释放），
     # 单文件 contextmanager 生命周期弃用（无需 __enter__/setup）。
     checkpointer = RoutingCheckpointer(config.checkpoint_db)
+    # #144 模块 C：正常退出时 atexit 收尾 checkpoint db 的 -wal（best-effort、每目录幂等）
+    install_wal_checkpoint_atexit(config.checkpoint_db)
     try:
         _, permission_state = permissions.build_permission_interrupts(
             config.permissions,

@@ -270,9 +270,9 @@ def test_run_agent_turn_abandon_calls_finalize():
 
     original = cmd.finalize_turn
 
-    def track_finalize(a, t):
+    def track_finalize(a, t, *args, **kwargs):
         agent.finalized = True
-        return original(a, t)
+        return original(a, t, *args, **kwargs)
 
     cmd.finalize_turn = track_finalize
     try:
