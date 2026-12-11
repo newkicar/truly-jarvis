@@ -24,7 +24,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/copy-session", "/copy-session", "复制当前会话 ID"),
     SlashCommand("/copy", "/copy", "复制 AI 回复 / 代码块 / 整段会话（TUI）"),
     SlashCommand("/doctor", "/doctor", "诊断配置与会话健康"),
-    SlashCommand("/history", "/history", "当前会话边界点时间线"),
+    SlashCommand("/history", "/history", "当前会话边界点时间线（GC 仅保留最近 50 个边界点）"),
     SlashCommand("/replay", "/replay <id>", "从 checkpoint 重跑"),
     SlashCommand("/fork", "/fork <id>", "从 checkpoint 分叉新会话"),
     SlashCommand("/undo", "/undo", "撤回最近 1 条用户消息（多轮反复调用）"),
