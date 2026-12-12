@@ -1046,12 +1046,18 @@ class MainWindow(QMainWindow):
 
         save_plugin_enabled 只改盘上文件、不动内存 Config（#136 语义），不刷即菜单
         状态滞后；fail-soft：读失败保持原 plugins（不清空、不崩）。
+
+        #165：Config 是 frozen dataclass，原地赋值抛 FrozenInstanceError——值不匹配时
+        用 dataclasses.replace 整体换新对象（GuiRuntime.config 为可变引用、其余字段
+        原样拷贝，持有旧对象的 agent / checkpointer 不受影响）；非 dataclass 的 cfg
+        （测试 SimpleNamespace 桩，可 mutate）回落直接属性赋值。
+        切项目路径不调用本方法：runtime.config 由 runtime 工厂按目标项目 jarvis.json
+        构建，plugins 段本就是目标项目的，内存写回属冗余（frozen 下还会炸）。
         """
         from src.project_paths import resolve_jarvis_json
 
-        cfg = self.presenter.runtime.config
-        if getattr(cfg, "plugins", None) is None:
-            cfg.plugins = {}
+        rt = self.presenter.runtime
+        cfg = rt.config
         if not hasattr(cfg, "project_root"):
             return
         p = resolve_jarvis_json(Path(cfg.project_root))
@@ -1064,7 +1070,15 @@ class MainWindow(QMainWindow):
         except (OSError, UnicodeDecodeError, ValueError):
             return
         section = data.get("plugins") if isinstance(data, dict) else None
-        cfg.plugins = section if isinstance(section, dict) else {}
+        target = section if isinstance(section, dict) else {}
+        if getattr(cfg, "plugins", None) == target:
+            return  # 值已同步，免换对象（零开销短路）
+        import dataclasses as _dc
+
+        if _dc.is_dataclass(cfg):
+            rt.config = _dc.replace(cfg, plugins=target)
+        else:
+            cfg.plugins = target
 
     def _on_theme(self, theme: str) -> None:
         from PySide6.QtWidgets import QApplication
@@ -1673,8 +1687,9 @@ class MainWindow(QMainWindow):
         self.input_bar.btn_send.setEnabled(True)
         self._teardown_panes()
         self._update_title()
-        # #142：切项目后重载目标项目 jarvis.json 的 plugins 段 + 重填「插件」菜单
-        self._refresh_plugin_config()
+        # #142：切项目后重填「插件」菜单（runtime.config 已由 runtime 工厂按目标项目
+        # jarvis.json 构建，plugins 段本就是目标项目的；#165：切换路径不再内存写回——
+        # frozen Config 原地 mutate 会炸，写回仅保留在盘上写路径 toggle / rescan）
         self._populate_plugin_menu(self._plugin_menu)
         # #80/ADR-0023：focus_tid 仅当仍属目标项目会话列表才信任；否则回退新会话 + 提示
         #（pick_start 已自校验 last-active 存活；new_session_id 为新会话，按定义免校验）
