@@ -284,6 +284,41 @@ def _builtin_s_verdict(verdicts: list[tuple[str, str | None]]) -> tuple[str, str
     return (TIER_N, None)
 
 
+def judge_command_full(cmd: object, safe_rules: object = None, danger_rules: object = None) -> tuple[str, str | None, bool]:
+    """judge_command 全量版（#149 工单 01）：额外返回 structural 标志。
+
+    三元素 = (档位, 命中规则标签, 结构不明)。标签语义同 judge_command：
+    内置 D 条目名 / 用户规则模式 / 内置 S 条目名 / 多语句全 S 时 "safe chain" /
+    "fetch|pipe|exec"（#121 P1）；无规则可指认时 None。
+    structural=True 仅出现在「结构不明 N」路径（重定向/子 shell/反引号等）；
+    其余所有路径（含解析失败 fail-safe N、用户规则命中）一律 False。
+    """
+    try:
+        if not isinstance(cmd, str):
+            return (TIER_N, None, False)
+        text = cmd.strip()
+        if not text:
+            return (TIER_N, None, False)
+        stmts = _split_statements(text)
+        if stmts is None:
+            return (TIER_N, None, False)
+        verdicts, d_label, structural = _judge_statement_verdicts(stmts)
+        pipe_d = _check_fetch_pipe_exec(stmts)  # #121 P1：fetch|pipe|exec 管道族
+        if pipe_d is not None:  # 结构不明/用户规则不能降级它
+            return (TIER_D, pipe_d, False)
+        if d_label is not None:  # 内置 D 永不被用户 safe 规则降级
+            return (TIER_D, d_label, False)
+        if structural:  # 结构不明阻止用户 safe 升级
+            return (TIER_N, None, True)
+        user = _user_rule_verdict(text, stmts, safe_rules, danger_rules)
+        if user is not None:
+            return (user[0], user[1], False)
+        tier, label = _builtin_s_verdict(verdicts)
+        return (tier, label, False)
+    except Exception:
+        return (TIER_N, None, False)
+
+
 def judge_command(cmd: object, safe_rules: object = None, danger_rules: object = None) -> tuple[str, str | None]:
     """替我审批命令三档判定（纯函数、确定性、解析失败一律 fail-safe N）。
 
@@ -291,26 +326,5 @@ def judge_command(cmd: object, safe_rules: object = None, danger_rules: object =
     内置 S 条目名 / 多语句全 S 时 "safe chain" / "fetch|pipe|exec"（#121 P1）；
     无规则可指认时 None。
     """
-    try:
-        if not isinstance(cmd, str):
-            return (TIER_N, None)
-        text = cmd.strip()
-        if not text:
-            return (TIER_N, None)
-        stmts = _split_statements(text)
-        if stmts is None:
-            return (TIER_N, None)
-        verdicts, d_label, structural = _judge_statement_verdicts(stmts)
-        pipe_d = _check_fetch_pipe_exec(stmts)  # #121 P1：fetch|pipe|exec 管道族
-        if pipe_d is not None:  # 结构不明/用户规则不能降级它
-            return (TIER_D, pipe_d)
-        if d_label is not None:  # 内置 D 永不被用户 safe 规则降级
-            return (TIER_D, d_label)
-        if structural:  # 结构不明阻止用户 safe 升级
-            return (TIER_N, None)
-        user = _user_rule_verdict(text, stmts, safe_rules, danger_rules)
-        if user is not None:
-            return user
-        return _builtin_s_verdict(verdicts)
-    except Exception:
-        return (TIER_N, None)
+    tier, label, _structural = judge_command_full(cmd, safe_rules, danger_rules)
+    return (tier, label)

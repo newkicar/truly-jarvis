@@ -245,6 +245,10 @@ class Config:
     # injected into the shared permission state; P4b will honor "allow",
     # P2 only honors "deny")
     proxy_tiers: dict = field(default_factory=dict)
+    # #149 工单 01: 代理决策核心（jarvis.json proxy.floor_patterns 原样透传，
+    # None = 5 种子族；proxy.neutral_as 归一 n/s/s-no-structural，缺省 n = 现状不变）
+    proxy_floor_patterns: object = None
+    proxy_neutral_as: str = "n"
     # #126 P4b: 硬沙箱配置（jarvis.json 顶层 sandbox 键，resolve_sandbox_config 解析；
     # 缺省 hard=True + write_roots project/temp + network_default_off=True）
     sandbox: dict = field(default_factory=dict)
@@ -619,6 +623,10 @@ def load_config(  # noqa: C901
     proxy_danger_rules = proxy_cfg.get("danger_rules")
     # #121 P2: execution-trust tier policy table (proxy.tiers)
     proxy_tiers = resolve_proxy_tiers(proxy_cfg.get("tiers"))
+    # #149 工单 01: 地板清单（原样透传，注入时归一）+ neutral_as 旋钮（缺省 n）
+    from src.proxy_decide import normalize_neutral_as
+    proxy_floor_patterns = proxy_cfg.get("floor_patterns")
+    proxy_neutral_as = normalize_neutral_as(proxy_cfg.get("neutral_as"))
     # #126 P4b: 硬沙箱配置（jarvis.json 顶层 sandbox 键，非 proxy 段）
     sandbox = resolve_sandbox_config(data.get("sandbox"))
     pricing_cfg = data.get("pricing")
@@ -661,6 +669,8 @@ def load_config(  # noqa: C901
         proxy_safe_rules=proxy_safe_rules,
         proxy_danger_rules=proxy_danger_rules,
         proxy_tiers=proxy_tiers,
+        proxy_floor_patterns=proxy_floor_patterns,
+        proxy_neutral_as=proxy_neutral_as,
         # #126 P4b
         sandbox=sandbox,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
