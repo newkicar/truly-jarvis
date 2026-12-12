@@ -610,3 +610,28 @@ def test_format_run_history_tooltip_truncates_long_fields():
     assert "错误: " + "boom" * 30 in tip and "boom" * 31 not in tip
     # empty 态（文件在但无该任务行）
     assert sched_autonomy.format_run_history_tooltip(sdir, "z") == "该任务尚未运行"
+
+
+def test_format_proxy_summary_line_missing_empty():
+    sdir = _new_base() / "schedules"
+    assert sched_autonomy.format_proxy_summary_line(sdir, "a") == "无判定"
+    sched_autonomy.append_run(sdir, _hist_row("b", ts="2026-12-12T05:00:00+00:00"))
+    # empty 态：runs.jsonl 在但无该任务行
+    assert sched_autonomy.format_proxy_summary_line(sdir, "a") == "无判定"
+
+
+def test_format_proxy_summary_line_chain_and_truncation():
+    sdir = _new_base() / "schedules"
+    sched_autonomy.append_run(sdir, _hist_row("a", ts="2026-12-12T05:00:00+00:00"))
+    assert sched_autonomy.format_proxy_summary_line(sdir, "a") == "最近 1 判定: —"
+    sched_autonomy.append_run(
+        sdir,
+        _hist_row("a", ts="2026-12-12T06:00:00+00:00", verdict="safe", reasoning="只读命令"),
+    )
+    assert sched_autonomy.format_proxy_summary_line(sdir, "a") == "最近 2 判定: — → safe（只读命令）"
+    sched_autonomy.append_run(
+        sdir,
+        _hist_row("a", ts="2026-12-12T07:00:00+00:00", verdict="risky", reasoning="x" * 60),
+    )
+    assert sched_autonomy.format_proxy_summary_line(sdir, "a") == "最近 3 判定: — → safe → risky（" + "x" * 40 + "…）"
+    assert sched_autonomy.format_proxy_summary_line(sdir, "a", limit=2) == "最近 2 判定: safe → risky（" + "x" * 40 + "…）"

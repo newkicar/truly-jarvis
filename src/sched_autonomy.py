@@ -297,6 +297,31 @@ def format_run_history_tooltip(schedules_dir: Path, task_id: str, limit: int | N
             line += f" | 错误: {error[:120]}"
         lines.append(line)
     return "\n".join(lines)
+
+
+def format_proxy_summary_line(schedules_dir: Path, task_id: str, limit: int = 3) -> str:
+    """工单 08（#157）面板 proxy 判定摘要列（数据源 runs.jsonl 投影）：
+    state missing/empty -> "无判定"；否则 "最近 N 判定: 判定链（缺 —）
+    （最新非空 reasoning，40 字截断加省略号）"。
+    """
+    hist = task_run_history(schedules_dir, task_id, limit=limit)
+    if hist["state"] in ("missing", "empty"):
+        return "无判定"
+    rows = hist["rows"]
+    chain = " → ".join(str(r.get("verdict") or "—") for r in rows)
+    reasoning = next(
+        (str(r.get("reasoning") or "") for r in reversed(rows) if str(r.get("reasoning") or "")),
+        "",
+    )
+    text = f"最近 {len(rows)} 判定: {chain}"
+    if reasoning:
+        short = reasoning[:40]
+        if len(reasoning) > 40:
+            short += "…"
+        text += f"（{short}）"
+    return text
+
+
 # ---------- reviews.jsonl（proxy+review 档：每条流水线裁决一行） ----------
 
 
@@ -380,6 +405,7 @@ __all__ = [
     "RUN_STATUSES",
     "REVIEW_KEYS",
     "ai_fields_from",
+    "format_proxy_summary_line",
     "format_run_history_line",
     "format_run_history_tooltip",
     "make_review_record",

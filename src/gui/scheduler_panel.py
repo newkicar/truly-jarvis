@@ -10,6 +10,8 @@
 - 工单 05：行历史列（读 runs.jsonl 最近 3 条：时间/状态/AI 判定，三态可区分，
   全量明细进 tooltip）+「立即运行」按钮（scheduler.run_task_now 不经 cron，
   与 cron tick 同一执行 kernel 与审计；on_done → refresh_scheduler 信号 → 历史列自动刷新）。
+- 工单 08（#157）：autonomy 列（strict/proxy/proxy+review；断路器降级标红 + 人工恢复入口）
+  + proxy 判定摘要列（最近 N 判定链 + reasoning 摘要，数据源 runs.jsonl；全量明细进 tooltip）。
 """
 from __future__ import annotations
 
@@ -64,6 +66,7 @@ def load_task_rows(schedules_dir) -> list[dict]:
                     "cron": str(data.get("cron", "")),
                     "enabled": bool(data.get("enabled", True)),
                     "save_path": str(data.get("save_path", "")),
+                    "autonomy": str(data.get("autonomy", "proxy")),
                     "goal": bool(str(data.get("goal") or "").strip()),
                     "path": path,
                     "bad": False,
@@ -72,7 +75,7 @@ def load_task_rows(schedules_dir) -> list[dict]:
         except (json.JSONDecodeError, OSError):
             rows.append(
                 {"file": path.name, "id": "", "name": path.stem, "cron": "", "enabled": False,
-                 "save_path": "", "goal": False, "path": path, "bad": True}
+                 "save_path": "", "autonomy": "proxy", "goal": False, "path": path, "bad": True}
             )
     return rows
 
@@ -308,6 +311,22 @@ class SchedulerPanel(QDialog):
                 cron_txt = row["cron"]
         label = QLabel(f"{row['name']}（{row['file']}）  {cron_txt}" + ("  [坏文件]" if row.get("bad") else ""))
         h.addWidget(label, stretch=1)
+        if not row.get("bad"):
+            # 工单 08（#157）：autonomy 列——断路器降级 → strict 标红 + 人工恢复入口
+            downgraded = _sched_autonomy.is_downgraded(self._dir, row["id"])
+            eff = _sched_autonomy.effective_autonomy(row, self._dir)
+            if downgraded:
+                autonomy_label = QLabel(
+                    f"autonomy: {eff}（断路器降级，原 {row.get('autonomy', 'proxy')}）"
+                )
+                autonomy_label.setStyleSheet("color: red;")
+            else:
+                autonomy_label = QLabel(f"autonomy: {eff}")
+            h.addWidget(autonomy_label)
+            if downgraded:
+                btn_restore = QPushButton("恢复 autonomy")
+                btn_restore.clicked.connect(lambda _=False, r=row: self._restore_task_row(r))
+                h.addWidget(btn_restore)
         if row.get("goal") and not row.get("bad"):
             try:
                 st = _sched_goals.goal_state(row["name"])
@@ -336,6 +355,11 @@ class SchedulerPanel(QDialog):
             hist.setStyleSheet("color: gray;")
             hist.setToolTip(_sched_autonomy.format_run_history_tooltip(self._dir, row["id"]))
             v.addWidget(hist)
+            # 工单 08（#157）：proxy 判定摘要列（数据源 runs.jsonl；全量明细进 tooltip）
+            proxy_sum = QLabel(_sched_autonomy.format_proxy_summary_line(self._dir, row["id"]))
+            proxy_sum.setStyleSheet("color: gray;")
+            proxy_sum.setToolTip(_sched_autonomy.format_run_history_tooltip(self._dir, row["id"]))
+            v.addWidget(proxy_sum)
         return w
 
     def _commit(self, msg: str) -> None:
@@ -430,6 +454,22 @@ class SchedulerPanel(QDialog):
 
     def _reload(self) -> None:
         text = self.presenter.runtime.gate.reload()
+        self.presenter.bridge.notify.emit(text, "")
+
+    def _restore_task_row(self, row: dict) -> None:
+        """工单 08（#157）：断路器降级任务人工确认恢复（只动 downgrades.jsonl，
+        不走 gate.reload/_commit；恢复后刷新行 + notify）。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("恢复 autonomy")
+        box.setText(
+            f"确认把任务 {row['id']} 恢复为原 autonomy 档（{row.get('autonomy', 'proxy')}）？"
+            "确认后断路器降级态解除。"
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        if box.exec() != QMessageBox.StandardButton.Ok:
+            return
+        text = _sched_autonomy.restore_task(self._dir, row["id"])
+        self._refresh()
         self.presenter.bridge.notify.emit(text, "")
 
     def _run_task_now(self, row: dict) -> None:
