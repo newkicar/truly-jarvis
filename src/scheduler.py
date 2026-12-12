@@ -25,7 +25,7 @@ from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from src import commands, inbox_snapshots, proxy_reviewer, sched_autonomy
+from src import commands, inbox_snapshots, proxy_reviewer, sched_autonomy, sched_goals
 from src.commands import project_root
 from src.config import Config
 from src.proxy_decide import AUTONOMY_CHOICES
@@ -246,7 +246,7 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
       interrupts 读取修复后真正可达）；
     - proxy 档：中断 → pending（标记文件 + 既有 on_done 通知渠道，不 raise、
       不阻塞调度器）；
-    - 每次执行追加 schedules/runs.jsonl 一行（11 键固定 schema）；
+    - 每次执行追加 schedules/runs.jsonl 一行（12 键固定 schema，工单 07 目标任务携带 goal 尾键）；
       proxy+review 档再追加 reviews.jsonl 一行；断路器闭合 → 降级 strict。
 
     失败绝不静默：打印 traceback 到 stderr、在 save_path 写 .error.md 标记，
@@ -266,6 +266,30 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
     autonomy = sched_autonomy.effective_autonomy(task, sched_dir)
     sched_autonomy.prepare_proxy_state(state, sched_tid, autonomy)
 
+    # #149 工单 07：目标循环模式（task 的 goal 字段非空）——kernel 驱动目标回合，
+    # 状态从全局 goals.json 恢复（模型侧 complete/blocked/预算写入即生效）；
+    # 预算终态 = budget-transition（不跑 agent，一行 runs + 通知），
+    # blocked/paused/终态 = 静默跳过。
+    gplan = sched_goals.prepare_goal_turn(task) if sched_goals.has_goal(task) else None
+    if gplan is not None and gplan.mode == sched_goals.MODE_BUDGET_TRANSITION:
+        sched_autonomy.append_run(
+            sched_dir,
+            sched_autonomy.make_run_record(
+                task_id, "goal-budget", autonomy,
+                duration_s=round(time.monotonic() - t0, 3),
+                goal_field=gplan.goal_field,
+            ),
+        )
+        if on_done is not None:
+            try:
+                on_done(task, False, gplan.notify_detail)
+            except Exception:  # 通知钩子失败不影响任务结果
+                pass
+        return
+    if gplan is not None and gplan.mode.startswith("skip-"):
+        # blocked/paused/终态：本 tick 静默跳过（无 runs 行、无通知）
+        return
+
     verdict_rec = None
     pending_file: Path | None = None
     try:
@@ -273,6 +297,8 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
         req = task.get("requirements", "")
         if req:
             prompt = f"{prompt}\n\n要求：{req}"
+        if gplan is not None and gplan.prompt_suffix:
+            prompt = f"{prompt}\n\n{gplan.prompt_suffix}"
 
         # #107: 定时回合 tid 走 turn ContextVar（门/插队判定源）；共享键写入已封死。
         # finally 成对清理。
@@ -312,6 +338,7 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
                 pending_file = _write_pending_marker(
                     save_path, task_id, stamp, task, names, verdict_rec
                 )
+                gfin = sched_goals.finish_goal_run(task, gplan)
                 sched_autonomy.append_run(
                     sched_dir,
                     sched_autonomy.make_run_record(
@@ -320,6 +347,7 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
                         autonomy,
                         verdict_rec=verdict_rec,
                         duration_s=round(time.monotonic() - t0, 3),
+                        goal_field=(gfin.field if gfin else ""),
                     ),
                 )
                 if autonomy == "proxy+review" and verdict_rec:
@@ -351,6 +379,7 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
             f"任务：{task.get('task', '')}\n\n```\n{err}\n```\n",
             encoding="utf-8",
         )
+        gfin = sched_goals.finish_goal_run(task, gplan)
         sched_autonomy.append_run(
             sched_dir,
             sched_autonomy.make_run_record(
@@ -360,6 +389,7 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
                 verdict_rec=verdict_rec,
                 duration_s=round(time.monotonic() - t0, 3),
                 error=err[:2000],
+                goal_field=(gfin.field if gfin else ""),
             ),
         )
         if on_done is not None:
@@ -389,6 +419,9 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
     # #149 工单 03：runs.jsonl ok 行 + proxy+review 档 reviews.jsonl 行 +
     # 断路器闭合 → 任务降级 strict（仅成功路径做后置检查；last-event-wins，
     # 恢复走 sched_autonomy.restore_task）。
+    gfin = sched_goals.finish_goal_run(
+        task, gplan, artifact_path=str(file_path)
+    ) if gplan else None
     sched_autonomy.append_run(
         sched_dir,
         sched_autonomy.make_run_record(
@@ -397,6 +430,7 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
             autonomy,
             verdict_rec=verdict_rec,
             duration_s=round(time.monotonic() - t0, 3),
+            goal_field=(gfin.field if gfin else ""),
         ),
     )
     if autonomy == "proxy+review" and verdict_rec:
@@ -413,7 +447,11 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
 
     if on_done is not None:
         try:
-            on_done(task, True, str(file_path))
+            if gfin is not None and gfin.suppress_ok:
+                # 工单 07 G3：blocked / 预算终态不算正常成功，改发降级通知
+                on_done(task, False, gfin.detail)
+            else:
+                on_done(task, True, str(file_path))
         except Exception:  # 通知钩子失败不影响任务结果
             pass
 
