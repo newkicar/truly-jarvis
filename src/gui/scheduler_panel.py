@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 from src import goals as _goals
 from src import sched_autonomy as _sched_autonomy
 from src import sched_goals as _sched_goals
+from src import sched_meta as _sched_meta
 from src import scheduler as _sched
 from src.proxy_decide import AUTONOMY_CHOICES
 from src.scheduler import set_task_enabled  # noqa: F401  (tests/test_gui_ticket10 从本模块导入)  # 工单 04: 实现下沉 src/scheduler
@@ -241,6 +242,7 @@ class SchedulerPanel(QDialog):
         self._dir = cfg.schedules_dir
         self._rows = load_task_rows(self._dir)
         self._row_widgets: list[QWidget] = []
+        self._proposal_widgets: list[QWidget] = []
         self._last_dialog: TaskEditorDialog | None = None
         # 工单 05：立即运行完成 on_done（worker 线程）→ refresh_scheduler 信号
         # （queued）→ 本线程 _refresh 刷新历史列（信号无载荷，面板自读 runs.jsonl）
@@ -248,6 +250,8 @@ class SchedulerPanel(QDialog):
 
         self._rows_layout = QVBoxLayout()
         root.addLayout(self._rows_layout, stretch=1)
+        self._proposals_layout = QVBoxLayout()
+        root.addLayout(self._proposals_layout)
         self._refresh()
 
         note = QLabel(
@@ -265,6 +269,9 @@ class SchedulerPanel(QDialog):
         btn_template = QPushButton("安装模板")
         btn_template.clicked.connect(self._install_template)
         bar.addWidget(btn_template)
+        btn_proposals = QPushButton("生成提案")
+        btn_proposals.clicked.connect(self._generate_proposals)
+        bar.addWidget(btn_proposals)
         bar.addStretch(1)
         self.btn_reload = QPushButton("热重载（reload-schedules）")
         self.btn_reload.clicked.connect(self._reload)
@@ -272,11 +279,16 @@ class SchedulerPanel(QDialog):
         root.addLayout(bar)
 
     def _refresh(self) -> None:
-        """清空旧行部件并按最新 load_task_rows 重建（写回后列表自动刷新）。"""
+        """清空旧行部件并按最新 load_task_rows 重建（写回后列表自动刷新）；
+        同时重建元规划提案区（工单 09，#158）。"""
         for w in self._row_widgets:
             w.setParent(None)
             w.deleteLater()
         self._row_widgets = []
+        for w in self._proposal_widgets:
+            w.setParent(None)
+            w.deleteLater()
+        self._proposal_widgets = []
         self._rows = load_task_rows(self._dir)
         for row in self._rows:
             w = self._build_row(row)
@@ -286,6 +298,7 @@ class SchedulerPanel(QDialog):
             label = QLabel("（暂无定时任务：点「＋ 新建任务」或在 schedules/ 目录加 JSON 文件）")
             self._row_widgets.append(label)
             self._rows_layout.addWidget(label)
+        self._refresh_proposals()
 
     def _build_row(self, row: dict) -> QWidget:
         """两行布局：上 = 勾选 + 名称/cron + 按钮；下（工单 05）= 历史列 dim 小字（tooltip 全量）。"""
@@ -451,6 +464,80 @@ class SchedulerPanel(QDialog):
             self._refresh()
         else:
             self._commit(f"定时任务 {row['name']} 目标已解除 blocked，下个 cron tick 自动续跑")
+
+    def _generate_proposals(self) -> None:
+        """工单 09（#158）：面板内跑元规划生成提案（plan 阶段零任务文件写）。"""
+        try:
+            text = _sched_meta.run_meta_planning(self._dir)
+        except Exception as exc:  # 生成失败不炸面板
+            text = f"元规划生成失败: {exc}"
+        self._refresh_proposals()
+        self.presenter.bridge.notify.emit(text, "")
+
+    def _refresh_proposals(self) -> None:
+        """清旧提案行部件并按 load_pending_proposals 重建（工单 09，#158）。"""
+        for w in self._proposal_widgets:
+            w.setParent(None)
+            w.deleteLater()
+        self._proposal_widgets = []
+        props = _sched_meta.load_pending_proposals(self._dir)
+        if not props:
+            label = QLabel("（暂无元规划提案）")
+            self._proposal_widgets.append(label)
+            self._proposals_layout.addWidget(label)
+            return
+        header = QLabel(f"<b>元规划提案（{len(props)} 条）:</b>")
+        self._proposal_widgets.append(header)
+        self._proposals_layout.addWidget(header)
+        for prop in props:
+            w = self._build_proposal_row(prop)
+            self._proposal_widgets.append(w)
+            self._proposals_layout.addWidget(w)
+
+    def _build_proposal_row(self, prop: dict) -> QWidget:
+        """一条提案一行：kind 标签 + 任务 id + 理由截断 + [批准] [拒绝] 按钮。"""
+        kind = str(prop.get("kind") or "")
+        tags = {"retire": "【退役】", "tune": "【调参】", "create": "【新建】"}
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        label = QLabel(
+            f"{tags.get(kind, '[' + kind + ']')} {prop.get('task_id', '?')}: "
+            f"{str(prop.get('reason') or '')[:60]}"
+        )
+        h.addWidget(label)
+        btn_approve = QPushButton("批准")
+        btn_approve.clicked.connect(lambda _=False, p=prop: self._approve_proposal(p))
+        h.addWidget(btn_approve)
+        btn_reject = QPushButton("拒绝")
+        btn_reject.clicked.connect(lambda _=False, p=prop: self._reject_proposal(p))
+        h.addWidget(btn_reject)
+        return w
+
+    def _approve_proposal(self, prop: dict) -> None:
+        """工单 09（#158）：批准提案 → apply_proposal（任务文件写走工单 04 原子通道）→ _commit 热重载闭环。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("批准元规划提案")
+        box.setText(
+            f"确认对任务 {prop.get('task_id', '?')} 执行 {prop.get('kind', '')} 提案？\n"
+            f"{str(prop.get('reason') or '')[:120]}"
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        if box.exec() != QMessageBox.StandardButton.Ok:
+            return
+        msg, changed = _sched_meta.apply_proposal(self._dir, prop)
+        if not changed:
+            self.presenter.bridge.notify.emit(msg, "")
+            self._refresh_proposals()
+            return
+        self._commit(msg)
+        self._refresh_proposals()
+
+    def _reject_proposal(self, prop: dict) -> None:
+        """工单 09（#158）：拒绝提案 → 仅归档（零任务文件写，留痕 .proposals/archive/）。"""
+        msg, _changed = _sched_meta.reject_proposal(self._dir, prop)
+        self.presenter.bridge.notify.emit(msg, "")
+        self._refresh_proposals()
 
     def _reload(self) -> None:
         text = self.presenter.runtime.gate.reload()

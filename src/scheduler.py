@@ -972,13 +972,16 @@ def register_dream_job(scheduler: BackgroundScheduler, agent, config: Config) ->
 
 
 def make_scheduler(agent, config: Config, on_done=None) -> BackgroundScheduler:
-    """装配调度器：cron 任务 + 一次性 (at) 任务 + 梦境沉淀 + catch-up 补跑。
+    """装配调度器：cron 任务 + 一次性 (at) 任务 + 梦境沉淀 + catch-up 补跑 + 周度元规划。
     实例登记 _LIVE_SCHEDULERS（archive_at_task 终态移除 at job）；
     启动时对窗口回跑一次 catch-up 补跑（工单 06）。"""
     scheduler = BackgroundScheduler()
     register_jobs(scheduler, agent, config, on_done=on_done)
     register_at_jobs(scheduler, agent, config, on_done=on_done)
     register_dream_job(scheduler, agent, config)
+    from src import sched_meta
+
+    sched_meta.register_meta_job(scheduler, config)
     if scheduler not in _LIVE_SCHEDULERS:
         _LIVE_SCHEDULERS.append(scheduler)
     run_catch_ups(agent, config, on_done=on_done)
@@ -996,11 +999,15 @@ def reload_schedules(scheduler: BackgroundScheduler, agent, config: Config, on_d
     registered = register_jobs(scheduler, agent, config, on_done=on_done)
     at_lines = register_at_jobs(scheduler, agent, config, on_done=on_done)
     dream_line = register_dream_job(scheduler, agent, config)
+    from src import sched_meta
+
+    meta_line = sched_meta.register_meta_job(scheduler, config)
     if not registered and not at_lines:
-        return f"已重载：schedules/ 下无 enabled 定时任务。 {dream_line}。"
+        return f"已重载：schedules/ 下无 enabled 定时任务。 {dream_line} {meta_line}。"
     lines = [f"已重载 {len(registered)} 个定时任务:"] + [f"  - {r}" for r in registered]
     if at_lines:
         lines.append(f"已重载 {len(at_lines)} 个一次性 (at) 任务:")
         lines += [f"  - {a}" for a in at_lines]
     lines.append(f"  - {dream_line}")
+    lines.append(f"  - {meta_line}")
     return "\n".join(lines)
