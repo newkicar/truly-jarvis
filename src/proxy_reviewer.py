@@ -985,6 +985,37 @@ def proxy_neutral_pipeline(
     }
 
 
+def latest_thread_record(state: dict | None, thread_id: str) -> dict | None:
+    """#149 工单 03: 取指定 thread 最近一条 N 档流水线裁决记录（浅拷贝）。
+
+    读 state[_PIPELINE_DECISIONS_KEY][str(tid)]（sig -> record 桶）中 ts 最大
+    的记录。只用该键（不用 PROXY_REVIEW_LAST_KEY——后者按 tool 过滤、形状不同）。
+    只读零副作用：state 非 dict / 键缺失 / 桶非 dict / 桶内无有效 record → None；
+    ts 相同取字典序最后一条。调用方（scheduler._run_task / sched_autonomy）
+    用于把 AI 判定字段（verdict/reasoning/confidence/risk_class/outcome）落
+    runs.jsonl 与 reviews.jsonl 审计行。
+    """
+    if not isinstance(state, dict):
+        return None
+    buckets = state.get(_PIPELINE_DECISIONS_KEY)
+    if not isinstance(buckets, dict):
+        return None
+    bucket = buckets.get(str(thread_id or ""))
+    if not isinstance(bucket, dict):
+        return None
+    latest: dict | None = None
+    latest_ts = ""
+    for rec in bucket.values():
+        if not isinstance(rec, dict):
+            continue
+        ts = str(rec.get("ts") or "")
+        if latest is None or ts >= latest_ts:
+            latest, latest_ts = rec, ts
+    if latest is None:
+        return None
+    return dict(latest)
+
+
 def proxy_review_note(
     state: dict | None, tool: str, thread_id: str = "", override_hint: bool = False
 ) -> tuple[str | None, bool]:
@@ -1045,6 +1076,7 @@ def _write_audit(cfg: dict, record: dict) -> None:
 __all__ = [
     "OVERRIDE_CAP",
     "proxy_neutral_pipeline",
+    "latest_thread_record",
     "breaker_tripped",
     "clear_review_cache",
     "override_budget_left",

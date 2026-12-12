@@ -1,0 +1,316 @@
+"""定时任务 autonomy 执行 + runs.jsonl 审计（#149 工单 03，#152）。
+
+sched 线程跑工单 02 的 N 档判定流水线（proxy_neutral_pipeline），但定时任务
+无人审批：地板 HITL 中断落地为 pending（标记文件 + 既有 on_done 通知渠道），
+调度器不被阻塞、不 raise。任务 JSON 的 autonomy 键三档（parse_task_config
+缺省 proxy，AUTONOMY_CHOICES）：
+
+- strict：该线程 proxy 关闭 → N 档回落常规 HITL ask → 中断 = 任务失败
+  （既有失败路径，本工单修好死代码后真正可达）；
+- proxy（缺省）：流水线生效；地板命中 / 断路器回落 → 任务记 pending；
+- proxy+review：同 proxy，且每条流水线裁决追加 reviews.jsonl（#157 面板缝）。
+
+断路器闭合（proxy_reviewer.breaker_tripped：3 连拒 / 50 窗 10 拒）→
+downgrades.jsonl 把任务降为 strict（每任务最后事件胜出）；restore_task
+公共 seam 恢复（面板 #157 / 命令层调用），恢复后回到任务 JSON 原档。
+
+状态文件全部落在 config.schedules_dir 下，读宽容 + 写 best-effort
+（审计失败绝不炸调度器）。注意：downgrades.jsonl 必须用 .jsonl 后缀——
+load_schedules glob *.json 并对任何缺 id/task 的 .json raise。
+
+runs.jsonl 每执行一行，固定 11 键 schema（键序 = 契约）：
+ts, task_id, status, autonomy, verdict, reasoning, confidence,
+risk_class, outcome, duration_s, error。status ∈ ok|failed|pending。
+AI 字段（verdict/reasoning/confidence/risk_class/outcome）来自流水线裁决
+记录（proxy_reviewer.latest_thread_record），strict 档 / 无 N 档 execute
+时为 ""。
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from src import permissions
+from src.proxy_decide import parse_task_config
+
+# runs.jsonl 固定 11 键（顺序 = 契约，测试逐键断言）。
+RUN_KEYS: tuple[str, ...] = (
+    "ts",
+    "task_id",
+    "status",
+    "autonomy",
+    "verdict",
+    "reasoning",
+    "confidence",
+    "risk_class",
+    "outcome",
+    "duration_s",
+    "error",
+)
+# status 取值域（文档用；写入不校验，读回可按此过滤）。
+RUN_STATUSES: tuple[str, ...] = ("ok", "failed", "pending")
+
+# reviews.jsonl（proxy+review 档）固定 8 键（AI 5 字段 + ts/task_id/cmd；键序 = 契约）。
+REVIEW_KEYS: tuple[str, ...] = (
+    "ts",
+    "task_id",
+    "verdict",
+    "reasoning",
+    "confidence",
+    "risk_class",
+    "outcome",
+    "cmd",
+)
+
+
+def _now() -> str:
+    """UTC ISO 时间戳（对齐 proxy_reviewer 审计行约定）。"""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _coerce_record(record: dict | None, keys: tuple[str, ...]) -> dict:
+    """缺键补 ""、None 补 ""；键序 = 给定契约序（非给定键忽略）。"""
+    rec = record if isinstance(record, dict) else {}
+    out: dict = {}
+    for k in keys:
+        v = rec.get(k)
+        out[k] = "" if v is None else v
+    return out
+
+
+def _append_jsonl(path: Path, row: dict) -> None:
+    """best-effort 追加一行（目录缺失补建；任何异常静默——审计不炸调度器）。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    """读宽容：缺目录/缺文件 → []；坏行（非 JSON / 非 dict）跳过。"""
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    rows: list[dict] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            rows.append(d)
+    return rows
+
+
+# ---------- downgrades.jsonl（断路器降级台账，每任务最后事件胜出） ----------
+
+
+def _downgrades_path(schedules_dir: Path) -> Path:
+    return Path(schedules_dir) / "downgrades.jsonl"
+
+
+def _last_downgrade_event(schedules_dir: Path) -> dict[str, str]:
+    """task_id → 最后事件（"downgrade" / "restore"）。坏行/空 task_id 跳过。"""
+    last: dict[str, str] = {}
+    for row in _read_jsonl(_downgrades_path(schedules_dir)):
+        tid = str(row.get("task_id") or "")
+        event = str(row.get("event") or "")
+        if tid and event in ("downgrade", "restore"):
+            last[tid] = event
+    return last
+
+
+def is_downgraded(schedules_dir: Path, task_id: str) -> bool:
+    """任务是否处于断路器降级态（最后事件 == downgrade）。"""
+    return _last_downgrade_event(Path(schedules_dir)).get(str(task_id or ""), "") == "downgrade"
+
+
+def downgraded_task_ids(schedules_dir: Path) -> set[str]:
+    """当前所有降级态任务 id（面板 #157 清单源）。"""
+    return {
+        tid
+        for tid, ev in _last_downgrade_event(Path(schedules_dir)).items()
+        if ev == "downgrade"
+    }
+
+
+def record_downgrade(schedules_dir: Path, task_id: str, reason: str = "") -> None:
+    """追加一条 downgrade 事件（best-effort）。"""
+    _append_jsonl(
+        _downgrades_path(Path(schedules_dir)),
+        {"ts": _now(), "task_id": str(task_id), "event": "downgrade", "reason": str(reason or "")},
+    )
+
+
+def record_restore(schedules_dir: Path, task_id: str) -> None:
+    """追加一条 restore 事件（last-event-wins，恢复原档）。"""
+    _append_jsonl(
+        _downgrades_path(Path(schedules_dir)),
+        {"ts": _now(), "task_id": str(task_id), "event": "restore", "reason": "restore_task"},
+    )
+
+
+def restore_task(schedules_dir: Path, task_id: str) -> str:
+    """公共 seam（#157 面板 / 命令层）：把断路器降级的任务恢复原 autonomy 档。
+
+    追加 restore 事件后 effective_autonomy 即刻回到任务 JSON 原档；
+    未在降级态 / 空 id → no-op 文案。返回人类可读状态文本。
+    """
+    tid = str(task_id or "")
+    if not tid:
+        return "恢复任务需要非空任务 id"
+    if not is_downgraded(Path(schedules_dir), tid):
+        return f"任务 {tid} 未在降级态，无需恢复"
+    record_restore(Path(schedules_dir), tid)
+    return f"任务 {tid} 已恢复原 autonomy 档"
+
+
+def effective_autonomy(task: dict | None, schedules_dir: Path) -> str:
+    """实际生效档：断路器降级 → strict；否则任务 JSON 解析档（缺省 proxy）。"""
+    tid = str((task or {}).get("id") or "")
+    if tid and is_downgraded(Path(schedules_dir), tid):
+        return "strict"
+    return parse_task_config(task).get("autonomy", "proxy")
+
+
+def prepare_proxy_state(state: dict | None, thread_id: str, autonomy: str) -> None:
+    """把 autonomy 档落到共享 permission_state（零 graph 重建，同 yolo/proxy 语义）。
+
+    state 非 dict / 空 tid → no-op（无共享态时档位无作用，回落常规 ask 路径）；
+    strict → proxy_off（幂等）；proxy / proxy+review → proxy_on（幂等，
+    开 proxy 自动关同 thread YOLO，互斥语义在 permissions 层）。
+    """
+    if not isinstance(state, dict) or not thread_id:
+        return
+    if autonomy == "strict":
+        permissions.proxy_off(state, thread_id)
+    else:
+        permissions.proxy_on(state, thread_id)
+
+
+# ---------- runs.jsonl（每执行一行，11 键固定 schema） ----------
+
+
+def _runs_path(schedules_dir: Path) -> Path:
+    return Path(schedules_dir) / "runs.jsonl"
+
+
+def append_run(schedules_dir: Path, record: dict | None) -> None:
+    """追加一行执行审计。缺键补 ""、键序 = RUN_KEYS（契约）；best-effort。"""
+    _append_jsonl(_runs_path(Path(schedules_dir)), _coerce_record(record, RUN_KEYS))
+
+
+def read_runs(
+    schedules_dir: Path, task_id: str | None = None
+) -> list[dict]:
+    """读回 runs.jsonl（读宽容）。task_id 非 None 时按任务过滤。"""
+    rows = _read_jsonl(_runs_path(Path(schedules_dir)))
+    if task_id is None:
+        return rows
+    want = str(task_id)
+    return [r for r in rows if str(r.get("task_id") or "") == want]
+
+
+# ---------- reviews.jsonl（proxy+review 档：每条流水线裁决一行） ----------
+
+
+def _reviews_path(schedules_dir: Path) -> Path:
+    return Path(schedules_dir) / "reviews.jsonl"
+
+
+def append_review(schedules_dir: Path, record: dict | None) -> None:
+    """追加一条流水线裁决（键序 = REVIEW_KEYS）；best-effort。"""
+    _append_jsonl(_reviews_path(Path(schedules_dir)), _coerce_record(record, REVIEW_KEYS))
+
+
+def read_reviews(
+    schedules_dir: Path, task_id: str | None = None
+) -> list[dict]:
+    """读回 reviews.jsonl（读宽容）。task_id 非 None 时按任务过滤。"""
+    rows = _read_jsonl(_reviews_path(Path(schedules_dir)))
+    if task_id is None:
+        return rows
+    want = str(task_id)
+    return [r for r in rows if str(r.get("task_id") or "") == want]
+
+
+def ai_fields_from(verdict_rec: dict | None) -> dict:
+    """流水线裁决记录 → runs/reviews 的 AI 字段投影；None/缺字段全 ""。
+
+    strict 档或无 N 档 execute 时无裁决记录，全空是正常态（fail-closed 语义
+    由调用方 status/中断路径体现，不在此猜值）。
+    """
+    rec = verdict_rec if isinstance(verdict_rec, dict) else {}
+    return {
+        "verdict": str(rec.get("verdict") or ""),
+        "reasoning": str(rec.get("reasoning") or ""),
+        "confidence": str(rec.get("confidence") or ""),
+        "risk_class": str(rec.get("risk_class") or ""),
+        "outcome": str(rec.get("outcome") or ""),
+    }
+
+
+def make_run_record(
+    task_id: str,
+    status: str,
+    autonomy: str,
+    *,
+    verdict_rec: dict | None = None,
+    duration_s: float = 0.0,
+    error: str = "",
+) -> dict:
+    """组装一条完整 runs.jsonl 行（11 键固定 schema，ts = 当前 UTC ISO）。
+
+    status 约定取值 RUN_STATUSES（ok/failed/pending）；AI 字段来自
+    verdict_rec（latest_thread_record），缺则全 ""。调用方再经 append_run 落盘。
+    """
+    return {
+        "ts": _now(),
+        "task_id": str(task_id),
+        "status": str(status),
+        "autonomy": str(autonomy),
+        **ai_fields_from(verdict_rec),
+        "duration_s": duration_s,
+        "error": str(error or ""),
+    }
+
+
+def make_review_record(task_id: str, verdict_rec: dict | None) -> dict:
+    """组装一条 reviews.jsonl 行（8 键 = REVIEW_KEYS，ts = 当前 UTC ISO）。"""
+    rec = verdict_rec if isinstance(verdict_rec, dict) else {}
+    return {
+        "ts": _now(),
+        "task_id": str(task_id),
+        **ai_fields_from(rec),
+        "cmd": str(rec.get("cmd") or ""),
+    }
+
+
+__all__ = [
+    "RUN_KEYS",
+    "RUN_STATUSES",
+    "REVIEW_KEYS",
+    "ai_fields_from",
+    "make_review_record",
+    "make_run_record",
+    "append_review",
+    "append_run",
+    "downgraded_task_ids",
+    "effective_autonomy",
+    "is_downgraded",
+    "prepare_proxy_state",
+    "record_downgrade",
+    "record_restore",
+    "read_reviews",
+    "read_runs",
+    "restore_task",
+]
