@@ -13,6 +13,7 @@ save_path 前缀约定：
 """
 import json
 import sys
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from src import commands, inbox_snapshots
+from src import commands, inbox_snapshots, proxy_reviewer, sched_autonomy
 from src.commands import project_root
 from src.config import Config
 
@@ -111,7 +112,14 @@ def resolve_save_path(config: Config, save_path: str) -> Path:
 
 
 def _run_task(agent, config: Config, task: dict, on_done=None):
-    """执行单个定时任务：跑 agent 研究 → 写结果到 save_path。
+    """执行单个定时任务：autonomy 档（#149 工单 03）→ 跑 agent 研究 → 写结果到 save_path。
+
+    - strict 档 / 无共享 state：地板 HITL 中断 = 任务失败（原失败路径，
+      interrupts 读取修复后真正可达）；
+    - proxy 档：中断 → pending（标记文件 + 既有 on_done 通知渠道，不 raise、
+      不阻塞调度器）；
+    - 每次执行追加 schedules/runs.jsonl 一行（11 键固定 schema）；
+      proxy+review 档再追加 reviews.jsonl 一行；断路器闭合 → 降级 strict。
 
     失败绝不静默：打印 traceback 到 stderr、在 save_path 写 .error.md 标记，
     再 re-raise 让调度器记录。
@@ -119,7 +127,19 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
     save_path = resolve_save_path(config, str(task.get("save_path", "")))
     save_path.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d")
+    task_id = str(task.get("id") or "")
+    sched_tid = f"sched-{task_id}"
+    sched_dir = Path(config.schedules_dir)
+    t0 = time.monotonic()
 
+    # #149 工单 03：把 autonomy 档落到共享 permission_state（零重建，
+    # 与 yolo/proxy 同一引用语义）；state 缺失时 no-op，回落常规 ask 路径。
+    state = getattr(agent, "permission_state", None)
+    autonomy = sched_autonomy.effective_autonomy(task, sched_dir)
+    sched_autonomy.prepare_proxy_state(state, sched_tid, autonomy)
+
+    verdict_rec = None
+    pending_file: Path | None = None
     try:
         prompt = task["task"]
         req = task.get("requirements", "")
@@ -130,7 +150,6 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
         # finally 成对清理。
         from src.jump_in_queue import set_current_thread_id
 
-        sched_tid = f"sched-{task['id']}"
         set_current_thread_id(sched_tid)
         try:
             result = agent.invoke(
@@ -142,14 +161,51 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
             )
         finally:
             set_current_thread_id(None)
-        # HITL：定时任务无人审批，若触发审批中断则视为失败（不悬挂，明确记录）
-        interrupts = getattr(result, "interrupts", None) or []
+        # 工单 03：invoke 后取本 thread 的 N 档流水线裁决记录（strict 档无记录，
+        # 全空是正常态）；strict / 无 state 时不取，避免误挂旧档残留记录。
+        if state is not None and autonomy != "strict":
+            verdict_rec = proxy_reviewer.latest_thread_record(state, sched_tid)
+        # HITL：定时任务无人审批。工单 03：proxy 档的中断落地 pending（无人可问），
+        # 不再当失败；strict 档 / 无共享 state 仍走下方失败路径。
+        # 注意：invoke 返回 dict，中断在 result["__interrupt__"]
+        # （旧 getattr(result, "interrupts") 死读已修）。
+        interrupts = (
+            (result.get("__interrupt__") if isinstance(result, dict) else None)
+            or getattr(result, "interrupts", None)
+            or []
+        )
         if interrupts:
             names = [
                 a.get("name", "?")
                 for i in interrupts
-                for a in (getattr(i, "value", None) or {}).get("action_requests", [])
+                for a in ((getattr(i, "value", None) or {}).get("action_requests") or [])
             ]
+            if autonomy in ("proxy", "proxy+review") and state is not None:
+                pending_file = _write_pending_marker(
+                    save_path, task_id, stamp, task, names, verdict_rec
+                )
+                sched_autonomy.append_run(
+                    sched_dir,
+                    sched_autonomy.make_run_record(
+                        task_id,
+                        "pending",
+                        autonomy,
+                        verdict_rec=verdict_rec,
+                        duration_s=round(time.monotonic() - t0, 3),
+                    ),
+                )
+                if autonomy == "proxy+review" and verdict_rec:
+                    sched_autonomy.append_review(
+                        sched_dir,
+                        sched_autonomy.make_review_record(task_id, verdict_rec),
+                    )
+                _cleanup_thread(agent, task_id)
+                if on_done is not None:
+                    try:
+                        on_done(task, False, str(pending_file))
+                    except Exception:  # 通知钩子失败不影响任务结果
+                        pass
+                return
             raise RuntimeError(
                 f"任务 {task['id']} 触发了需人工审批的操作（{', '.join(names)}），"
                 "定时任务无审批交互，已跳过。可在 javis.json permissions 设为 allow。"
@@ -167,6 +223,17 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
             f"任务：{task.get('task', '')}\n\n```\n{err}\n```\n",
             encoding="utf-8",
         )
+        sched_autonomy.append_run(
+            sched_dir,
+            sched_autonomy.make_run_record(
+                task_id,
+                "failed",
+                autonomy,
+                verdict_rec=verdict_rec,
+                duration_s=round(time.monotonic() - t0, 3),
+                error=err[:2000],
+            ),
+        )
         if on_done is not None:
             try:
                 on_done(task, False, str(err_file))
@@ -174,28 +241,83 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
                 pass
         raise
 
-    file_path = save_path / f"{task['id']}-{stamp}.md"
-    header = f"# {task['id']} — {stamp}\n\n"
-    thread_id = f"sched-{task['id']}"
+    file_path = save_path / f"{task_id}-{stamp}.md"
+    header = f"# {task_id} — {stamp}\n\n"
+    thread_id = sched_tid
     virtual_path = f"/vault/Inbox/{file_path.name}"
     pre_exists, pre_content = inbox_snapshots.read_pre_state(config.vault_path, virtual_path)
     inbox_snapshots.record_write(
         project_root(),
         thread_id=thread_id,
-        checkpoint_id=f"sched-{task['id']}-{stamp}",
+        checkpoint_id=f"sched-{task_id}-{stamp}",
         virtual_path=virtual_path,
         pre_exists=pre_exists,
         pre_content=pre_content,
     )
     file_path.write_text(header + body, encoding="utf-8")
 
-    _cleanup_thread(agent, task["id"])
+    _cleanup_thread(agent, task_id)
+
+    # #149 工单 03：runs.jsonl ok 行 + proxy+review 档 reviews.jsonl 行 +
+    # 断路器闭合 → 任务降级 strict（仅成功路径做后置检查；last-event-wins，
+    # 恢复走 sched_autonomy.restore_task）。
+    sched_autonomy.append_run(
+        sched_dir,
+        sched_autonomy.make_run_record(
+            task_id,
+            "ok",
+            autonomy,
+            verdict_rec=verdict_rec,
+            duration_s=round(time.monotonic() - t0, 3),
+        ),
+    )
+    if autonomy == "proxy+review" and verdict_rec:
+        sched_autonomy.append_review(
+            sched_dir, sched_autonomy.make_review_record(task_id, verdict_rec)
+        )
+    if (
+        state is not None
+        and autonomy != "strict"
+        and proxy_reviewer.breaker_tripped(state, sched_tid)
+        and not sched_autonomy.is_downgraded(sched_dir, task_id)
+    ):
+        sched_autonomy.record_downgrade(sched_dir, task_id, "断路器闭合（3 连拒 / 50 窗 10 拒）")
 
     if on_done is not None:
         try:
             on_done(task, True, str(file_path))
         except Exception:  # 通知钩子失败不影响任务结果
             pass
+
+
+def _write_pending_marker(
+    save_path: Path, task_id: str, stamp: str, task: dict, names: list, verdict_rec
+) -> Path:
+    """工单 03：pending 标记文件（待审批工具名 + AI 判定注记 + 暂停说明）。
+
+    返回标记路径；写失败向上抛（外层 except 结算为 failed 并补 runs 审计行）。
+    """
+    pending_file = save_path / f"{task_id}-{stamp}.pending.md"
+    lines = [
+        f"# 定时任务 pending — {task_id} — {stamp}",
+        "",
+        f"任务：{str(task.get('task', '')).strip()}",
+        "",
+        f"待审批工具：{', '.join(names) if names else '（未知）'}",
+    ]
+    rec = verdict_rec if isinstance(verdict_rec, dict) else {}
+    if rec.get("verdict") or rec.get("reasoning"):
+        lines += [
+            "",
+            "AI 判定："
+            f"{str(rec.get('verdict') or '未知')}"
+            f"（风险 {str(rec.get('risk_class') or '未知')}，"
+            f"置信度 {str(rec.get('confidence') or '未知')}）",
+            f"理由：{str(rec.get('reasoning') or '').strip()}",
+        ]
+    lines += ["", "定时任务无审批交互，本回合暂停 pending。", ""]
+    pending_file.write_text("\n".join(lines), encoding="utf-8")
+    return pending_file
 
 
 def _cleanup_thread(agent, task_id: str):
