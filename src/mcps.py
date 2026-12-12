@@ -10,15 +10,22 @@
   返回的工具列表可直接交给 create_deep_agent(tools=...) 注入主代理。
 
 配置值支持 `${ENV_VAR}` 语法引用环境变量（jarvis.json → .env）。
+
+同步桥（#164）：
+- langchain-mcp-adapters >= 0.3.2 构造的工具为 async-only（只有 coroutine、无 func），
+  同步 invoke 会抛 NotImplementedError；load_mcp_tools 自动补同步桥 func
+  （_with_sync_bridge）：无 running loop 时 asyncio.run 直接执行，
+  有 running loop 时回落专用线程池（_MCP_SYNC_BRIDGE_EXECUTOR）。
 """
 import asyncio
+import functools
 import math
 import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, Callable, Coroutine, cast
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.sessions import Connection
@@ -90,11 +97,55 @@ def _enabled_servers(mcps_config: dict) -> dict[str, dict]:
     }
 
 
+_MCP_SYNC_BRIDGE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="mcp-sync-bridge"
+)
+
+
+def _sync_call_bridge(coroutine: Callable[..., Coroutine[Any, Any, Any]]):
+    """把 async-only 工具的 coroutine 包成同步可调用的 func（#164）。
+
+    functools.wraps 复制原函数签名与注解，get_type_hints / inspect.signature
+    对 func 仍可探测（langgraph ToolNode 校验路径）；
+    调用线程无 running loop → asyncio.run 直接跑；
+    有 running loop → 提交专用线程池，在池线程里建新 loop 执行。
+    """
+    @functools.wraps(coroutine)
+    def _bridge(*args: Any, **kwargs: Any) -> Any:
+        coro = coroutine(*args, **kwargs)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        return _MCP_SYNC_BRIDGE_EXECUTOR.submit(asyncio.run, coro).result()
+
+    return _bridge
+
+
+def _with_sync_bridge(loaded: list) -> list:
+    """给 async-only（有 coroutine、无 func）工具补同步 func；其余原样。
+
+    非 BaseTool 条目（如容错路径的字符串）原样保留，不破坏既有语义。
+    """
+    bridged = []
+    for item in loaded:
+        func = getattr(item, "func", None)
+        coroutine = getattr(item, "coroutine", None)
+        if func is not None or coroutine is None:
+            bridged.append(item)
+        else:
+            bridged.append(
+                item.model_copy(update={"func": _sync_call_bridge(coroutine)})
+            )
+    return bridged
+
+
 def load_mcp_tools(mcps_config: dict) -> list:
     """同步加载所有启用的 MCP server 工具。
 
     单个 server 加载失败 → 跳过并打印警告，不影响其他 server。
     mcps_config 为 javis.json 的 mcps 段（OpenCode 风格 {"servers": {...}}）。
+    async-only 工具自动补同步桥 func（_with_sync_bridge，#164）。
     无配置或全部失败时返回空列表。
     """
     servers = _enabled_servers(mcps_config)
@@ -110,7 +161,9 @@ def load_mcp_tools(mcps_config: dict) -> list:
                 tool_name_prefix=True,
                 handle_tool_errors=True,
             )
-            tools.extend(asyncio.run(client.get_tools(server_name=name)))
+            tools.extend(
+                _with_sync_bridge(asyncio.run(client.get_tools(server_name=name)))
+            )
             print(f"[MCP] 已加载 server '{name}'")
         except Exception as exc:  # noqa: BLE001
             print(f"[MCP] 跳过 server '{name}': {exc}")
