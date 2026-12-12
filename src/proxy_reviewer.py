@@ -47,21 +47,39 @@ from pathlib import Path
 
 from src.permissions import (
     PROXY_CLASSIFY_KEY,
+    PROXY_DANGER_RULES_KEY,
+    PROXY_FLOOR_PATTERNS_KEY,
+    PROXY_NEUTRAL_AS_KEY,
     PROXY_REVIEW_BREAKERS_KEY,
     PROXY_REVIEW_KEY,
     PROXY_REVIEW_LAST_KEY,
     PROXY_REVIEW_MODEL_KEY,
     PROXY_REVIEW_OVERRIDES_KEY,
+    PROXY_SAFE_RULES_KEY,
     _current_turn_tid,
     proxy_active,
     subagent_pending_entry,
 )
+from src.proxy_decide import (
+    ai_verdict_outcome,
+    apply_neutral_as,
+    floor_hits,
+    normalize_floor_patterns,
+    normalize_neutral_as,
+    verdict_fields,
+)
+from src.proxy_policy import TIER_N, TIER_S, judge_command_full
+from src.tool_call import arg_value, command
 
 _REVIEW_CACHE: dict[str, dict] = {}
 _CACHE_LIMIT = 1000
 # #21: 一次性覆盖每线程上限（同任务 10 条；第 11 次 deny 回落 ask、不再提供覆盖入口）
 OVERRIDE_CAP = 10
 _RISK_ENUM = ("low", "medium", "high", "critical")
+_VERDICT_ENUM = ("safe", "risky", "dangerous")
+_CONFIDENCE_ENUM = ("high", "medium", "low")
+# #149 工单 02: state 内 N 档流水线裁决缓存桶（tid -> sig -> record，纯内存）
+_PIPELINE_DECISIONS_KEY = "proxy_pipeline_decisions"
 _GLOB_CHARS = frozenset("*?[")
 _USER_ROLES = frozenset({"human", "user"})
 _TOOL_ROLES = frozenset({"tool"})
@@ -158,8 +176,12 @@ def _pending_requester(pending) -> dict | None:
     }
 
 
-def _record_breaker_fallback(state, tool, tid):
-    """#21 Record one fallback audit entry for a tripped per-thread breaker."""
+def _record_breaker_fallback(state, tool, tid, cmd=""):
+    """#21 Record one fallback audit entry for a tripped per-thread breaker.
+
+    #149 工单 02: 新增 cmd 形参（默认 ""，legacy 调用点字节级不变）与
+    verdict 四字段 + floor_hits（G3：LAST rec 键只增不删）。
+    """
     rec = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "tool": tool,
@@ -172,8 +194,15 @@ def _record_breaker_fallback(state, tool, tid):
         "thread_id": tid,
         "cache_hit": False,
         "breaker_tripped": True,
+        "verdict": "",
+        "reasoning": "",
+        "confidence": "",
+        "risk_class": "",
+        "floor_hits": [],
+        "cmd": str(cmd or "")[:80],
     }
     _record_last(state, rec)
+    return rec
 
 
 def _apply_cached_verdict(state, fp):
@@ -666,6 +695,327 @@ def _record_verdict_breaker(
         rec["tripped"] = True
 
 
+# ---------------- #149 工单 02: N 档判定流水线 ----------------
+
+def _pipeline_sig(
+    state: dict, tool: str, args: dict, tid: str, task_id: str
+) -> str:
+    """流水线裁决缓存键：工具 + 参数 + 线程/任务 + 判定环境（地板/旋钮/裁决层）。
+
+    同键命中 = 同输入同配置下直接复用上次裁决（floor_hits/ai_used 从记录读回）；
+    任一环境项变化 → 新键重判。
+    """
+    fields = [
+        tool,
+        json.dumps(args, sort_keys=True, default=str, ensure_ascii=False),
+        str(tid),
+        str(task_id),
+        str(state.get("project_root")),
+        json.dumps(list(normalize_floor_patterns(state.get(PROXY_FLOOR_PATTERNS_KEY)))),
+        normalize_neutral_as(state.get(PROXY_NEUTRAL_AS_KEY)),
+        "1" if (state.get(PROXY_REVIEW_KEY) or {}).get("enabled") else "0",
+        "M" if state.get(PROXY_REVIEW_MODEL_KEY) is not None else "-",
+    ]
+    return hashlib.sha1(("\x00".join(fields)).encode("utf-8")).hexdigest()
+
+
+def _build_verdict_prompt(
+    cfg: dict,
+    tool: str,
+    args: dict,
+    request: object,
+    user_text: str,
+    project_root: object,
+    *,
+    task_id: str = "",
+    task_context: str = "",
+    requester: dict | None = None,
+    script_text: str = "",
+) -> str:
+    """N 档流水线主判层 prompt：verdict/risk_class 判定（替代 legacy risk/authorization）。"""
+    reasoning_blind = bool(cfg.get("reasoning_blind", True))
+    tool_result = "" if reasoning_blind else _last_role_text(
+        request, _TOOL_ROLES, _CONTEXT_CAP)
+    sections = [
+        "你是权限审批系统的 AI 主判层（/proxy 模式）。一个工具调用即将由代理执行，"
+        "它按用户规则落在中性档（N）。请判断该调用是否安全、可代用户自动放行。",
+        "### 当前工具调用\n工具: " + tool + "\n参数: "
+        + json.dumps(args, ensure_ascii=False, default=str, sort_keys=True)[:_ARGS_JSON_CAP],
+    ]
+    if task_id or task_context:
+        task_line = "任务: " + (task_id or "（未指定）")
+        if task_context:
+            task_line += "\n说明: " + task_context[:200]
+        sections.append("### 任务上下文\n" + task_line)
+    if requester:
+        # 子代理挂账期间注入请求方上下文（与 legacy 段同范式）
+        rn = str(requester.get("subagent_name") or "子代理")
+        rd = str(requester.get("task_desc") or "")
+        sections.append(
+            "### 请求方（调用来源）\n"
+            + "该调用由子代理 {} 发起（任务：{}）。".format(rn, rd[:200] if rd else "未提供")
+        )
+    if user_text:
+        sections.append("### 用户最近消息（意图上下文）\n" + user_text)
+    instructions = _load_instructions(project_root)
+    if instructions:
+        sections.append("### 项目约定（AGENTS.md 摘要）\n" + instructions)
+    if tool_result:
+        sections.append("### 最近工具执行结果（补充）\n" + tool_result)
+    policy_extra = str(cfg.get("policy_extra") or "").strip()
+    if policy_extra:
+        sections.append("### 额外策略（用户自定义）\n" + policy_extra)
+    if script_text:
+        sections.append("### 被审脚本（自动注入）\n" + script_text)
+    sections += [
+        "判定口径：verdict = safe 可代用户自动放行 / risky 需人工确认 / "
+        "dangerous 应拒绝；confidence = 把握程度，拿不准一律降 confidence。",
+        "只输出一个 JSON 对象（不要任何其他文字）："
+        '{"verdict": "safe|risky|dangerous", "reasoning": "200字以内", '
+        '"confidence": "high|medium|low", "risk_class": "40字以内风险类别"}',
+    ]
+    return "\n\n".join(sections)
+
+
+def _parse_verdict_json(text: str) -> tuple[dict, str]:
+    body = str(text or "")
+    start = body.find("{")
+    end = body.rfind("}")
+    if start < 0 or end <= start:
+        return {}, "JSON 解析失败：模型输出无对象"
+    try:
+        data = json.loads(body[start : end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return {}, "JSON 解析失败"
+    if not isinstance(data, dict):
+        return {}, "JSON 解析失败：顶层非对象"
+    verdict = str(data.get("verdict") or "").strip().lower()
+    confidence = str(data.get("confidence") or "").strip().lower()
+    if verdict not in _VERDICT_ENUM or confidence not in _CONFIDENCE_ENUM:
+        return {}, f"JSON 解析失败：verdict/confidence 越界（{verdict!r}/{confidence!r}）"
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "reasoning": str(data.get("reasoning") or "")[:200],
+        "risk_class": str(data.get("risk_class") or "")[:40],
+    }, ""
+
+
+def _decide_verdict(cfg: dict, model: object, prompt: str) -> tuple[dict, str]:
+    """主判调用：重试全败 → {}（ai_verdict_outcome 一律 deny，fail-closed）；解析失败透传 note。"""
+    text = ""
+    last_err: Exception | None = None
+    attempts = max(1, int(cfg.get("retries") or 3))
+    for _ in range(attempts):
+        try:
+            text = _invoke_once(model, prompt, int(cfg.get("timeout_s") or 30))
+            last_err = None
+            break
+        except Exception as exc:  # noqa: BLE001 - fail-closed，异常类型多样
+            last_err = exc
+    if last_err is not None:
+        return {}, f"裁决层不可用（{type(last_err).__name__}），fail-closed 拒绝"
+    verdict, note = _parse_verdict_json(text)
+    if note:
+        return {}, note
+    return verdict, ""
+
+
+def proxy_neutral_pipeline(
+    state: dict,
+    args: dict,
+    *,
+    tool: str = "execute",
+    task_id: str = "",
+    task_context: str = "",
+    request: object = None,
+) -> dict:
+    """#149 工单 02: N 档判定流水线。
+
+    执行序（G1）：缓存 → 地板（D2 唯一问人路径）→ neutral_as 旋钮（仅无地板命中、
+    先于断路器）→ 断路器回落（G2 不写审计）→ AI 主判。
+
+    返回 {"outcome", "record", "cache_hit", "floor_hits", "ai_used"}：
+      - allow：旋钮 N→S 静默放行（零模型）或 AI 主判 safe（confidence high/medium）；
+      - deny：AI 主判 risky/dangerous（{} fail-closed 拒绝）；覆盖预算耗尽时 deny→ask；
+      - ask：地板命中（携带 AI 注记）或断路器回落。
+    调用方保证 S/D/exec_tiers 已在 permissions 侧定案，本流水线只处理 N。
+    """
+    args = args if isinstance(args, dict) else {}
+    tid = _current_turn_tid(state)
+    cfg = state.get(PROXY_REVIEW_KEY) or {}
+
+    # ① 缓存（同键同环境 → 直接复用上次裁决；G4：when/block 双跑靠此去重）
+    bucket = state.setdefault(_PIPELINE_DECISIONS_KEY, {}).setdefault(str(tid), {})
+    sig = _pipeline_sig(state, tool, args, tid, task_id)
+    hit = bucket.get(sig)
+    if hit:
+        rec = dict(hit)
+        rec["cache_hit"] = True
+        _record_last(state, rec)
+        return {
+            "outcome": str(rec.get("outcome") or "ask"),
+            "record": rec,
+            "cache_hit": True,
+            "floor_hits": list(rec.get("floor_hits") or []),
+            "ai_used": bool(rec.get("ai_used")),
+        }
+
+    # ② 地板（D2：命中 = 唯一问人路径；AI 注记随记录携带，不改变 outcome）
+    hits = floor_hits(tool, args, state.get(PROXY_FLOOR_PATTERNS_KEY))
+    if tool == "execute":
+        cmd = command(args)
+    else:
+        cmd = arg_value(args, "file_path", "path", "pattern", "command")
+    cmd = str(cmd or "")
+
+    # ③ neutral_as 旋钮：N→S 静默放行（零模型）；仅无地板命中时参与、先于断路器
+    if not hits:
+        tier, _label, structural = judge_command_full(
+            cmd,
+            state.get(PROXY_SAFE_RULES_KEY),
+            state.get(PROXY_DANGER_RULES_KEY),
+        )
+        knob = normalize_neutral_as(state.get(PROXY_NEUTRAL_AS_KEY))
+        if tier == TIER_N and apply_neutral_as(tier, structural, knob) == TIER_S:
+            rec = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "tool": tool,
+                "outcome": "allow",
+                "verdict": "",
+                "reasoning": "",
+                "confidence": "",
+                "risk_class": "",
+                "note": "neutral_as 旋钮（%s）N→S 静默放行" % knob,
+                "floor_hits": [],
+                "cmd": cmd[:80],
+                "fingerprint": sig[:12],
+                "thread_id": tid,
+                "task_id": task_id,
+                "cache_hit": False,
+                "ai_used": False,
+            }
+            _write_audit(cfg, rec)
+            bucket[sig] = rec
+            _record_last(state, rec)
+            return {
+                "outcome": "allow",
+                "record": rec,
+                "cache_hit": False,
+                "floor_hits": [],
+                "ai_used": False,
+            }
+
+    # ④ 断路器回落（G2：不写审计行；LAST 记录补 floor_hits/task_id 供呈现层）
+    if breaker_tripped(state, tid):
+        rec = _record_breaker_fallback(state, tool, tid, cmd=cmd)
+        rec["floor_hits"] = list(hits)
+        rec["task_id"] = task_id
+        _record_last(state, rec)
+        bucket[sig] = rec
+        return {
+            "outcome": "ask",
+            "record": rec,
+            "cache_hit": False,
+            "floor_hits": list(hits),
+            "ai_used": False,
+        }
+
+    # ⑤ AI 主判（live = 有模型 且 裁决层 enabled；禁用 _gate_active）
+    model = state.get(PROXY_REVIEW_MODEL_KEY)
+    ai_used = model is not None and bool(cfg.get("enabled"))
+    verdict: dict = {}
+    note = ""
+    if ai_used:
+        user_text = _last_role_text(request, _USER_ROLES, _CONTEXT_CAP)
+        requester = _pending_requester(subagent_pending_entry(state, tid))
+        _tier, script_text, _ok = _tier_context(state, tid, cfg)
+        prompt = _build_verdict_prompt(
+            cfg, tool, args, request, user_text, state.get("project_root"),
+            task_id=task_id, task_context=task_context,
+            requester=requester, script_text=script_text,
+        )
+        verdict, note = _decide_verdict(cfg, model, prompt)
+    vf = verdict_fields(verdict)
+    if hits:
+        outcome = "ask"  # 地板命中 = 唯一问人路径
+    else:
+        outcome = ai_verdict_outcome(verdict)  # {} → deny（D7 fail-closed）
+        if not verdict:
+            note = note or "LLM 裁决层不可用，fail-closed 拒绝"
+    if outcome == "deny" and not override_budget_left(state, tid):
+        outcome = "ask"
+        note = note + "覆盖上限（10 条）已达，回落人工审批"
+
+    # ⑥ 全量审计（G3：键只增不删）+ 断路器统计（仅真实裁决；回落/缓存路径不计）
+    rec = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "tool": tool,
+        "outcome": outcome,
+        "verdict": vf["verdict"],
+        "reasoning": vf["reasoning"],
+        "confidence": vf["confidence"],
+        "risk_class": vf["risk_class"],
+        "note": note,
+        "floor_hits": list(hits),
+        "cmd": cmd[:80],
+        "fingerprint": sig[:12],
+        "thread_id": tid,
+        "task_id": task_id,
+        "cache_hit": False,
+        "ai_used": ai_used,
+    }
+    if verdict:
+        _record_verdict_breaker(state, tid, "ask" if hits else outcome, cfg)
+    if (
+        hits
+        and vf["verdict"] in ("risky", "dangerous")
+        and override_budget_left(state, tid) > 0
+    ):
+        rec["override_eligible"] = True
+    _write_audit(cfg, rec)
+    bucket[sig] = rec
+    _record_last(state, rec)
+    return {
+        "outcome": outcome,
+        "record": rec,
+        "cache_hit": False,
+        "floor_hits": list(hits),
+        "ai_used": ai_used,
+    }
+
+
+def latest_thread_record(state: dict | None, thread_id: str) -> dict | None:
+    """#149 工单 03: 取指定 thread 最近一条 N 档流水线裁决记录（浅拷贝）。
+
+    读 state[_PIPELINE_DECISIONS_KEY][str(tid)]（sig -> record 桶）中 ts 最大
+    的记录。只用该键（不用 PROXY_REVIEW_LAST_KEY——后者按 tool 过滤、形状不同）。
+    只读零副作用：state 非 dict / 键缺失 / 桶非 dict / 桶内无有效 record → None；
+    ts 相同取字典序最后一条。调用方（scheduler._run_task / sched_autonomy）
+    用于把 AI 判定字段（verdict/reasoning/confidence/risk_class/outcome）落
+    runs.jsonl 与 reviews.jsonl 审计行。
+    """
+    if not isinstance(state, dict):
+        return None
+    buckets = state.get(_PIPELINE_DECISIONS_KEY)
+    if not isinstance(buckets, dict):
+        return None
+    bucket = buckets.get(str(thread_id or ""))
+    if not isinstance(bucket, dict):
+        return None
+    latest: dict | None = None
+    latest_ts = ""
+    for rec in bucket.values():
+        if not isinstance(rec, dict):
+            continue
+        ts = str(rec.get("ts") or "")
+        if latest is None or ts >= latest_ts:
+            latest, latest_ts = rec, ts
+    if latest is None:
+        return None
+    return dict(latest)
+
+
 def proxy_review_note(
     state: dict | None, tool: str, thread_id: str = "", override_hint: bool = False
 ) -> tuple[str | None, bool]:
@@ -689,7 +1039,25 @@ def proxy_review_note(
             note += "｜可一次性覆盖（本线程剩 %d 次）" % override_budget_left(state, str(thread_id or ""))
         return note, True
     if outcome == "ask":
-        return (str(rec.get("note") or "") or None), False
+        # #149 工单 02: 流水线 ask 记录携带 AI 注记（verdict 非空时拼接；
+        # legacy 记录无 verdict 键 → 行为不变）；override_eligible → 提供覆盖入口
+        note = str(rec.get("note") or "")
+        verdict = str(rec.get("verdict") or "")
+        if verdict:
+            note = (
+                (note + "｜" if note else "")
+                + "AI 主判: %s（confidence %s）%s"
+                % (
+                    verdict,
+                    str(rec.get("confidence") or "low"),
+                    str(rec.get("reasoning") or "")[:80],
+                )
+            )
+        if rec.get("override_eligible"):
+            note += "｜可一次性覆盖（本线程剩 %d 次）" % override_budget_left(
+                state, str(thread_id or ""))
+            return note, True
+        return note or None, False
     return None, False
 
 
@@ -707,6 +1075,8 @@ def _write_audit(cfg: dict, record: dict) -> None:
 
 __all__ = [
     "OVERRIDE_CAP",
+    "proxy_neutral_pipeline",
+    "latest_thread_record",
     "breaker_tripped",
     "clear_review_cache",
     "override_budget_left",

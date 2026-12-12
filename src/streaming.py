@@ -306,7 +306,8 @@ def collect_interrupt_decisions(  # noqa: C901
                     from src.proxy_reviewer import record_override, review_last_record
 
                     rec = review_last_record(permission_state, inv.name, thread_id)
-                    if rec and rec.get("outcome") == "deny":
+                    # #149 工单 02：地板放行（override_eligible）越过 AI risky/dangerous 也记一次覆盖预算
+                    if rec and (rec.get("outcome") == "deny" or rec.get("override_eligible")):
                         record_override(permission_state, thread_id)
             elif decision == "reject":
                 _emit("approval_rejected", inv.name)

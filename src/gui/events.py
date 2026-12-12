@@ -54,4 +54,7 @@ class UiBridge(QObject):
     # 侧边会话开侧 worker 完成（#118：成功/拒绝/异常 finally 均发；载荷 = 请求源 tid）→ 主线程
     # 清「开侧边会话（后台处理中…）」占位（精确串匹配才清）
     side_open_finished = Signal(str)
+    # 定时任务面板历史列刷新（工单 05）：立即运行 on_done（worker 线程）→ queued →
+    # 面板 _refresh（UI 线程）；载荷空，面板自行重读 runs.jsonl
+    refresh_scheduler = Signal()
 

@@ -9,7 +9,7 @@
 - 审计行 schema（D3：固定 12 键顺序、cmd 80 / reasoning 200 截断惯例）；
 - judge_command_full vs judge_command 对拍（structural 标志语义）；
 - permissions state 集成（新键 setdefault/inject；红线：工单 01 在 N 档
-  缺省下零行为变更，N 仍落 ask——N 分支接流水线是工单 02）。
+  工单 02 起 N 分支接裁决流水线：无模型时 fail-closed deny，绝不 auto-allow）。
 
 纪律：纯内存、零 I/O、不用 tmp_path/tempfile（本机 tmp 目录中毒）。
 """
@@ -440,7 +440,7 @@ class TestJudgeFullParity:
 
 
 # ---------------------------------------------------------------------------
-# permissions state 集成 + 零行为变更红线
+# permissions state 集成 + 工单 02 N 档流水线 fail-closed 语义
 # ---------------------------------------------------------------------------
 
 
@@ -499,12 +499,12 @@ class TestPermissionsIntegration:
         assert state[PROXY_FLOOR_PATTERNS_KEY] == ("a *",)
         assert state[PROXY_NEUTRAL_AS_KEY] == "s"
 
-    def test_redline_n_stays_ask(self):
-        """红线：工单 01 零行为变更——proxy 开时 N 档仍落 ask（N 分支接流水线
-        是工单 02），S/D 行为不变。"""
+    def test_redline_n_fail_closed_without_model(self):
+        """工单 02 后 N 档接裁决流水线：无模型（LLM 不可用）fail-closed deny
+        （D7 绝不 auto-allow），S/D 行为不变。"""
         _io, state = build_permission_interrupts({})
         state["thread_id"] = "tr"
         proxy_on(state, "tr")
-        assert _action_for_args(state, "execute", {"command": "someunknowncmd"}) == "ask"
+        assert _action_for_args(state, "execute", {"command": "someunknowncmd"}) == "deny"
         assert _action_for_args(state, "execute", {"command": "git status"}) == "allow"
         assert _action_for_args(state, "execute", {"command": "rm -rf /"}) == "deny"
