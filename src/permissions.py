@@ -89,6 +89,14 @@ PROXY_CLASSIFY_KEY = "proxy_classify"
 # state at startup; the T3->allow single-knob gate reads
 # state[PROXY_HARD_SANDBOX_KEY][active]).
 PROXY_HARD_SANDBOX_KEY = "proxy_hard_sandbox"
+# #149 工单 01: 代理决策核心（地板清单 + neutral_as 旋钮）state 透传键。
+# 工单 01 只定义键 + 注入，零行为变更；工单 02 接 N 分支
+#（地板命中 -> ask 携带 AI verdict / AI 主判 -> allow/deny fail-closed），
+# 工单 03 调度侧消费。
+# state[PROXY_FLOOR_PATTERNS_KEY] = tuple[str, ...] 地板 pattern（缺省 = 5 种子族）；
+# state[PROXY_NEUTRAL_AS_KEY] = "n" | "s" | "s-no-structural"（缺省 n = 现状）。
+PROXY_FLOOR_PATTERNS_KEY = "proxy_floor_patterns"
+PROXY_NEUTRAL_AS_KEY = "proxy_neutral_as"
 
 # /side 侧边会话（side-chat，2026-11-16）：线程级 side 标记。
 # state["side_threads"] = 当前所有 side thread_id 集合；
@@ -675,6 +683,8 @@ def build_permission_interrupts(
     proxy_safe_rules: object = None,
     proxy_danger_rules: object = None,
     proxy_tiers: object = None,
+    proxy_floor_patterns: object = None,
+    proxy_neutral_as: object = None,
 ) -> tuple[dict, dict]:
     """把 javis.json 的 permissions 配置转成 deepagents 的 interrupt_on。
 
@@ -687,6 +697,7 @@ def build_permission_interrupts(
     注入 state 的 PROXY_REVIEW_KEY / PROXY_REVIEW_MODEL_KEY，供 #19 裁决 middleware 消费。
     """
     from src.permission_hooks import parse_permission_hooks
+    from src.proxy_decide import normalize_floor_patterns, normalize_neutral_as
 
     permissions = permissions or {}
     default = permissions.get("*", "ask")
@@ -715,6 +726,8 @@ def build_permission_interrupts(
         PROXY_TIERS_KEY: proxy_tiers if isinstance(proxy_tiers, dict) else {},
         PROXY_CLASSIFY_KEY: {},
         PROXY_HARD_SANDBOX_KEY: {},
+        PROXY_FLOOR_PATTERNS_KEY: normalize_floor_patterns(proxy_floor_patterns),
+        PROXY_NEUTRAL_AS_KEY: normalize_neutral_as(proxy_neutral_as),
         PROXY_LEDGER_KEY: {},
         PROXY_TURN_COUNT_KEY: {},
     }
@@ -723,6 +736,7 @@ def build_permission_interrupts(
 
 def build_permission_interrupts_from_state(state: dict) -> dict:
     """从已构造的 state 重建 interrupt_on（供外部复用同一 state 引用时使用）。"""
+    from src.proxy_decide import DEFAULT_FLOOR_PATTERNS, normalize_neutral_as
     state.setdefault(YOLO_THREADS_KEY, set())
     state.setdefault(PROXY_THREADS_KEY, set())
     state.setdefault(SIDE_THREADS_KEY, set())
@@ -742,6 +756,8 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(PROXY_CLASSIFY_KEY, {})
     state.setdefault(PROXY_HARD_SANDBOX_KEY, {})
     state.setdefault(PROXY_TURN_COUNT_KEY, {})
+    state.setdefault(PROXY_FLOOR_PATTERNS_KEY, DEFAULT_FLOOR_PATTERNS)
+    state.setdefault(PROXY_NEUTRAL_AS_KEY, "n")
     return _build_interrupt_on(state)
 
 
@@ -778,6 +794,8 @@ def build_permission_interrupts_extended(
     proxy_safe_rules: object = None,
     proxy_danger_rules: object = None,
     proxy_tiers: object = None,
+    proxy_floor_patterns: object = None,
+    proxy_neutral_as: object = None,
 ) -> tuple[dict, dict]:
     """ticket 05: extend gated rules to profile-scoped tools (fail-closed ask).
 
@@ -793,6 +811,8 @@ def build_permission_interrupts_extended(
         proxy_safe_rules=proxy_safe_rules,
         proxy_danger_rules=proxy_danger_rules,
         proxy_tiers=proxy_tiers,
+        proxy_floor_patterns=proxy_floor_patterns,
+        proxy_neutral_as=proxy_neutral_as,
     )
     extra = tuple(dict.fromkeys(extra_tools))
     pool = permissions or {}
@@ -857,6 +877,24 @@ def inject_proxy_tiers(state: dict | None, tiers: object = None) -> None:
         return
     state[PROXY_TIERS_KEY] = tiers if isinstance(tiers, dict) else {}
     state.setdefault(PROXY_CLASSIFY_KEY, {})
+
+
+def inject_proxy_decide(
+    state: dict | None,
+    floor_patterns: object = None,
+    neutral_as: object = None,
+) -> None:
+    """#149 工单 01: 注入代理决策核心键（地板清单 + neutral_as 旋钮，零行为变更）。
+
+    floor_patterns None -> 5 种子族默认；两键均经 normalize_* 归一后覆写，
+    缺键回填由 build_permission_interrupts_from_state 的 setdefault 兜底。
+    """
+    if state is None:
+        return
+    from src.proxy_decide import normalize_floor_patterns, normalize_neutral_as
+
+    state[PROXY_FLOOR_PATTERNS_KEY] = normalize_floor_patterns(floor_patterns)
+    state[PROXY_NEUTRAL_AS_KEY] = normalize_neutral_as(neutral_as)
 
 
 def hard_sandbox_active(state: dict) -> bool:
