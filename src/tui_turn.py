@@ -83,8 +83,10 @@ class TurnPresenter:
         rec = review_last_record(self.app.permission_state, name, self.thread_id or "")
         if not rec or rec.get("outcome") != "allow":
             return None
-        rationale = str(rec.get("rationale") or "")[:60]
-        return f"\n{'  ' * depth}[yellow]⚡ proxy-review 放行 {escape(rationale)}[/yellow]".rstrip()
+        v = str(rec.get("verdict") or "")
+        detail = f"{v}：{rec.get('reasoning')}" if v else str(rec.get("rationale") or rec.get("note") or "")
+        detail = str(detail)[:60]
+        return f"\n{'  ' * depth}[yellow]⚡ proxy-review 放行 {escape(detail)}[/yellow]".rstrip()
 
     def _proxy_s_marker(self, name: str, depth: int, err: bool) -> str | None:
         # #52/#54: S 档静默放行显示 ⚡ 代批放行标记（FIFO 消费本 thread 的 S 事件账本首条）；
