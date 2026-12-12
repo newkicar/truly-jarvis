@@ -12,6 +12,9 @@ save_path 前缀约定：
 改 schedules/*.json 后可用 CLI 的 /reload-schedules 重载（无需重启）。
 """
 import json
+import os
+import re
+import shutil
 import sys
 import time
 import traceback
@@ -25,6 +28,7 @@ from apscheduler.triggers.cron import CronTrigger
 from src import commands, inbox_snapshots, proxy_reviewer, sched_autonomy
 from src.commands import project_root
 from src.config import Config
+from src.proxy_decide import AUTONOMY_CHOICES
 
 
 class ScheduleConfigError(ValueError):
@@ -95,6 +99,130 @@ def validate_schedule_save_path(save_path: str) -> None:
         )
 
 
+_ID_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
+
+
+def validate_task_data(
+    data: dict,
+    schedules_dir=None,
+    ignore_file: str | None = None,
+) -> None:
+    """工单 04：任务 JSON 全字段校验（面板编辑器保存共用；坏 cron / 坏 JSON 拦截）。
+
+    检查 id / task / cron / save_path / enabled 与 D4 字段（autonomy /
+    full_autonomy / goal / goal_max_turns / catch_up / at）；给了 schedules_dir
+    再查兄弟文件防同名撞车（正在编辑的文件经 ignore_file 跳过）。未知键不拦
+    （数据保真），违规抛带明确中文报错的 ScheduleConfigError。
+    """
+    if not isinstance(data, dict):
+        raise ScheduleConfigError("任务配置必须是 JSON 对象")
+    task_id = data.get("id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ScheduleConfigError("id 必须是非空字符串")
+    task_id = task_id.strip()
+    if not _ID_FILENAME_RE.match(task_id):
+        raise ScheduleConfigError(
+            f"id {task_id!r} 含非法字符（只允许字母/数字/_.-，不允许空格与 /）"
+        )
+    if ".example." in task_id.lower():
+        raise ScheduleConfigError(f"id {task_id!r} 不能含 .example.（示例模板命名空间）")
+    task_body = data.get("task")
+    if not isinstance(task_body, str) or not task_body.strip():
+        raise ScheduleConfigError("task（任务内容）不能为空")
+    cron = data.get("cron")
+    if not isinstance(cron, str) or not cron.strip():
+        raise ScheduleConfigError("cron 必须是非空字符串")
+    try:
+        CronTrigger.from_crontab(cron.strip())
+    except (ValueError, TypeError) as exc:
+        raise ScheduleConfigError(f"cron 表达式无效: {cron!r}（{exc}）") from exc
+    save_path = data.get("save_path", "vault:Inbox/")
+    if not isinstance(save_path, str):
+        raise ScheduleConfigError("save_path 必须是字符串")
+    validate_schedule_save_path(save_path)
+    if not isinstance(data.get("enabled", True), bool):
+        raise ScheduleConfigError("enabled 必须是布尔值")
+    for key in ("requirements", "goal"):
+        v = data.get(key)
+        if v is not None and not isinstance(v, str):
+            raise ScheduleConfigError(f"{key} 必须是字符串")
+    autonomy = data.get("autonomy")
+    if autonomy is not None:
+        if not isinstance(autonomy, str) or autonomy not in AUTONOMY_CHOICES:
+            raise ScheduleConfigError(
+                f"autonomy 必须是 {list(AUTONOMY_CHOICES)} 之一，当前为 {autonomy!r}"
+            )
+    for key in ("full_autonomy", "catch_up"):
+        v = data.get(key)
+        if v is not None and not isinstance(v, bool):
+            raise ScheduleConfigError(f"{key} 必须是布尔值")
+    gmax = data.get("goal_max_turns")
+    if gmax is not None:
+        if isinstance(gmax, bool) or not isinstance(gmax, int) or gmax < 1:
+            raise ScheduleConfigError("goal_max_turns 必须是 >= 1 的整数")
+    at = data.get("at")
+    if at is not None:
+        if not isinstance(at, str) or not at.strip():
+            raise ScheduleConfigError("at 必须是非空 ISO 8601 时间字符串（或省略）")
+        try:
+            datetime.fromisoformat(at.strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ScheduleConfigError(f"at 不是合法 ISO 8601 时间: {at!r}") from exc
+    if schedules_dir is not None:
+        target = Path(schedules_dir) / f"{task_id}.json"
+        ignore_stem = Path(ignore_file).stem if ignore_file else None
+        if target.exists() and ignore_stem != task_id:
+            raise ScheduleConfigError(f"任务同名已存在: {target.name}（换个 id 或直接编辑既有任务）")
+
+
+def atomic_write_task(path, data: dict) -> Path:
+    """工单 04：原子写任务文件（临时文件 → rename；旧版留 .bak；中途异常无半截文件）。
+
+    先序列化（json.dumps 早失败）再落盘；tmp 名 `.<name>.tmp` 不匹配面板与
+    loader 的 `*.json` glob；失败时 finally 清掉 tmp，目标文件保持不变。
+    """
+    path = Path(path)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        if path.exists():
+            shutil.copy2(path, path.with_name(path.name + ".bak"))
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def delete_task_file(path) -> Path:
+    """工单 04：原子删除任务文件 = 改名留 .bak（可恢复；旧 .bak 被覆盖）。"""
+    path = Path(path)
+    if not path.exists():
+        raise ScheduleConfigError(f"任务文件不存在: {path.name}")
+    bak = path.with_name(path.name + ".bak")
+    path.replace(bak)
+    return bak
+
+
+def restore_task_bak(path) -> Path:
+    """工单 04：从 .bak 恢复任务文件（无 .bak 报错；恢复后 .bak 消失）。"""
+    path = Path(path)
+    bak = path.with_name(path.name + ".bak")
+    if not bak.exists():
+        raise ScheduleConfigError(f"没有可恢复的备份: {bak.name}")
+    bak.replace(path)
+    return path
+
+
+def set_task_enabled(path, enabled: bool) -> None:
+    """写回 enabled 键（保留文件其余内容；工单 04 起走原子写 + .bak）。"""
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ScheduleConfigError(f"{p.name}: 任务配置必须是 JSON 对象")
+    data["enabled"] = bool(enabled)
+    atomic_write_task(p, data)
 def resolve_save_path(config: Config, save_path: str) -> Path:
     """把 save_path 前缀解析为绝对路径。"""
     validate_schedule_save_path(save_path)
