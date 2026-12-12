@@ -89,6 +89,7 @@ def test_run_task_now_success_same_audit_path(monkeypatch):
 def test_run_task_now_failure_audited_and_swallowed(monkeypatch):
     base = _new_base()
     cfg = make_fake_config(base)
+    monkeypatch.setattr(scheduler, "RUN_RETRY_DELAY_S", 0)  # 工单 06：失败重试不睡眠
     monkeypatch.setattr(scheduler, "project_root", lambda: base / "pr")
     task = {"id": "now2", "task": "即时任务", "save_path": "vault:Inbox/"}
     done: list = []

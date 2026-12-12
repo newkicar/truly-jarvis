@@ -162,8 +162,9 @@ def test_reload_schedules_replaces_cron(tmp_path):
     assert "a" in msg
 
 
-def test_run_task_error_writes_error_marker(tmp_path):
+def test_run_task_error_writes_error_marker(tmp_path, monkeypatch):
     cfg = make_fake_config(tmp_path)
+    monkeypatch.setattr(scheduler, "RUN_RETRY_DELAY_S", 0)  # 工单 06：失败重试不睡眠
 
     class BoomAgent:
         def invoke(self, input, config=None):
@@ -296,8 +297,9 @@ def test_run_task_success_calls_on_done(tmp_path):
     assert len(md) == 1 and detail == str(md[0])
 
 
-def test_run_task_failure_calls_on_done_then_raises(tmp_path):
+def test_run_task_failure_calls_on_done_then_raises(tmp_path, monkeypatch):
     cfg = make_fake_config(tmp_path)
+    monkeypatch.setattr(scheduler, "RUN_RETRY_DELAY_S", 0)  # 工单 06：失败重试不睡眠
 
     class BoomAgent:
         def invoke(self, input, config=None):
@@ -318,8 +320,9 @@ def test_run_task_failure_calls_on_done_then_raises(tmp_path):
     assert len(err_files) == 1 and detail == str(err_files[0])
 
 
-def test_run_task_on_done_exception_swallowed(tmp_path):
+def test_run_task_on_done_exception_swallowed(tmp_path, monkeypatch):
     cfg = make_fake_config(tmp_path)
+    monkeypatch.setattr(scheduler, "RUN_RETRY_DELAY_S", 0)  # 工单 06：失败重试不睡眠
 
     class FakeAgent:
         def invoke(self, input, config=None):
