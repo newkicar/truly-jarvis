@@ -224,6 +224,79 @@ def read_runs(
     return [r for r in rows if str(r.get("task_id") or "") == want]
 
 
+
+# ---------- 运行历史投影（工单 05 面板历史列） ----------
+
+
+def _history_ts_label(ts: str) -> str:
+    """runs 行 ts（UTC ISO）→ 紧凑显示 "YYYY-MM-DD HH:MM:SS"（截微秒/T→空格）。"""
+    return str(ts or "")[:19].replace("T", " ")
+
+
+def task_run_history(schedules_dir: Path, task_id: str, limit: int = 3) -> dict:
+    """该任务最近 N 次运行（runs.jsonl 投影，三态可区分，面板历史列数据源）。
+
+    - state "missing"：runs.jsonl 不存在（从未执行过）；
+    - state "empty"：文件存在但该任务无任何行；
+    - state "data"：rows = 该任务最近 limit 行（升序；0/None = 全部）。
+    AI 判定字段（verdict/confidence/risk_class/reasoning）来自行本身，缺失 = ""。
+    """
+    sched = Path(schedules_dir)
+    if not _runs_path(sched).is_file():
+        return {"state": "missing", "rows": []}
+    rows = read_runs(sched, task_id)
+    if not rows:
+        return {"state": "empty", "rows": []}
+    n = int(limit or 0)
+    rows = rows[-n:] if n > 0 else rows
+    return {"state": "data", "rows": rows}
+
+
+def format_run_history_line(schedules_dir: Path, task_id: str, limit: int = 3) -> str:
+    """面板行历史摘要（dim 小字）：三态固定文案或 "最近 N 次: 状态链（最新 ts）+ AI 判定"。"""
+    hist = task_run_history(schedules_dir, task_id, limit=limit)
+    state = hist["state"]
+    if state == "missing":
+        return "无运行历史"
+    if state == "empty":
+        return "该任务尚未运行"
+    rows = hist["rows"]
+    chain = " → ".join(str(r.get("status") or "?") for r in rows)
+    text = f"最近 {len(rows)} 次: {chain}（最新 {_history_ts_label(str(rows[-1].get('ts') or ''))}Z）"
+    verdict = str(rows[-1].get("verdict") or "")
+    if verdict:
+        text += f" | AI 判定 {verdict}"
+    return text
+
+
+def format_run_history_tooltip(schedules_dir: Path, task_id: str, limit: int | None = None) -> str:
+    """全量历史 tooltip（新→旧）：每行 "tsZ [status] | AI 判定（…） | 错误: …"；三态固定文案。
+
+    长字段截断防 tooltip 膨胀（reasoning 80 / error 120 字）。
+    """
+    hist = task_run_history(schedules_dir, task_id, limit=limit)
+    state = hist["state"]
+    if state == "missing":
+        return "该任务尚无运行历史（未产生 runs.jsonl）"
+    if state == "empty":
+        return "该任务尚未运行"
+    lines = []
+    for r in reversed(hist["rows"]):
+        ts_label = _history_ts_label(str(r.get("ts") or ""))
+        status = str(r.get("status") or "?")
+        line = f"{ts_label}Z [{status}]"
+        verdict = str(r.get("verdict") or "")
+        if verdict:
+            conf = str(r.get("confidence") or "")
+            risk = str(r.get("risk_class") or "")
+            reasoning = str(r.get("reasoning") or "")[:80]
+            extra = f"，{reasoning}" if reasoning else ""
+            line += f" | AI 判定 {verdict}（置信度 {conf or '-'}，风险 {risk or '-'}）{extra}"
+        error = str(r.get("error") or "")
+        if error:
+            line += f" | 错误: {error[:120]}"
+        lines.append(line)
+    return "\n".join(lines)
 # ---------- reviews.jsonl（proxy+review 档：每条流水线裁决一行） ----------
 
 
@@ -307,6 +380,8 @@ __all__ = [
     "RUN_STATUSES",
     "REVIEW_KEYS",
     "ai_fields_from",
+    "format_run_history_line",
+    "format_run_history_tooltip",
     "make_review_record",
     "make_run_record",
     "append_review",
@@ -320,4 +395,5 @@ __all__ = [
     "read_reviews",
     "read_runs",
     "restore_task",
+    "task_run_history",
 ]
