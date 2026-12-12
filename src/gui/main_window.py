@@ -65,7 +65,7 @@ _MCP_PROBE_TTL = 30.0          # 新鲜缓存秒数：TTL 内重开菜单零 I/O
 _MCP_PROBE_TIMEOUT = 5.0      # 单 server 探测超时（秒）
 _MCP_STATUS_COLORS = {"ok": "#2ea043", "error": "#d1242f", "timeout": "#d1242f",
                       "disabled": "#8b949e"}
-_MCP_NOT_INJECTED_COLOR = "#d29922"  # ○ 已配置、未加载进 agent（未带 --mcp 启动）
+_MCP_NOT_INJECTED_COLOR = "#d29922"  # ○ 已配置、未加载进 agent（#160 起：mcp_enabled=false 配置关闭态）
 _MCP_PENDING_COLOR = "#8b949e"       # 探测中…
 
 
@@ -857,7 +857,12 @@ class MainWindow(QMainWindow):
             return
         injected = bool(getattr(rt, "mcp_injected", False))
         if not injected:
-            act = menu.addAction("未启用 --mcp：探测仅验证连通性，工具对 agent 不可见")
+            # #160: 区分「配置关闭（mcp_enabled=false）」与「未注入（其他原因）」两态文案
+            if getattr(rt.config, "mcp_enabled", True) is False:
+                hint = "配置关闭（mcp_enabled=false）：探测仅验证连通性，工具对 agent 不可见"
+            else:
+                hint = "MCP 未启用：探测仅验证连通性，工具对 agent 不可见"
+            act = menu.addAction(hint)
             act.setEnabled(False)
         results = self._mcp_probe_cache or {}
         for name, raw in servers.items():
