@@ -1112,16 +1112,16 @@ def test_proxy_gate_danger_denied_by_default():
     assert state[PROXY_CLASSIFY_KEY] == {}
 
 
-def test_proxy_gate_t1_stays_ask_and_caches():
+def test_proxy_gate_t1_fail_closed_without_model_and_caches():
     # Default tiers (empty table): only "deny" policy is honored at the
-    # gate, so T1 dev-loop stays ask; the classify result is cached for
+    # gate; the N pipeline (no model here) fail-closes to deny (tix02); the classify result is cached for
     # the ledger (P2 evidence, P3 adds the evidence key for the
     # reviewer's script_aware read).
     state = _proxy_state()
     with _thread_local_tid(None):
         assert _action_for_args(
             state, "execute", {"command": "pytest"}
-        ) == "ask"
+        ) == "deny"
     from src.permissions import PROXY_CLASSIFY_KEY
     assert state[PROXY_CLASSIFY_KEY]["pt"] == {
         "tier": "T1",
@@ -1144,14 +1144,14 @@ def test_proxy_gate_t3_deny_policy_denied():
     }
 
 
-def test_proxy_gate_t1_allow_not_honored_yet():
+def test_proxy_gate_t1_allow_policy_not_honored_fail_closed():
     # P4b-gate: tier "allow" is deliberately not honored at the gate;
-    # such commands fall back to the ask interrupt.
+    # such commands fall into the N pipeline: no model -> fail-closed deny (tix02).
     state = _proxy_state({"T1": "allow"})
     with _thread_local_tid(None):
         assert _action_for_args(
             state, "execute", {"command": "pytest"}
-        ) == "ask"
+        ) == "deny"
 
 
 def test_proxy_gate_t4_preempts_policy():
@@ -1163,12 +1163,14 @@ def test_proxy_gate_t4_preempts_policy():
         ) == "deny"
 
 
-def test_proxy_gate_fail_closed_stays_ask_no_cache():
+def test_proxy_gate_fail_closed_no_cache():
+    # Unclassifiable command (unclosed quote): no classify cache is written
+    # and the N pipeline fail-closes to deny without a model (tix02).
     state = _proxy_state()
     with _thread_local_tid(None):
         assert _action_for_args(
             state, "execute", {"command": 'echo "unclosed'}
-        ) == "ask"
+        ) == "deny"
     from src.permissions import PROXY_CLASSIFY_KEY
     assert "pt" not in state[PROXY_CLASSIFY_KEY]
 

@@ -493,14 +493,18 @@ def proxy_ledger_entries(state: dict, tid: str) -> list[dict]:
 
 
 def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
-    """替我审批三档判定（Issue #52/#54）：仅当 action 解析为 ask + 工具为
-    execute + 当前 thread proxy_active 时生效。
+    """替我审批三档判定（Issue #52/#54）+ N 档判定流水线（#149 工单 02）：仅当
+    action 解析为 ask + 工具为 execute + 当前 thread proxy_active 时生效。
 
     S 静默放行（⚡ S 事件与查账账本由 block 层单一 choke point 落账，#55）；
     D 自动拦截（返回 "deny"，deny 中间件层附 ⛔ 代批拦截引导回模型换方案）；
-    N 返回 None（落回 ask 中断，审批卡标 [代批]）。
-    不变量：文件工具（write_file/edit_file/delete）不纳入判定、仍 ask；
-    deny 已在规则解析阶段定案、绝不被覆盖；yolo 短路（_action_for_args 顶）优先。
+    N 入判定流水线 proxy_neutral_pipeline：缓存 → 地板（唯一问人 HITL）→
+    neutral_as 旋钮（N→S 静默放行，零模型）→ 断路器回落（ask）→ AI 主判
+    （safe→allow / risky·dangerous·{}→deny，覆盖预算耗尽 deny→ask）。
+    不变量：文件工具（write_file/edit_file/delete）不入流水线、零模型仍 ask；
+    deny 已在规则解析阶段定案、绝不被覆盖；yolo 短路（_action_for_args 顶）优先；
+    S/D/exec_tiers/P4b 语义不变。顶部门控三条件保证 /proxy off 时本路径
+    字节不变、流水线永不跑。
     """
     if action != "ask" or tool != "execute" or not proxy_active(
         state, _current_turn_tid(state)
@@ -548,7 +552,21 @@ def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
     # key) = zero behavior change (AC#3).
     if policy == "allow" and hard_sandbox_active(state):
         return "allow"
-    return None
+    # #149 工单 02: N 档判定流水线（地板 HITL / neutral_as 旋钮 / AI 主判；
+    # 顶部门控三条件保证 /proxy off 时本路径字节不变、流水线永不跑）。
+    # 门控扩展：L1 裁决层 enabled=False（一期语义「裁决层整体关闭」）→
+    # N 流水线整体不跑、回落基础 ask（零模型 / 零审计 / LAST {}）；
+    # enabled 缺省 True → 流水线生效（fail-closed 等语义不变）。
+    if not bool((state.get(PROXY_REVIEW_KEY) or {}).get("enabled", True)):
+        return None
+    from src.proxy_reviewer import proxy_neutral_pipeline  # 惰性 import 防循环
+
+    res = proxy_neutral_pipeline(state, {"command": value}, tool=tool)
+    if res["outcome"] == "allow":
+        return "allow"
+    if res["outcome"] == "deny":
+        return "deny"
+    return None  # ask = 地板 HITL / 断路器回落；弹窗经 LAST 记录携带 AI 注记
 
 
 def _current_turn_tid(state: dict) -> str:
@@ -639,20 +657,16 @@ def _build_when(state: dict, tool: str, rule: object):
     只有 action=="ask" 才中断（返回 True）；allow/deny 不中断（deny 由
     PermissionDenyMiddleware 在工具层拦截）。
 
-    #19: 基础动作解析为 ask 时，先过 proxy.review 裁决层（惰性 import 防
-    循环依赖）：当前线程「替我审批」+ 裁决层 enabled + 有模型，且裁决
-    allow → when 返回 False（自动放行，不中断）；裁决层 inert / 裁决
-    失败 / 裁决 ask → 返回 True 维持原审批（fail-closed）。YOLO 短路 / 地板 /
-    显式 deny / 只读启发式均在 ask 之前定案，!= "ask" 短路保证这些
+    #149 工单 02: N 档定案于 _proxy_action 内流水线（execute N + proxy 线程：
+    地板 / neutral_as 旋钮 / AI 主判，allow/deny 直接定案）；谓词返回 True
+    （ask）= 地板 HITL / 断路器回落 / 覆盖上限，弹窗经 LAST 记录携带 AI
+    注记。文件工具零模型（流水线不跑）；YOLO 短路 / 地板 / 显式 deny /
+    只读启发式均在 ask 之前定案，!= "ask" 短路保证这些
     路径正交（零模型调用）。
     """
     def when(request) -> bool:
         args = _extract_args_from_request(request)
-        if _action_for_args(state, tool, args) != "ask":
-            return False
-        from src.proxy_reviewer import proxy_review_upgrade  # 惰性 import 防循环
-
-        return not proxy_review_upgrade(state, tool, args, request)
+        return _action_for_args(state, tool, args) == "ask"
     return when
 
 
@@ -1005,6 +1019,52 @@ def _proxy_danger_prefix(state: dict, tool: str, args: object) -> str:
     )
 
 
+def _proxy_neutral_prefix(state: dict, tool: str, args: object) -> str:
+    """#149 工单 02: N 档流水线代批拦截（AI 主判 deny）时给模型的回执加
+    「⛔ 代批拦截」引导前缀；其余场景返回空串。
+
+    镜像 _proxy_danger_prefix：仅当 tool == "execute" + 当前 thread 处于
+    proxy + 基础动作 ask + 命令档 N + LAST 记录为流水线 deny 且 cmd 字段与
+    当次命令前 80 字精确匹配（防跨命令误挂；legacy 记录无 cmd 键 → 失配
+    不挂）时返回；verdict 非空拼 AI 主判注记，否则回落 note（fail-closed
+    文案）。
+    """
+    if tool != "execute" or not proxy_active(state, _current_turn_tid(state)):
+        return ""
+    from src.proxy_policy import TIER_N, judge_command_full  # 惰性 import 防循环
+    from src.proxy_reviewer import review_last_record  # 惰性 import 防循环
+
+    args = args if isinstance(args, dict) else {}
+    value = command(args)
+    if _base_action(state, "execute", args, value) != "ask":
+        return ""
+    tier, _label, _structural = judge_command_full(
+        value,
+        state.get(PROXY_SAFE_RULES_KEY),
+        state.get(PROXY_DANGER_RULES_KEY),
+    )
+    if tier != TIER_N:
+        return ""
+    tid = _current_turn_tid(state)
+    rec = review_last_record(state, "execute", tid)
+    if not rec or rec.get("outcome") != "deny":
+        return ""
+    if str(rec.get("cmd") or "") != str(value)[:80]:
+        return ""  # 跨命令误挂防御（legacy 记录无 cmd 键 → 不挂前缀）
+    verdict = str(rec.get("verdict") or "")
+    if verdict:
+        return (
+            f"⛔ 代批拦截：AI 主判 {verdict}（confidence "
+            f"{rec.get('confidence') or 'low'}）："
+            f"{str(rec.get('reasoning') or '')[:120]}。/proxy 模式自动拒绝，"
+            "不弹窗，请更换方案。"
+        )
+    return (
+        f"⛔ 代批拦截：{rec.get('note') or 'LLM 裁决层不可用，fail-closed 拒绝'}。"
+        "/proxy 模式自动拒绝，不弹窗，请更换方案。"
+    )
+
+
 class PermissionDenyMiddleware(GuardMiddleware):
     """deny 规则拦截：命中 deny 的工具调用不执行，直接返回 permission-denied 错误。
 
@@ -1032,7 +1092,12 @@ class PermissionDenyMiddleware(GuardMiddleware):
             return None
         self._record_deny(view, tool)
         return self._deny_message(
-            view, tool, prefix=_proxy_danger_prefix(self.state, tool, view.args)
+            view,
+            tool,
+            prefix=(
+                _proxy_danger_prefix(self.state, tool, view.args)
+                or _proxy_neutral_prefix(self.state, tool, view.args)
+            ),
         )
 
     def _record_proxy_decision(self, view: ToolCallView, action: str) -> None:
