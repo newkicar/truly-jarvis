@@ -813,3 +813,63 @@ def test_load_config_pricing_non_dict_defaults_empty():
     finally:
         _restore_home(old)
         shutil.rmtree(base, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- #160: mcp_enabled 解析
+def test_load_config_mcp_enabled_true():
+    """#160: mcp_enabled=true 显式配置 → cfg.mcp_enabled is True。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"mcp_enabled": True})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.mcp_enabled is True
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_mcp_enabled_false():
+    """#160: mcp_enabled=false → GUI 双击 exe 不注入 MCP 工具（配置驱动关闭）。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"mcp_enabled": False})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.mcp_enabled is False
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_mcp_enabled_missing_defaults_true():
+    """#160: 键缺省 → True（配了 servers 即生效；GLOBAL_DEFAULTS 同款缺省）。"""
+    from src.config import GLOBAL_DEFAULTS
+
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        assert GLOBAL_DEFAULTS["mcp_enabled"] is True
+        env = _write_min_env(base)
+        jf = _write_json(base, {})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.mcp_enabled is True
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_mcp_enabled_non_bool_falls_back_true():
+    """#160: 非布尔值（字符串）→ fail-soft 回落 True，不崩。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"mcp_enabled": "yes"})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.mcp_enabled is True
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
