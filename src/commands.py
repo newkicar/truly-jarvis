@@ -81,6 +81,10 @@ _HELP_COMMANDS = """\
   /diff [file]     对比工作区与最近 /snapshot 基线（无参=文件级变更清单，带文件=单文件 diff）
   /rollback <id>  按 checkpoint 回退项目文件到对应 git 提交（序号 / 短 id；GC 仅保留最近 50 个边界点）
   /reload-schedules  重载 schedules/*.json 定时任务配置（无需重启）
+  /schedule <自然语言>  自然语言建定时任务（预览 → /schedule-confirm 保存 / /schedule-cancel 取消）
+  /schedule-confirm  确认保存 /schedule 解析出的待确认定时任务
+  /schedule-cancel   取消 /schedule 解析出的待确认定时任务
+  /templates [名称]  列出/安装内置定时任务模板到 schedules/（热重载生效）
   /init        生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）
   /profiles [id] [--validate]  诊断 Agent Profile（列/校验/记忆/skill/权限）
   /usage          查看上下文占用与会话 token/成本
@@ -2486,6 +2490,11 @@ def init_project() -> str:
     return project_init.init_project_instructions(project_root())
 
 
+# 工单 10：/schedule 自然语言解析出的待确认任务（thread_id → 任务 JSON dict）。
+# /schedule-confirm 保存成功即弹出；保存失败放回 dict 供重试；/schedule-cancel 丢弃。
+_SCHED_NL_PENDING: dict[str, dict] = {}
+
+
 def dispatch_command(  # noqa: C901
     agent,
     thread_id: str,
@@ -2584,6 +2593,76 @@ def dispatch_command(  # noqa: C901
         from src.config import load_config
 
         return scheduler.reload_schedules(sched, agent, load_config()), None, None
+    if cmd == "/schedule":
+        nl_text = command[len("/schedule"):].strip()
+        if not nl_text:
+            return (
+                "用法: /schedule <自然语言描述>（如「每天 9 点提醒我写日报，存 Inbox」）；"
+                "解析出预览后 /schedule-confirm 保存、/schedule-cancel 取消"
+            ), None, None
+        from src import schedule_nl
+
+        try:
+            data = schedule_nl.parse_schedule_text(agent, nl_text)
+        except schedule_nl.ScheduleNLUnavailable as exc:
+            return f"无法解析自然语言（{exc}）；请改用 /templates 安装模板或手写 schedules/*.json", None, None
+        except schedule_nl.ScheduleNLInvalid as exc:
+            return f"解析结果不合法（{exc}）；未保存任何文件", None, None
+        _SCHED_NL_PENDING[thread_id] = data
+        return (
+            "解析出定时任务（预览）：\n"
+            + schedule_nl.preview_text(data)
+            + "\n\n确认保存：/schedule-confirm   取消：/schedule-cancel"
+        ), None, None
+    if cmd == "/schedule-confirm":
+        pending = _SCHED_NL_PENDING.pop(thread_id, None)
+        if pending is None:
+            return "没有待确认任务（先 /schedule 自然语言建任务）", None, None
+        from src import scheduler
+        from src.config import load_config
+
+        cfg = load_config()
+        target = Path(cfg.schedules_dir) / f"{str(pending.get('id') or 'untitled')}.json"
+        try:
+            scheduler.validate_task_data(pending, cfg.schedules_dir, ignore_file=target.name)
+            scheduler.atomic_write_task(target, pending)
+        except Exception as exc:
+            _SCHED_NL_PENDING[thread_id] = pending
+            return f"保存失败（预览保留，可再 /schedule-confirm）：{exc}", None, None
+        text = f"已保存 {target.name}"
+        if sched is not None:
+            try:
+                text = f"{text}\n{scheduler.reload_schedules(sched, agent, cfg)}"
+            except Exception as exc:
+                text = f"{text}；热重载失败（{exc}），重启后生效"
+        else:
+            text = f"{text}（调度器未启动，重启后生效）"
+        return text, None, None
+    if cmd == "/schedule-cancel":
+        pending = _SCHED_NL_PENDING.pop(thread_id, None)
+        if pending is None:
+            return "没有待取消的待确认任务", None, None
+        return f"已取消待确认任务（{pending.get('id')}），未保存任何文件", None, None
+    if cmd == "/templates":
+        from src import sched_templates, scheduler
+        from src.config import load_config
+
+        name_arg = parts[1] if len(parts) == 2 else ""
+        if not name_arg:
+            return sched_templates.templates_report(), None, None
+        try:
+            msg = sched_templates.install_template(name_arg, load_config().schedules_dir)
+        except sched_templates.TemplateNotFound:
+            return f"未知模板 {name_arg!r}。可用模板：\n" + sched_templates.templates_report(), None, None
+        text = msg
+        if sched is not None:
+            try:
+                text = f"{text}\n{scheduler.reload_schedules(sched, agent, load_config())}"
+            except Exception as exc:
+                text = f"{text}；热重载失败（{exc}），重启后生效"
+        else:
+            text = f"{text}（调度器未启动，重启后生效）"
+        return text, None, None
     if cmd == "/compact":
         guide = command[len("/compact"):].strip() or None
         return compact(agent, thread_id, guide), None, None

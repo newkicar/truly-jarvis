@@ -139,7 +139,7 @@ def build_runtime(
     runtime.task_done_hook = task_done_hook
     runtime.notifier_policy = notifier_policy
 
-    def _sched_done(task: dict, ok: bool, detail: str) -> None:
+    def _sched_done(task: dict, ok: bool, detail: str, status: str = "") -> None:
         """定时任务完成 → task_done_hook（通知路径异常吞掉，不影响调度器）。"""
         if task_done_hook is None:
             return
@@ -151,6 +151,7 @@ def build_runtime(
             thread_id=f"sched-{task.get('id', '?')}",
             ok=bool(ok),
             detail=str(detail or ""),
+            status=status or ("ok" if ok else "failed"),
         )
         try:
             task_done_hook(ev)

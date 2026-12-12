@@ -3,10 +3,13 @@
 从 schedules/*.json 读取任务配置（时间/任务/保存路径/要求），用 APScheduler
 注册定时触发；到点时调用主代理执行研究任务，把最终回答按 save_path 写文件。
 
-save_path 前缀约定：
-- `vault:`   → 相对 Obsidian vault 根（如 `vault:Inbox/`）
-- `workspace:` → 相对项目根
-- 其它      → 相对项目根
+save_path 前缀约定（工单 10，路径放开）：
+- `vault:`      → 相对 Obsidian vault 根；必须落在可写区（顶层 Inbox / Reports
+                   及其子路径，如 `vault:Inbox/`），`..` 逃逸拒绝
+- `workspace:`  → 相对项目根（如 `workspace:out/`）
+- 其它          → 相对项目根；绝对路径 / 盘符 / `..` 逃逸拒绝
+- 缺键          → 默认 `vault:Inbox`；显式空串 `""` 拒绝（fail-fast，想改默认请删键）
+- 未配置知识库（knowledge_base 留空）→ vault: 目标不可用，改用 workspace: 路径
 
 仅进程内调度，随 CLI 启动时挂载；不常驻。
 改 schedules/*.json 后可用 CLI 的 /reload-schedules 重载（无需重启）。
@@ -107,18 +110,50 @@ def load_schedules(schedules_dir: Path) -> list[dict]:
     return tasks
 
 
+def _reject_bad_relative(rel: str, raw: str, label: str) -> None:
+    """工单 10：拒绝逃逸目标根的相对路径（绝对 / 盘符 / 含 .. 段）。"""
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/"):
+        raise ScheduleConfigError(f"{label} 不接受绝对路径，当前为 {raw!r}")
+    if len(norm) >= 2 and norm[1] == ":":
+        raise ScheduleConfigError(f"{label} 不接受盘符路径，当前为 {raw!r}")
+    if ".." in norm.split("/"):
+        raise ScheduleConfigError(f"{label} 不能含 .. 逃逸，当前为 {raw!r}")
+
+
 def validate_schedule_save_path(save_path: str) -> None:
-    """定时任务 save_path 必须指向 Vault Inbox。"""
-    raw = (save_path or "vault:Inbox/").strip()
-    if not raw.startswith("vault:"):
+    """工单 10：save_path 三分支校验（vault 可写区 / workspace 相对 / 裸相对）。
+
+    - vault:  相对路径 + 必须落在 vault 可写区（顶层 Inbox / Reports 及子路径，
+              复用 vault_guard.is_writable_vault_path；.. 逃逸先拒）
+    - workspace: / 裸相对：拒绝绝对路径、盘符、.. 逃逸
+    - 空串拒绝（缺键时默认为 vault:Inbox；想改默认请删键而非写空串）
+    """
+    raw = (save_path or "").strip()
+    if not raw:
         raise ScheduleConfigError(
-            f"save_path 必须指向 Vault Inbox（如 vault:Inbox/），当前为 {raw!r}"
+            "save_path 不能为空（缺键时默认为 vault:Inbox；想改默认请删键而非写空串）"
         )
-    rel = raw[len("vault:") :].strip("/").replace("\\", "/")
-    if rel != "Inbox" and not rel.startswith("Inbox/"):
-        raise ScheduleConfigError(
-            f"save_path 必须落在 Inbox 内（vault:Inbox/），当前为 {raw!r}"
-        )
+    norm = raw.replace("\\", "/")
+    if norm.startswith("vault:"):
+        rel = norm[len("vault:") :].strip("/")
+        if ".." in rel.split("/"):
+            raise ScheduleConfigError(
+                f"save_path 不在 vault 可写区（vault 顶层 Inbox / Reports 及其子路径），"
+                f"当前为 {raw!r}"
+            )
+        from src.vault_guard import is_writable_vault_path
+
+        if not is_writable_vault_path(f"/vault/{rel}"):
+            raise ScheduleConfigError(
+                f"save_path 不在 vault 可写区（vault 顶层 Inbox / Reports 及其子路径），"
+                f"当前为 {raw!r}"
+            )
+        return
+    if norm.startswith("workspace:"):
+        _reject_bad_relative(norm[len("workspace:") :], raw, "workspace: 目标")
+        return
+    _reject_bad_relative(norm, raw, "save_path")
 
 
 _ID_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
@@ -245,20 +280,55 @@ def set_task_enabled(path, enabled: bool) -> None:
         raise ScheduleConfigError(f"{p.name}: 任务配置必须是 JSON 对象")
     data["enabled"] = bool(enabled)
     atomic_write_task(p, data)
+def _notify_on_done(on_done, task: dict, ok: bool, detail: str, status: str = "") -> None:
+    """工单 10：on_done 通知出口统一（三态 status = ok/failed/pending/skipped）。
+
+    3 参旧 receiver 自动降级（inspect 签名探测；探测异常按 3 参处理）；
+    on_done is None 最先短路；钩子调用异常整层吞掉，不影响任务结果。
+    """
+    if on_done is None:
+        return
+    import inspect
+
+    nargs = 3
+    try:
+        params = list(inspect.signature(on_done).parameters.values())
+        if any(
+            p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            for p in params
+        ):
+            nargs = 4
+        elif len(
+            [p for p in params if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD]
+        ) >= 4:
+            nargs = 4
+    except (TypeError, ValueError):
+        nargs = 3
+    try:
+        if nargs == 4:
+            on_done(task, ok, detail, status)
+        else:
+            on_done(task, ok, detail)
+    except Exception:  # 通知钩子失败不影响任务结果
+        pass
+
+
 def resolve_save_path(config: Config, save_path: str) -> Path:
-    """把 save_path 前缀解析为绝对路径。"""
-    validate_schedule_save_path(save_path)
-    save_path = (save_path or "vault:Inbox/").strip()
-    if save_path.startswith("vault:"):
+    """把 save_path 前缀解析为绝对路径（工单 10：vault 可写区 / workspace / 裸相对）。"""
+    raw = (save_path or "").strip() or "vault:Inbox"
+    validate_schedule_save_path(raw)
+    norm = raw.replace("\\", "/")
+    if norm.startswith("vault:"):
         if config.vault_path is None:
             raise ScheduleConfigError(
-                "save_path 指向 vault，但 javis.json 未配置知识库（knowledge_base）；"
+                "save_path 指向 vault，但 jarvis.json 未配置知识库（knowledge_base）；"
                 "请配置知识库或把 save_path 改为 workspace: 路径"
             )
-        return (config.vault_path / save_path[len("vault:"):]).resolve()
-    if save_path.startswith("workspace:"):
-        return (config.project_root / save_path[len("workspace:"):]).resolve()
-    return (config.project_root / save_path).resolve()
+        rel = norm[len("vault:") :].strip("/")
+        return (config.vault_path / rel).resolve()
+    if norm.startswith("workspace:"):
+        return (config.project_root / norm[len("workspace:") :]).resolve()
+    return (config.project_root / norm).resolve()
 
 
 def _proc_lock(task_id: str) -> threading.Lock:
@@ -376,11 +446,7 @@ def _idle_gated_run(agent, config: Config, task: dict, on_done=None):
     if not idle_gate_wait(sched_idle.interactive_busy, poll_s=IDLE_POLL_S, max_wait_s=IDLE_MAX_WAIT_S):
         detail = "交互会话一直忙碌，放弃本次触发（工单 06 空闲门控）"
         print(f"[定时任务 {task.get('id')}] {detail}", file=sys.stderr, flush=True)
-        if on_done is not None:
-            try:
-                on_done(task, False, detail)
-            except Exception:
-                pass
+        _notify_on_done(on_done, task, False, detail, "skipped")
         return
     _run_task(agent, config, task, on_done=on_done)
     if task.get("at"):
@@ -532,11 +598,7 @@ def run_catch_ups(agent, config: Config, on_done=None) -> int:
             if not idle_gate_wait(sched_idle.interactive_busy, poll_s=IDLE_POLL_S, max_wait_s=IDLE_MAX_WAIT_S):
                 detail = "交互会话一直忙碌，放弃本次 catch-up 补跑（工单 06）"
                 print(f"[定时任务 {task_id}] {detail}", file=sys.stderr, flush=True)
-                if on_done is not None:
-                    try:
-                        on_done(task, False, detail)
-                    except Exception:
-                        pass
+                _notify_on_done(on_done, task, False, detail, "skipped")
                 continue
             mark_catched(config.schedules_dir, task_id)
             try:
@@ -560,11 +622,7 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
     if not acquire_job_lock(sched_dir, task_id):
         detail = "已被其他进程/线程执行，跳过本次执行"
         print(f"[定时任务 {task_id}] {detail}（工单 06 跨进程锁）", file=sys.stderr, flush=True)
-        if on_done is not None:
-            try:
-                on_done(task, False, detail)
-            except Exception:
-                pass
+        _notify_on_done(on_done, task, False, detail, "skipped")
         return
     try:
         _run_task_body(agent, config, task, on_done=on_done)
@@ -614,11 +672,7 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                 goal_field=gplan.goal_field,
             ),
         )
-        if on_done is not None:
-            try:
-                on_done(task, False, gplan.notify_detail)
-            except Exception:  # 通知钩子失败不影响任务结果
-                pass
+        _notify_on_done(on_done, task, False, gplan.notify_detail, "skipped")
         return
     if gplan is not None and gplan.mode.startswith("skip-"):
         # blocked/paused/终态：本 tick 静默跳过（无 runs 行、无通知）
@@ -693,11 +747,7 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                             sched_autonomy.make_review_record(task_id, verdict_rec),
                         )
                     _cleanup_thread(agent, task_id)
-                    if on_done is not None:
-                        try:
-                            on_done(task, False, str(pending_file))
-                        except Exception:  # 通知钩子失败不影响任务结果
-                            pass
+                    _notify_on_done(on_done, task, False, str(pending_file), "pending")
                     return
                 raise HitlInterruptError(
                     f"任务 {task['id']} 触发了需人工审批的操作（{', '.join(names)}），"
@@ -737,26 +787,29 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                     goal_field=(gfin.field if gfin else ""),
                 ),
             )
-            if on_done is not None:
-                try:
-                    on_done(task, False, str(err_file))
-                except Exception:  # 通知钩子失败不影响任务异常传播
-                    pass
+            _notify_on_done(on_done, task, False, str(err_file), "failed")
             raise
 
     file_path = save_path / f"{task_id}-{stamp}.md"
     header = f"# {task_id} — {stamp}\n\n"
     thread_id = sched_tid
-    virtual_path = f"/vault/Inbox/{file_path.name}"
-    pre_exists, pre_content = inbox_snapshots.read_pre_state(config.vault_path, virtual_path)
-    inbox_snapshots.record_write(
-        project_root(),
-        thread_id=thread_id,
-        checkpoint_id=f"sched-{task_id}-{stamp}",
-        virtual_path=virtual_path,
-        pre_exists=pre_exists,
-        pre_content=pre_content,
-    )
+    # 工单 10：仅 vault 内目标写 inbox 快照（快照服务 /rollback；virtual_path 按
+    # 实际相对位置动态推导，顺修旧版 Inbox 硬编码一层错位）；workspace / 裸相对
+    # 目标 0 行快照，不污染 vault 回退语义。
+    vault_root = Path(config.vault_path).resolve() if config.vault_path else None
+    if vault_root is not None and file_path.is_relative_to(vault_root):
+        virtual_path = "/vault/" + file_path.relative_to(vault_root).as_posix()
+        pre_exists, pre_content = inbox_snapshots.read_pre_state(
+            config.vault_path, virtual_path
+        )
+        inbox_snapshots.record_write(
+            project_root(),
+            thread_id=thread_id,
+            checkpoint_id=f"sched-{task_id}-{stamp}",
+            virtual_path=virtual_path,
+            pre_exists=pre_exists,
+            pre_content=pre_content,
+        )
     file_path.write_text(header + body, encoding="utf-8")
 
     _cleanup_thread(agent, task_id)
@@ -790,15 +843,11 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
     ):
         sched_autonomy.record_downgrade(sched_dir, task_id, "断路器闭合（3 连拒 / 50 窗 10 拒）")
 
-    if on_done is not None:
-        try:
-            if gfin is not None and gfin.suppress_ok:
-                # 工单 07 G3：blocked / 预算终态不算正常成功，改发降级通知
-                on_done(task, False, gfin.detail)
-            else:
-                on_done(task, True, str(file_path))
-        except Exception:  # 通知钩子失败不影响任务结果
-            pass
+    if gfin is not None and gfin.suppress_ok:
+        # 工单 07 G3：blocked / 预算终态不算正常成功，改发降级通知
+        _notify_on_done(on_done, task, False, gfin.detail, "skipped")
+    else:
+        _notify_on_done(on_done, task, True, str(file_path), "ok")
 
 
 

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -258,6 +259,9 @@ class SchedulerPanel(QDialog):
         btn_new = QPushButton("＋ 新建任务")
         btn_new.clicked.connect(self._new_task)
         bar.addWidget(btn_new)
+        btn_template = QPushButton("安装模板")
+        btn_template.clicked.connect(self._install_template)
+        bar.addWidget(btn_template)
         bar.addStretch(1)
         self.btn_reload = QPushButton("热重载（reload-schedules）")
         self.btn_reload.clicked.connect(self._reload)
@@ -350,6 +354,24 @@ class SchedulerPanel(QDialog):
         if dlg.exec() == QDialog.Accepted:
             self._commit(f"新建定时任务 {dlg.result_id()}（{dlg.written_path.name}）")
 
+    def _install_template(self) -> None:
+        """安装内置定时任务模板到 schedules/（工单 10）：选择模板 → 落盘 → _commit 热重载。"""
+        from src import sched_templates
+
+        names = sched_templates.list_templates()
+        choice, _ok = QInputDialog.getItem(self, "安装模板", "模板:", names, 0, False)
+        if not choice:
+            return
+        try:
+            msg = sched_templates.install_template(choice, self.presenter.runtime.config.schedules_dir)
+        except sched_templates.TemplateNotFound as exc:
+            self.presenter.bridge.notify.emit(f"未知模板: {exc}", "")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.presenter.bridge.notify.emit(f"模板安装失败: {exc}", "")
+            return
+        self._commit(f"模板已安装 {choice}：{msg}")
+
     def _edit_task(self, row: dict) -> None:
         try:
             data = json.loads(row["path"].read_text(encoding="utf-8"))
@@ -441,11 +463,17 @@ class SchedulerPanel(QDialog):
             f"定时任务 {row['name']} 立即运行已启动（后台执行，完成后历史列自动刷新）", ""
         )
 
-    def _on_task_done(self, task: dict, ok: bool, detail: str) -> None:
+    def _on_task_done(self, task: dict, ok: bool, detail: str, status: str = "") -> None:
         """立即运行结算（worker 线程 on_done）：通知 + refresh_scheduler 信号；
         只发信号不碰 widget（面板刷新回 UI 线程 _refresh）。"""
         tid = str(task.get("id") or "")
+        if status == "pending":
+            word = "等待审批（pending）"
+        elif status == "skipped":
+            word = "已跳过"
+        else:
+            word = "成功" if ok else "未成功"
         self.presenter.bridge.notify.emit(
-            f"定时任务 {tid} 立即运行{'成功' if ok else '未成功'}：{detail}", ""
+            f"定时任务 {tid} 立即运行 {word}：{detail}", ""
         )
         self.presenter.bridge.refresh_scheduler.emit()

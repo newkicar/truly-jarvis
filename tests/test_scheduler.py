@@ -52,22 +52,20 @@ def test_resolve_save_path_inbox_only(tmp_path):
     assert scheduler.resolve_save_path(cfg, "vault:Inbox/") == (cfg.vault_path / "Inbox").resolve()
 
 
-def test_resolve_save_path_rejects_workspace(tmp_path):
+def test_resolve_save_path_workspace_ok(tmp_path):
+    """工单 10：save_path 放开，workspace:<相对路径> 指向项目根。"""
     cfg = make_fake_config(tmp_path)
-    try:
-        scheduler.resolve_save_path(cfg, "workspace:out/")
-        assert False, "定时任务 save_path 必须指向 vault:Inbox/"
-    except scheduler.ScheduleConfigError:
-        pass
+    assert scheduler.resolve_save_path(cfg, "workspace:out/") == (cfg.project_root / "out").resolve()
 
 
 def test_resolve_save_path_rejects_non_inbox_vault(tmp_path):
+    """工单 10：非可写区（Inbox / Reports 之外）的 vault 路径仍拒绝，文案改「可写区」。"""
     cfg = make_fake_config(tmp_path)
     try:
         scheduler.resolve_save_path(cfg, "vault:Notes/")
-        assert False, "应当拒绝非 Inbox 的 vault save_path"
+        assert False, "应当拒绝非可写区的 vault save_path"
     except scheduler.ScheduleConfigError as e:
-        assert "Inbox" in str(e)
+        assert "可写区" in str(e)
 
 
 def test_load_schedules_rejects_bad_save_path(tmp_path):
@@ -81,7 +79,7 @@ def test_load_schedules_rejects_bad_save_path(tmp_path):
         scheduler.load_schedules(cfg.schedules_dir)
         assert False, "应当拒绝非 Inbox save_path"
     except scheduler.ScheduleConfigError as e:
-        assert "Inbox" in str(e)
+        assert "可写区" in str(e)
 
 
 def test_run_task_writes_file(tmp_path):
@@ -290,9 +288,10 @@ def test_run_task_success_calls_on_done(tmp_path):
     task = {"id": "t1", "task": "调研 X", "save_path": "vault:Inbox/"}
     scheduler._run_task(FakeAgent(), cfg, task, on_done=lambda *a: calls.append(a))
     assert len(calls) == 1
-    got_task, ok, detail = calls[0]
+    got_task, ok, detail, status = calls[0]
     assert got_task is task
     assert ok is True
+    assert status == "ok"  # 工单 10：成功通知三态 status
     md = list((cfg.vault_path / "Inbox").glob("t1-*.md"))
     assert len(md) == 1 and detail == str(md[0])
 
@@ -313,9 +312,10 @@ def test_run_task_failure_calls_on_done_then_raises(tmp_path, monkeypatch):
     except RuntimeError:
         pass
     assert len(calls) == 1
-    got_task, ok, detail = calls[0]
+    got_task, ok, detail, status = calls[0]
     assert got_task is task
     assert ok is False
+    assert status == "failed"  # 工单 10：失败通知三态 status
     err_files = list((cfg.vault_path / "Inbox").glob("err-*.error.md"))
     assert len(err_files) == 1 and detail == str(err_files[0])
 
