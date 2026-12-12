@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -455,6 +456,30 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
         except Exception:  # 通知钩子失败不影响任务结果
             pass
 
+
+
+def run_task_now(agent, config: Config, task: dict, on_done=None) -> threading.Thread:
+    """工单 05：立即触发一次定时任务执行（面板「立即运行」按钮），不经 cron。
+
+    与 cron tick 共用同一执行 kernel（_run_task）= 同一执行路径与审计
+    （.error.md / runs.jsonl 行 / on_done 通知渠道全同）。后台 daemon 线程
+    执行，kernel 失败路径 re-raise 在此被吞（审计已先行落盘 + on_done 已
+    触发），不炸调用侧（面板 / 调用者）。返回 Thread（name=javis-now-{id}，
+    测试可 join；生产侧 fire-and-forget）。
+    """
+    task_id = str(task.get("id") or "now")
+
+    def _runner() -> None:
+        try:
+            _run_task(agent, config, task, on_done=on_done)
+        except Exception:  # noqa: BLE001
+            # kernel 已打印 traceback、落 .error.md + runs failed 行并触发
+            # on_done(False)；此处吞掉 re-raise，daemon 线程不留栈。
+            pass
+
+    th = threading.Thread(target=_runner, name=f"javis-now-{task_id}", daemon=True)
+    th.start()
+    return th
 
 def _write_pending_marker(
     save_path: Path, task_id: str, stamp: str, task: dict, names: list, verdict_rec

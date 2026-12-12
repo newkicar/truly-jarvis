@@ -1,4 +1,4 @@
-"""定时任务面板（工单 10 + 工单 04）：
+"""定时任务面板（工单 10 + 工单 04 + 工单 05）：
 
 - 工单 10：schedules/*.json 增删 = 加删文件；启用开关写回 enabled；
   热重载 = gate.reload（kernel reload_schedules）；未启用 scheduler 时面板只读提示。
@@ -7,6 +7,9 @@
   保存走 validate_task_data（坏 cron / 坏 save_path / 坏 JSON 拦截，明确报错）
   + atomic_write_task（临时文件 → rename，旧版留 .bak，中途异常无半截文件，可恢复）；
   写入后自动热重载（gate.reload 既有通道）+ 面板任务列表自动刷新。
+- 工单 05：行历史列（读 runs.jsonl 最近 3 条：时间/状态/AI 判定，三态可区分，
+  全量明细进 tooltip）+「立即运行」按钮（scheduler.run_task_now 不经 cron，
+  与 cron tick 同一执行 kernel 与审计；on_done → refresh_scheduler 信号 → 历史列自动刷新）。
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from src import goals as _goals
+from src import sched_autonomy as _sched_autonomy
 from src import sched_goals as _sched_goals
 from src import scheduler as _sched
 from src.proxy_decide import AUTONOMY_CHOICES
@@ -54,6 +58,7 @@ def load_task_rows(schedules_dir) -> list[dict]:
             rows.append(
                 {
                     "file": path.name,
+                    "id": str(data.get("id") or ""),
                     "name": str(data.get("id", path.stem)),
                     "cron": str(data.get("cron", "")),
                     "enabled": bool(data.get("enabled", True)),
@@ -65,7 +70,7 @@ def load_task_rows(schedules_dir) -> list[dict]:
             )
         except (json.JSONDecodeError, OSError):
             rows.append(
-                {"file": path.name, "name": path.stem, "cron": "", "enabled": False,
+                {"file": path.name, "id": "", "name": path.stem, "cron": "", "enabled": False,
                  "save_path": "", "goal": False, "path": path, "bad": True}
             )
     return rows
@@ -233,6 +238,9 @@ class SchedulerPanel(QDialog):
         self._rows = load_task_rows(self._dir)
         self._row_widgets: list[QWidget] = []
         self._last_dialog: TaskEditorDialog | None = None
+        # 工单 05：立即运行完成 on_done（worker 线程）→ refresh_scheduler 信号
+        # （queued）→ 本线程 _refresh 刷新历史列（信号无载荷，面板自读 runs.jsonl）
+        self.presenter.bridge.refresh_scheduler.connect(self._refresh)
 
         self._rows_layout = QVBoxLayout()
         root.addLayout(self._rows_layout, stretch=1)
@@ -273,8 +281,14 @@ class SchedulerPanel(QDialog):
             self._rows_layout.addWidget(label)
 
     def _build_row(self, row: dict) -> QWidget:
+        """两行布局：上 = 勾选 + 名称/cron + 按钮；下（工单 05）= 历史列 dim 小字（tooltip 全量）。"""
         w = QWidget()
-        h = QHBoxLayout(w)
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        h = QHBoxLayout()
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
         cb = QCheckBox()
         cb.setChecked(row["enabled"])
         if row.get("bad"):
@@ -301,12 +315,23 @@ class SchedulerPanel(QDialog):
                 btn_resume = QPushButton("续跑")
                 btn_resume.clicked.connect(lambda _=False, r=row: self._resume_task_row(r))
                 h.addWidget(btn_resume)
+        if not row.get("bad"):
+            btn_now = QPushButton("立即运行")
+            btn_now.clicked.connect(lambda _=False, r=row: self._run_task_now(r))
+            h.addWidget(btn_now)
         btn_edit = QPushButton("编辑")
         btn_edit.clicked.connect(lambda _=False, r=row: self._edit_task(r))
         btn_del = QPushButton("删除")
         btn_del.clicked.connect(lambda _=False, r=row: self._delete_task(r))
         h.addWidget(btn_edit)
         h.addWidget(btn_del)
+        v.addLayout(h)
+        if not row.get("bad"):
+            # 工单 05：历史列（最近 3 条运行，三态文案；tooltip 全量 + AI 判定 + 错误）
+            hist = QLabel(_sched_autonomy.format_run_history_line(self._dir, row["id"]))
+            hist.setStyleSheet("color: gray;")
+            hist.setToolTip(_sched_autonomy.format_run_history_tooltip(self._dir, row["id"]))
+            v.addWidget(hist)
         return w
 
     def _commit(self, msg: str) -> None:
@@ -384,3 +409,43 @@ class SchedulerPanel(QDialog):
     def _reload(self) -> None:
         text = self.presenter.runtime.gate.reload()
         self.presenter.bridge.notify.emit(text, "")
+
+    def _run_task_now(self, row: dict) -> None:
+        """工单 05「立即运行」：不经 cron，scheduler.run_task_now 与 cron tick 同 kernel
+        同审计；完成结算走 on_done → refresh_scheduler（历史列自动刷新）。"""
+        if row.get("bad"):
+            self.presenter.bridge.notify.emit(
+                f"{row['file']} 不是合法任务文件，无法立即运行", ""
+            )
+            return
+        try:
+            data = json.loads(row["path"].read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("不是 JSON 对象")
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            self.presenter.bridge.notify.emit(
+                f"{row['file']} 不是合法 JSON 任务文件（{exc}），无法运行", ""
+            )
+            return
+        runtime = self.presenter.runtime
+        if runtime.agent is None:
+            self.presenter.bridge.notify.emit("代理未就绪，无法立即运行", "")
+            return
+        task = {"file": row["file"], **data}
+        try:
+            _sched.run_task_now(runtime.agent, runtime.config, task, on_done=self._on_task_done)
+        except Exception as exc:  # 启动失败不炸面板
+            self.presenter.bridge.notify.emit(f"立即运行启动失败: {exc}", "")
+            return
+        self.presenter.bridge.notify.emit(
+            f"定时任务 {row['name']} 立即运行已启动（后台执行，完成后历史列自动刷新）", ""
+        )
+
+    def _on_task_done(self, task: dict, ok: bool, detail: str) -> None:
+        """立即运行结算（worker 线程 on_done）：通知 + refresh_scheduler 信号；
+        只发信号不碰 widget（面板刷新回 UI 线程 _refresh）。"""
+        tid = str(task.get("id") or "")
+        self.presenter.bridge.notify.emit(
+            f"定时任务 {tid} 立即运行{'成功' if ok else '未成功'}：{detail}", ""
+        )
+        self.presenter.bridge.refresh_scheduler.emit()
