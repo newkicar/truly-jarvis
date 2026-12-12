@@ -336,10 +336,10 @@ def test_runs_line_schema_contract():
     rows = sched_autonomy.read_runs(cfg.schedules_dir)
     assert len(rows) == 1
     r = rows[0]
-    # 11 键固定 schema，键序 = 契约
+    # 12 键固定 schema，键序 = 契约（工单 07：goal 尾键）
     assert list(r.keys()) == list(
         ("ts", "task_id", "status", "autonomy", "verdict", "reasoning",
-         "confidence", "risk_class", "outcome", "duration_s", "error")
+         "confidence", "risk_class", "outcome", "duration_s", "error", "goal")
     )
     assert r["ts"] and r["task_id"] == "t1"
     assert r["status"] in sched_autonomy.RUN_STATUSES
@@ -380,6 +380,37 @@ def test_runs_and_reviews_io_roundtrip():
     r2 = sched_autonomy.make_review_record("t1", None)
     assert list(r2.keys()) == list(sched_autonomy.REVIEW_KEYS)
     assert r2["cmd"] == "" and r2["ts"]
+
+
+def test_make_run_record_goal_field_tail():
+    """工单 07：goal 尾键 —— runs 行 11 → 12 键；goal-budget 入状态域。"""
+    rec = sched_autonomy.make_run_record(
+        "t1", "ok", "proxy", goal_field="active 1/4",
+    )
+    assert list(rec.keys()) == list(sched_autonomy.RUN_KEYS)
+    assert len(rec) == 12
+    assert rec["goal"] == "active 1/4"
+    assert "goal-budget" in sched_autonomy.RUN_STATUSES
+    # 非目标任务 goal 缺省 ""
+    assert sched_autonomy.make_run_record("t1", "ok", "strict")["goal"] == ""
+
+
+def test_append_run_backfills_goal_for_legacy_rows():
+    """工单 07：旧 11 键行（无 goal）读回补 ""，键序仍 = RUN_KEYS。"""
+    base = _new_base()
+    sdir = base / "schedules"
+    legacy = dict(
+        zip(
+            sched_autonomy.RUN_KEYS,
+            ("2026-01-01T00:00:00Z", "t1", "ok", "strict", "", "",
+             "", "", "", 0.0, ""),
+        )
+    )
+    sched_autonomy.append_run(sdir, legacy)
+    rows = sched_autonomy.read_runs(sdir, "t1")
+    assert len(rows) == 1
+    assert list(rows[0].keys()) == list(sched_autonomy.RUN_KEYS)
+    assert rows[0]["goal"] == ""
 
 
 # ==================== 四、fail-closed（LLM 不可用） ====================

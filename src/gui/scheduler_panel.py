@@ -15,6 +15,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QCheckBox,
+    QMessageBox,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -28,6 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src import goals as _goals
+from src import sched_goals as _sched_goals
 from src import scheduler as _sched
 from src.proxy_decide import AUTONOMY_CHOICES
 from src.scheduler import set_task_enabled  # noqa: F401  (tests/test_gui_ticket10 从本模块导入)  # 工单 04: 实现下沉 src/scheduler
@@ -55,6 +58,7 @@ def load_task_rows(schedules_dir) -> list[dict]:
                     "cron": str(data.get("cron", "")),
                     "enabled": bool(data.get("enabled", True)),
                     "save_path": str(data.get("save_path", "")),
+                    "goal": bool(str(data.get("goal") or "").strip()),
                     "path": path,
                     "bad": False,
                 }
@@ -62,7 +66,7 @@ def load_task_rows(schedules_dir) -> list[dict]:
         except (json.JSONDecodeError, OSError):
             rows.append(
                 {"file": path.name, "name": path.stem, "cron": "", "enabled": False,
-                 "save_path": "", "path": path, "bad": True}
+                 "save_path": "", "goal": False, "path": path, "bad": True}
             )
     return rows
 
@@ -286,6 +290,17 @@ class SchedulerPanel(QDialog):
                 cron_txt = row["cron"]
         label = QLabel(f"{row['name']}（{row['file']}）  {cron_txt}" + ("  [坏文件]" if row.get("bad") else ""))
         h.addWidget(label, stretch=1)
+        if row.get("goal") and not row.get("bad"):
+            try:
+                st = _sched_goals.goal_state(row["name"])
+            except Exception:  # 目标记录损坏不影响面板
+                st = None
+            if st is not None:
+                label.setText(label.text() + f"  [目标: {_goals.GOAL_STATUS_CN.get(st, st)}]")
+            if st == "blocked":
+                btn_resume = QPushButton("续跑")
+                btn_resume.clicked.connect(lambda _=False, r=row: self._resume_task_row(r))
+                h.addWidget(btn_resume)
         btn_edit = QPushButton("编辑")
         btn_edit.clicked.connect(lambda _=False, r=row: self._edit_task(r))
         btn_del = QPushButton("删除")
@@ -344,6 +359,27 @@ class SchedulerPanel(QDialog):
             self._refresh()
             return
         self._commit(f"定时任务 {row['name']} {'已启用' if on else '已停用'}（写回 {row['file']}）")
+
+    def _resume_task_row(self, row: dict) -> None:
+        """工单 07：blocked 目标一键续跑（确认对话框 → sched_goals.resume_goal）。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("续跑目标")
+        box.setText(
+            f"确认续跑定时任务 {row['name']} 的目标？确认后目标回到 active，"
+            "下个 cron tick 自动续跑（[目标续跑] 语义）。"
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        if box.exec() != QMessageBox.StandardButton.Ok:
+            return
+        try:
+            err = _sched_goals.resume_goal(row["name"])
+        except Exception as exc:  # 续跑失败不炸面板
+            err = f"续跑失败：{exc}"
+        if err:
+            self.presenter.bridge.notify.emit(err, "")
+            self._refresh()
+        else:
+            self._commit(f"定时任务 {row['name']} 目标已解除 blocked，下个 cron tick 自动续跑")
 
     def _reload(self) -> None:
         text = self.presenter.runtime.gate.reload()

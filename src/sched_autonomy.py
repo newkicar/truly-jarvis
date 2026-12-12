@@ -18,9 +18,12 @@ downgrades.jsonl 把任务降为 strict（每任务最后事件胜出）；resto
 （审计失败绝不炸调度器）。注意：downgrades.jsonl 必须用 .jsonl 后缀——
 load_schedules glob *.json 并对任何缺 id/task 的 .json raise。
 
-runs.jsonl 每执行一行，固定 11 键 schema（键序 = 契约）：
+runs.jsonl 每执行一行，固定 12 键 schema（键序 = 契约）：
 ts, task_id, status, autonomy, verdict, reasoning, confidence,
-risk_class, outcome, duration_s, error。status ∈ ok|failed|pending。
+risk_class, outcome, duration_s, error, goal（工单 07 起尾键：目标循环
+任务的 runs 行携带 goal 字段单行文本，非目标任务 = ""）。
+status ∈ ok|failed|pending|goal-budget（goal-budget = 目标回合预算终态
+过渡行：不跑 agent，仅落 budget_limited 终态 + on_done 通知）。
 AI 字段（verdict/reasoning/confidence/risk_class/outcome）来自流水线裁决
 记录（proxy_reviewer.latest_thread_record），strict 档 / 无 N 档 execute
 时为 ""。
@@ -34,7 +37,7 @@ from pathlib import Path
 from src import permissions
 from src.proxy_decide import parse_task_config
 
-# runs.jsonl 固定 11 键（顺序 = 契约，测试逐键断言）。
+# runs.jsonl 固定 12 键（顺序 = 契约，测试逐键断言；工单 07 起 goal 尾键）。
 RUN_KEYS: tuple[str, ...] = (
     "ts",
     "task_id",
@@ -47,9 +50,10 @@ RUN_KEYS: tuple[str, ...] = (
     "outcome",
     "duration_s",
     "error",
+    "goal",
 )
 # status 取值域（文档用；写入不校验，读回可按此过滤）。
-RUN_STATUSES: tuple[str, ...] = ("ok", "failed", "pending")
+RUN_STATUSES: tuple[str, ...] = ("ok", "failed", "pending", "goal-budget")
 
 # reviews.jsonl（proxy+review 档）固定 8 键（AI 5 字段 + ts/task_id/cmd；键序 = 契约）。
 REVIEW_KEYS: tuple[str, ...] = (
@@ -197,7 +201,7 @@ def prepare_proxy_state(state: dict | None, thread_id: str, autonomy: str) -> No
         permissions.proxy_on(state, thread_id)
 
 
-# ---------- runs.jsonl（每执行一行，11 键固定 schema） ----------
+# ---------- runs.jsonl（每执行一行，12 键固定 schema） ----------
 
 
 def _runs_path(schedules_dir: Path) -> Path:
@@ -267,11 +271,13 @@ def make_run_record(
     verdict_rec: dict | None = None,
     duration_s: float = 0.0,
     error: str = "",
+    goal_field: str = "",
 ) -> dict:
-    """组装一条完整 runs.jsonl 行（11 键固定 schema，ts = 当前 UTC ISO）。
+    """组装一条完整 runs.jsonl 行（12 键固定 schema，ts = 当前 UTC ISO）。
 
-    status 约定取值 RUN_STATUSES（ok/failed/pending）；AI 字段来自
-    verdict_rec（latest_thread_record），缺则全 ""。调用方再经 append_run 落盘。
+    status 约定取值 RUN_STATUSES（ok/failed/pending/goal-budget）；AI 字段来自
+    verdict_rec（latest_thread_record），缺则全 ""；goal 尾键 = 目标循环
+    单行文本（sched_goals.goal_field_text），非目标任务 ""。调用方再经 append_run 落盘。
     """
     return {
         "ts": _now(),
@@ -281,6 +287,7 @@ def make_run_record(
         **ai_fields_from(verdict_rec),
         "duration_s": duration_s,
         "error": str(error or ""),
+        "goal": str(goal_field or ""),
     }
 
 
