@@ -176,7 +176,8 @@ def test_run_now_kernel_settlement_refresh(qapp, monkeypatch):
         refreshed: list = []
         p.bridge.refresh_scheduler.connect(lambda: refreshed.append(1))
         captured["on_done"]({"id": "now9"}, True, "path/to/产物.md")
-        assert any("立即运行成功" in n and "path/to/产物.md" in n for n in notes)
+        # 工单 10：三态文案（word 前后有空格）：成功/未成功/等待审批/已跳过
+        assert any("立即运行 成功" in n and "path/to/产物.md" in n for n in notes)
         assert len(refreshed) == 1
 
         # 运行完成写历史行 → emit 刷新 → 历史列可见
@@ -186,7 +187,7 @@ def test_run_now_kernel_settlement_refresh(qapp, monkeypatch):
 
         # 失败结算
         captured["on_done"]({"id": "now9"}, False, "pending 标记路径")
-        assert any("立即运行未成功" in n for n in notes)
+        assert any("立即运行 未成功" in n for n in notes)
         # 3 次 refresh_scheduler emit（成功结算 / 手动刷新 / 失败结算）均到达
         assert len(refreshed) == 3
     finally:

@@ -133,8 +133,9 @@ def test_matrix_strict_interrupt_fails():
     assert agent.calls == 1
     # 失败通知送达 + 磁盘 .error.md 标记
     assert len(calls) == 1
-    t, ok, path = calls[0]
+    t, ok, path, status = calls[0]
     assert t is task and ok is False and path.endswith(".error.md")
+    assert status == "failed"  # 工单 10：strict 中断 = failed 三态
     errs = list((cfg.vault_path / "Inbox").glob("t1-*.error.md"))
     assert len(errs) == 1
     assert "触发" in errs[0].read_text(encoding="utf-8")
@@ -166,8 +167,9 @@ def test_matrix_proxy_interrupt_pending():
     scheduler._run_task(agent, cfg, task, on_done=lambda *a: calls.append(a))  # 不得 raise
     # 通知送达：pending 标记路径
     assert len(calls) == 1
-    t, ok, path = calls[0]
+    t, ok, path, status = calls[0]
     assert t is task and ok is False
+    assert status == "pending"  # 工单 10：proxy 中断 = pending 三态
     pf = Path(path)
     assert pf.is_file() and pf.name.startswith("t1-") and pf.name.endswith(".pending.md")
     text = pf.read_text(encoding="utf-8")

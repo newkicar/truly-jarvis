@@ -123,7 +123,7 @@ def test_validate_bad_cron_blocked(sched_home):
 
 
 def test_validate_bad_save_path_blocked(sched_home):
-    for bad in ("workspace:x", "vault:Out/", "C:\\x"):
+    for bad in ("vault:Out/", "C:\\x"):
         try:
             _sched_mod.validate_task_data(
                 {"id": "x", "task": "t", "cron": "0 8 * * *", "save_path": bad},
@@ -132,6 +132,12 @@ def test_validate_bad_save_path_blocked(sched_home):
             raise AssertionError(f"save_path {bad!r} 应被拦截")
         except _sched_mod.ScheduleConfigError:
             pass
+    # 工单 10：save_path 放开——vault 可写区外的目录仍拦，workspace: / 裸相对合法
+    for good in ("workspace:x", "out/reports.md"):
+        _sched_mod.validate_task_data(
+            {"id": "x", "task": "t", "cron": "0 8 * * *", "save_path": good},
+            schedules_dir=sched_home,
+        )
 
 
 def test_validate_bad_autonomy_at_turns_blocked(sched_home):
