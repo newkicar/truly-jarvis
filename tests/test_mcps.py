@@ -4,10 +4,15 @@ Seam: src.mcps 的公开接口 load_mcp_tools / _parse_server_config / _enabled_
 mock MultiServerMCPClient 避免真实连接，验证配置解析、enabled 过滤、失败跳过。
 """
 import asyncio
+import inspect
+import sys
 import threading
 import time
+import typing
+from pathlib import Path
 
 import pytest
+from langchain_core.tools import StructuredTool
 
 from src.mcps import (
     _enabled_servers,
@@ -250,3 +255,140 @@ class TestProbeMcpServers:
         assert probe_mcp_servers({"servers": "nope"}) == {}
         res = probe_mcp_servers({"servers": {"x": 1}})
         assert res["x"].status == "error"
+
+# ---- #164：async-only MCP 工具自动补同步桥 func（src/mcps.py _with_sync_bridge）----
+
+_ECHO_ARGS_SCHEMA = {
+    "type": "object",
+    "properties": {"text": {"type": "string"}},
+    "required": ["text"],
+}
+
+
+def _block_text(content: object) -> str:
+    """StructuredTool 返回 str 原样；list 内容逐块取 text（dict / 对象两种块形态）。"""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for block in content:
+        if isinstance(block, dict):
+            parts.append(block.get("text", ""))
+        else:
+            parts.append(getattr(block, "text", ""))
+    return " ".join(parts)
+
+
+def _async_only_echo_tool() -> StructuredTool:
+    """构造 async-only（无 func）的 echo 工具，模拟 langchain-mcp-adapters 的产物。"""
+    async def echo(text: str) -> str:
+        return f"echo: {text}"
+
+    return StructuredTool(
+        name="echo",
+        description="测试 echo 夹具",
+        args_schema=_ECHO_ARGS_SCHEMA,
+        coroutine=echo,
+    )
+
+
+class _SpyExecutor:
+    """线程池 spy：记录 submit 次数并委托真池执行（running-loop 回落路径测试用）。"""
+
+    def __init__(self, real):
+        self.submitted = []
+        self.real = real
+
+    def submit(self, fn, *args, **kwargs):
+        self.submitted.append((fn, args))
+        return self.real.submit(fn, *args, **kwargs)
+
+
+class TestSyncBridge:
+    """#164：load_mcp_tools 对 async-only 工具自动补同步 func，同步 invoke 可用。"""
+
+    def test_bridge_injected_for_async_only_tool(self):
+        """核心修复：注入 func；coroutine 不变；同步 invoke 出结果；签名/注解可探测。"""
+        from src.mcps import _with_sync_bridge
+
+        tool = _async_only_echo_tool()
+        assert tool.func is None
+        bridged = _with_sync_bridge([tool])[0]
+        assert bridged.func is not None
+        assert bridged.coroutine is tool.coroutine
+        assert _block_text(bridged.invoke({"text": "hi"})) == "echo: hi"
+        hints = typing.get_type_hints(bridged.func)
+        assert hints["text"] is str
+        assert hints["return"] is str
+        assert "text" in str(inspect.signature(bridged.func))
+
+    def test_tool_with_sync_func_passes_through(self):
+        """已有 func 的工具原样保留（不二次包装）。"""
+        from src.mcps import _with_sync_bridge
+
+        tool = _async_only_echo_tool()
+        patched = tool.model_copy(update={"func": lambda text: "sync"})
+        assert _with_sync_bridge([patched])[0] is patched
+
+    def test_non_tool_entries_pass_through(self):
+        """容错路径：字符串条目原样保留（既有 fake 容错测试语义不变，回归守护）。"""
+        from src.mcps import _with_sync_bridge
+
+        loaded = ["tool_ok", _async_only_echo_tool()]
+        out = _with_sync_bridge(loaded)
+        assert out[0] == "tool_ok"
+        assert out[1].func is not None
+        assert out[1].coroutine is loaded[1].coroutine
+
+    def test_running_loop_falls_back_to_executor(self, monkeypatch):
+        """调用线程有 running loop → 提交专用线程池（新 loop 跑 coroutine）。"""
+        import src.mcps as mcps_mod
+        from src.mcps import _MCP_SYNC_BRIDGE_EXECUTOR, _with_sync_bridge
+
+        real = _MCP_SYNC_BRIDGE_EXECUTOR
+        spy = _SpyExecutor(real)
+        monkeypatch.setattr(mcps_mod, "_MCP_SYNC_BRIDGE_EXECUTOR", spy)
+        bridged = _with_sync_bridge([_async_only_echo_tool()])[0]
+
+        async def _runner():
+            return _block_text(bridged.invoke({"text": "loop"}))
+
+        assert asyncio.run(_runner()) == "echo: loop"
+        assert len(spy.submitted) == 1
+
+    def test_load_mcp_tools_entry_bridges(self, monkeypatch):
+        """load_mcp_tools 入口自动补桥：加载出的工具同步 invoke 可用。"""
+        import src.mcps as mcps_mod
+
+        async def fake_get_tools(self, server_name=None):
+            return [_async_only_echo_tool()]
+
+        monkeypatch.setattr(mcps_mod.MultiServerMCPClient, "get_tools", fake_get_tools)
+        cfg = {"servers": {"echo": {"type": "local", "command": ["python"]}}}
+        tools = load_mcp_tools(cfg)
+        assert len(tools) == 1
+        assert tools[0].func is not None
+        assert _block_text(tools[0].invoke({"text": "via load"})) == "echo: via load"
+
+    def test_e2e_real_stdio_server(self):
+        """真实 stdio e2e：FastMCP echo 子进程，同步 invoke 与 ainvoke 结果一致。
+
+        本机沙箱 spawn 失败时 skip（CI ubuntu 真跑）。
+        """
+        cfg = {
+            "servers": {
+                "echo": {
+                    "type": "local",
+                    "command": [
+                        sys.executable,
+                        str(Path(__file__).parent / "fixtures" / "mcp_echo_server.py"),
+                    ],
+                }
+            }
+        }
+        tools = load_mcp_tools(cfg)
+        echo_tool = next((t for t in tools if t.name == "echo_echo"), None)
+        if echo_tool is None:
+            pytest.skip("真实 stdio MCP server spawn 失败（沙箱环境），e2e 由 CI 执行")
+        assert _block_text(echo_tool.invoke({"text": "sync"})) == "echo: sync"
+        async_out = _block_text(asyncio.run(echo_tool.ainvoke({"text": "async"})))
+        assert async_out == "echo: async"

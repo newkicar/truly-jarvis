@@ -79,7 +79,7 @@ def build_runtime(
     *,
     model: Any | None = None,
     mcp_tools: list | None = None,
-    enable_mcp: bool = False,
+    enable_mcp: bool | None = None,  # #160: None=未指定 → 按 config.mcp_enabled 解析；显式 bool（--mcp flag）胜出
     enable_scheduled: bool = False,
     label: str | None = None,
     task_done_hook: Callable | None = None,
@@ -87,6 +87,10 @@ def build_runtime(
 ) -> tuple[GuiRuntime, "SchedulerGate"]:
     """装配 runtime + 可选 scheduler 门。enable_scheduled=False 时 scheduler 不启动（遗留 d）。"""
     config.checkpoint_db.parent.mkdir(parents=True, exist_ok=True)
+
+    # #160: 优先级 显式 --mcp flag > 配置 mcp_enabled > 默认 True（flag 路径传 bool，未指定传 None）
+    if enable_mcp is None:
+        enable_mcp = bool(getattr(config, "mcp_enabled", True))
 
     if enable_mcp and mcp_tools is None:
         from src.mcps import load_mcp_tools
@@ -135,7 +139,7 @@ def build_runtime(
     runtime.task_done_hook = task_done_hook
     runtime.notifier_policy = notifier_policy
 
-    def _sched_done(task: dict, ok: bool, detail: str) -> None:
+    def _sched_done(task: dict, ok: bool, detail: str, status: str = "") -> None:
         """定时任务完成 → task_done_hook（通知路径异常吞掉，不影响调度器）。"""
         if task_done_hook is None:
             return
@@ -147,6 +151,7 @@ def build_runtime(
             thread_id=f"sched-{task.get('id', '?')}",
             ok=bool(ok),
             detail=str(detail or ""),
+            status=status or ("ok" if ok else "failed"),
         )
         try:
             task_done_hook(ev)
@@ -158,7 +163,7 @@ def build_runtime(
     return runtime, gate
 
 
-def build_runtime_for_config(home, *, model=None, enable_mcp=False, enable_scheduled=False) -> GuiRuntime:
+def build_runtime_for_config(home, *, model=None, enable_mcp=None, enable_scheduled=False) -> GuiRuntime:
     """测试 / 冒烟入口：home（含 jarvis.json + .env）→ runtime。"""
     from pathlib import Path as _Path
 

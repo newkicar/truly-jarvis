@@ -296,3 +296,124 @@ def test_switch_project_refreshes_plugin_menu(qapp, monkeypatch):
         assert "plugins" not in json.loads((home_b / "jarvis.json").read_text(encoding="utf-8"))
     finally:
         _cleanup(rt_a._home, rt_b._home, base)
+
+def _real_rt_cfg(home, plugins):
+    """#165 回归：真实 frozen Config（SimpleNamespace 桩捕获不了 FrozenInstanceError，须用真类型）。"""
+    from src.config import Config
+
+    return Config(
+        project_root=home,
+        base_url="https://fake.example/v1",
+        api_key="sk-fake",
+        model_id="fake-model",
+        tavily_key="tvly-fake",
+        vault_path=None,
+        memory_dir=home / ".jarvis" / "memory",
+        checkpoint_db=home / ".jarvis" / "checkpoints" / "checkpoints.sqlite",
+        schedules_dir=home / "schedules",
+        skills=(),
+        mcps={},
+        permissions={"execute": {"*": "ask"}},
+        hooks={},
+        agents={},
+        rag_ollama_base_url="http://localhost:11434",
+        rag_embed_model="bge-small-zh-v1.5",
+        execution_max_steps=200,
+        tui={},
+        plugins=plugins,
+    )
+
+
+def test_switch_project_real_frozen_config_no_crash(qapp, monkeypatch):
+    """#165：真实 frozen Config 切项目不炸（切换路径不再内存写回；runtime 工厂产物直接可用）。"""
+    base = _plug_base()
+    _make_plugin(base / "jarvis" / "plugins", "alpha", agents=1)
+    rt_a, rt_b = _fake_runtime(), _fake_runtime()
+    home_a, home_b = Path(str(rt_a.config.project_root)), Path(str(rt_b.config.project_root))
+    (home_a / "jarvis.json").write_text(
+        json.dumps({"plugins": {"alpha": {"enabled": False}}}), encoding="utf-8"
+    )
+    rt_a.config = _real_rt_cfg(home_a, {"alpha": {"enabled": False}})
+    rt_b.config = _real_rt_cfg(home_b, {})
+    p_a, p_b = GuiPresenter(rt_a, UiBridge()), GuiPresenter(rt_b, UiBridge())
+    monkeypatch.setattr(p_a, "session_ids", lambda: [])
+    monkeypatch.setattr(p_b, "session_ids", lambda: [])
+    ws = _MultiPresenterWS([(home_a, p_a), (home_b, p_b)], active_root=home_a)
+    monkeypatch.setenv("AGENTS_HOME", str(base / "agents"))
+    monkeypatch.setenv("JARVIS_HOME", str(base / "jarvis"))
+    win = MainWindow(p_a, p_a.bridge, workspace=ws)
+    win.show()
+    qapp.processEvents()
+    try:
+        m = _menu(win, "插件")
+        alpha_a = next(a for a in _menu_actions(m) if a.text().startswith("alpha"))
+        assert not alpha_a.isChecked()  # A 项目 jarvis.json 禁用
+        # 桩掉切换的重尾（pane 拆卸 / 树重建 / 焦点切换），#142 钩子本体保留真跑
+        monkeypatch.setattr(win, "_teardown_panes", lambda: None)
+        monkeypatch.setattr(win, "_update_title", lambda: None)
+        monkeypatch.setattr(win, "_switch_to", lambda tid: None)
+        monkeypatch.setattr(win, "refresh_tree", lambda: None)
+        win._do_switch_project(home_b)  # 修复前 #165：此处 _refresh_plugin_config 写 frozen Config 抛 FrozenInstanceError
+        qapp.processEvents()
+        assert win.presenter is p_b
+        alpha_b = next(a for a in _menu_actions(_menu(win, "插件")) if a.text().startswith("alpha"))
+        assert alpha_b.isChecked()  # B 无 plugins 段 -> manifest 默认启用
+        assert "plugins" not in json.loads((home_b / "jarvis.json").read_text(encoding="utf-8"))
+    finally:
+        _cleanup(rt_a._home, rt_b._home, base)
+
+
+def test_toggle_real_frozen_config_swaps_object(qapp, monkeypatch):
+    """#165：真实 frozen Config 下切换启用态 = 写盘 + 换对象（不 mutate 旧对象、不炸、菜单跟随翻转）。"""
+    base = _plug_base()
+    rt = _fake_runtime()
+    home = Path(str(rt.config.project_root))
+    _make_plugin(home / ".jarvis" / "plugins", "beta", agents=1)
+    jarvis = home / "jarvis.json"
+    jarvis.write_text(json.dumps({"plugins": {}}), encoding="utf-8")
+    rt.config = _real_rt_cfg(home, {})
+    _, p, win = _win(qapp, monkeypatch, base, rt)
+    try:
+        m = _menu(win, "插件")
+        beta = next(a for a in _menu_actions(m) if a.text().startswith("beta"))
+        assert beta.isChecked()
+        old_cfg = rt.config
+        beta.trigger()  # 模拟用户点击 -> 停用 -> save_plugin_enabled 写盘 -> 内存刷新
+        assert rt.config is not old_cfg  # #165：换对象，非原地 mutate
+        assert old_cfg.plugins == {}  # 旧对象未污染
+        assert rt.config.plugins == {"beta": {"enabled": False}}
+        m.aboutToShow.emit()
+        beta2 = next(a for a in _menu_actions(m) if a.text().startswith("beta"))
+        assert not beta2.isChecked()
+        assert "已停用" in win.status_label.text()
+        assert "beta" in win.status_label.text()
+    finally:
+        _cleanup(rt._home, base)
+
+
+def test_rescan_real_frozen_config_refreshes(qapp, monkeypatch):
+    """#165：真实 frozen Config + 外部编辑 jarvis.json +「重新扫描」-> 换对象刷新 + 计数提示。"""
+    base = _plug_base()
+    rt = _fake_runtime()
+    home = Path(str(rt.config.project_root))
+    _make_plugin(base / "jarvis" / "plugins", "ext")
+    jarvis = home / "jarvis.json"
+    jarvis.write_text(json.dumps({"plugins": {"ext": {"enabled": False}}}), encoding="utf-8")
+    rt.config = _real_rt_cfg(home, {"ext": {"enabled": False}})
+    _, p, win = _win(qapp, monkeypatch, base, rt)
+    try:
+        m = _menu(win, "插件")
+        ext = next(a for a in _menu_actions(m) if a.text().startswith("ext"))
+        assert not ext.isChecked()  # 项目 jarvis.json 禁用态（config > manifest）
+        old_cfg = rt.config
+        jarvis.write_text(json.dumps({}), encoding="utf-8")  # 模拟外部编辑：去掉禁用
+        rescan = next(a for a in _menu_actions(m) if a.text().endswith("重新扫描"))
+        rescan.trigger()
+        assert rt.config is not old_cfg  # #165：换对象
+        assert old_cfg.plugins == {"ext": {"enabled": False}}  # 旧对象未污染
+        assert rt.config.plugins == {}
+        ext2 = next(a for a in _menu_actions(m) if a.text().startswith("ext"))
+        assert ext2.isChecked()  # 刷新后回到 manifest 默认启用
+        assert "插件已重新扫描" in win.status_label.text()
+    finally:
+        _cleanup(rt._home, base)

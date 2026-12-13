@@ -3,31 +3,61 @@
 从 schedules/*.json 读取任务配置（时间/任务/保存路径/要求），用 APScheduler
 注册定时触发；到点时调用主代理执行研究任务，把最终回答按 save_path 写文件。
 
-save_path 前缀约定：
-- `vault:`   → 相对 Obsidian vault 根（如 `vault:Inbox/`）
-- `workspace:` → 相对项目根
-- 其它      → 相对项目根
+save_path 前缀约定（工单 10，路径放开）：
+- `vault:`      → 相对 Obsidian vault 根；必须落在可写区（顶层 Inbox / Reports
+                   及其子路径，如 `vault:Inbox/`），`..` 逃逸拒绝
+- `workspace:`  → 相对项目根（如 `workspace:out/`）
+- 其它          → 相对项目根；绝对路径 / 盘符 / `..` 逃逸拒绝
+- 缺键          → 默认 `vault:Inbox`；显式空串 `""` 拒绝（fail-fast，想改默认请删键）
+- 未配置知识库（knowledge_base 留空）→ vault: 目标不可用，改用 workspace: 路径
 
 仅进程内调度，随 CLI 启动时挂载；不常驻。
 改 schedules/*.json 后可用 CLI 的 /reload-schedules 重载（无需重启）。
 """
 import json
+import os
+import re
+import shutil
 import sys
+import threading
+import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 
-from src import commands, inbox_snapshots
+from src import commands, inbox_snapshots, proxy_reviewer, sched_autonomy, sched_goals, sched_idle
 from src.commands import project_root
 from src.config import Config
+from src.proxy_decide import AUTONOMY_CHOICES
 
 
 class ScheduleConfigError(ValueError):
     pass
+
+
+class HitlInterruptError(RuntimeError):
+    """工单 06：HITL 地板异常——strict 档中断不重试，但仍走原结算路径。
+
+    重试无意义（必然再次中断）；.error.md + runs failed + on_done + raise
+    结算照常。RuntimeError 子类，既有 pytest.raises(RuntimeError) 兼容。
+    """
+
+
+RUN_RETRY_DELAY_S = 5.0  # 工单 06：瞬时失败后的重试固定延迟（测试可 monkeypatch 为 0）
+MAX_RUN_ATTEMPTS = 2  # 工单 06：首跑 + 失败重试 1 次
+IDLE_POLL_S = 5.0  # 工单 06：空闲门控轮询间隔
+IDLE_MAX_WAIT_S = 30 * 60  # 工单 06：门控最长等待（超时放弃本次触发）
+CATCH_UP_WINDOW_HOURS = 24.0  # 工单 06：catch-up 补跑回看窗口
+JOB_LOCK_STALE_S = 2 * 3600  # 工单 06：跨进程锁陈旧判定阈值（宁可多判新，误判=重复跑）
+
+_LIVE_SCHEDULERS: list[BackgroundScheduler] = []  # 工单 06：at 归档需移除进程内 job
+_PROC_JOB_LOCKS: dict = {}
+_PROC_JOB_LOCKS_GUARD = threading.Lock()
 
 
 def describe_cron(cron: str) -> str:
@@ -80,38 +110,536 @@ def load_schedules(schedules_dir: Path) -> list[dict]:
     return tasks
 
 
+def _reject_bad_relative(rel: str, raw: str, label: str) -> None:
+    """工单 10：拒绝逃逸目标根的相对路径（绝对 / 盘符 / 含 .. 段）。"""
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/"):
+        raise ScheduleConfigError(f"{label} 不接受绝对路径，当前为 {raw!r}")
+    if len(norm) >= 2 and norm[1] == ":":
+        raise ScheduleConfigError(f"{label} 不接受盘符路径，当前为 {raw!r}")
+    if ".." in norm.split("/"):
+        raise ScheduleConfigError(f"{label} 不能含 .. 逃逸，当前为 {raw!r}")
+
+
 def validate_schedule_save_path(save_path: str) -> None:
-    """定时任务 save_path 必须指向 Vault Inbox。"""
-    raw = (save_path or "vault:Inbox/").strip()
-    if not raw.startswith("vault:"):
+    """工单 10：save_path 三分支校验（vault 可写区 / workspace 相对 / 裸相对）。
+
+    - vault:  相对路径 + 必须落在 vault 可写区（顶层 Inbox / Reports 及子路径，
+              复用 vault_guard.is_writable_vault_path；.. 逃逸先拒）
+    - workspace: / 裸相对：拒绝绝对路径、盘符、.. 逃逸
+    - 空串拒绝（缺键时默认为 vault:Inbox；想改默认请删键而非写空串）
+    """
+    raw = (save_path or "").strip()
+    if not raw:
         raise ScheduleConfigError(
-            f"save_path 必须指向 Vault Inbox（如 vault:Inbox/），当前为 {raw!r}"
+            "save_path 不能为空（缺键时默认为 vault:Inbox；想改默认请删键而非写空串）"
         )
-    rel = raw[len("vault:") :].strip("/").replace("\\", "/")
-    if rel != "Inbox" and not rel.startswith("Inbox/"):
+    norm = raw.replace("\\", "/")
+    if norm.startswith("vault:"):
+        rel = norm[len("vault:") :].strip("/")
+        if ".." in rel.split("/"):
+            raise ScheduleConfigError(
+                f"save_path 不在 vault 可写区（vault 顶层 Inbox / Reports 及其子路径），"
+                f"当前为 {raw!r}"
+            )
+        from src.vault_guard import is_writable_vault_path
+
+        if not is_writable_vault_path(f"/vault/{rel}"):
+            raise ScheduleConfigError(
+                f"save_path 不在 vault 可写区（vault 顶层 Inbox / Reports 及其子路径），"
+                f"当前为 {raw!r}"
+            )
+        return
+    if norm.startswith("workspace:"):
+        _reject_bad_relative(norm[len("workspace:") :], raw, "workspace: 目标")
+        return
+    _reject_bad_relative(norm, raw, "save_path")
+
+
+_ID_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
+
+
+def validate_task_data(
+    data: dict,
+    schedules_dir=None,
+    ignore_file: str | None = None,
+) -> None:
+    """工单 04：任务 JSON 全字段校验（面板编辑器保存共用；坏 cron / 坏 JSON 拦截）。
+
+    检查 id / task / cron / save_path / enabled 与 D4 字段（autonomy /
+    full_autonomy / goal / goal_max_turns / catch_up / at）；给了 schedules_dir
+    再查兄弟文件防同名撞车（正在编辑的文件经 ignore_file 跳过）。未知键不拦
+    （数据保真），违规抛带明确中文报错的 ScheduleConfigError。
+    """
+    if not isinstance(data, dict):
+        raise ScheduleConfigError("任务配置必须是 JSON 对象")
+    task_id = data.get("id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ScheduleConfigError("id 必须是非空字符串")
+    task_id = task_id.strip()
+    if not _ID_FILENAME_RE.match(task_id):
         raise ScheduleConfigError(
-            f"save_path 必须落在 Inbox 内（vault:Inbox/），当前为 {raw!r}"
+            f"id {task_id!r} 含非法字符（只允许字母/数字/_.-，不允许空格与 /）"
         )
+    if ".example." in task_id.lower():
+        raise ScheduleConfigError(f"id {task_id!r} 不能含 .example.（示例模板命名空间）")
+    task_body = data.get("task")
+    if not isinstance(task_body, str) or not task_body.strip():
+        raise ScheduleConfigError("task（任务内容）不能为空")
+    cron = data.get("cron")
+    if not isinstance(cron, str) or not cron.strip():
+        raise ScheduleConfigError("cron 必须是非空字符串")
+    try:
+        CronTrigger.from_crontab(cron.strip())
+    except (ValueError, TypeError) as exc:
+        raise ScheduleConfigError(f"cron 表达式无效: {cron!r}（{exc}）") from exc
+    save_path = data.get("save_path", "vault:Inbox/")
+    if not isinstance(save_path, str):
+        raise ScheduleConfigError("save_path 必须是字符串")
+    validate_schedule_save_path(save_path)
+    if not isinstance(data.get("enabled", True), bool):
+        raise ScheduleConfigError("enabled 必须是布尔值")
+    for key in ("requirements", "goal"):
+        v = data.get(key)
+        if v is not None and not isinstance(v, str):
+            raise ScheduleConfigError(f"{key} 必须是字符串")
+    autonomy = data.get("autonomy")
+    if autonomy is not None:
+        if not isinstance(autonomy, str) or autonomy not in AUTONOMY_CHOICES:
+            raise ScheduleConfigError(
+                f"autonomy 必须是 {list(AUTONOMY_CHOICES)} 之一，当前为 {autonomy!r}"
+            )
+    for key in ("full_autonomy", "catch_up"):
+        v = data.get(key)
+        if v is not None and not isinstance(v, bool):
+            raise ScheduleConfigError(f"{key} 必须是布尔值")
+    gmax = data.get("goal_max_turns")
+    if gmax is not None:
+        if isinstance(gmax, bool) or not isinstance(gmax, int) or gmax < 1:
+            raise ScheduleConfigError("goal_max_turns 必须是 >= 1 的整数")
+    at = data.get("at")
+    if at is not None:
+        if not isinstance(at, str) or not at.strip():
+            raise ScheduleConfigError("at 必须是非空 ISO 8601 时间字符串（或省略）")
+        try:
+            datetime.fromisoformat(at.strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ScheduleConfigError(f"at 不是合法 ISO 8601 时间: {at!r}") from exc
+    if schedules_dir is not None:
+        target = Path(schedules_dir) / f"{task_id}.json"
+        ignore_stem = Path(ignore_file).stem if ignore_file else None
+        if target.exists() and ignore_stem != task_id:
+            raise ScheduleConfigError(f"任务同名已存在: {target.name}（换个 id 或直接编辑既有任务）")
+
+
+def atomic_write_task(path, data: dict) -> Path:
+    """工单 04：原子写任务文件（临时文件 → rename；旧版留 .bak；中途异常无半截文件）。
+
+    先序列化（json.dumps 早失败）再落盘；tmp 名 `.<name>.tmp` 不匹配面板与
+    loader 的 `*.json` glob；失败时 finally 清掉 tmp，目标文件保持不变。
+    """
+    path = Path(path)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        if path.exists():
+            shutil.copy2(path, path.with_name(path.name + ".bak"))
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def delete_task_file(path) -> Path:
+    """工单 04：原子删除任务文件 = 改名留 .bak（可恢复；旧 .bak 被覆盖）。"""
+    path = Path(path)
+    if not path.exists():
+        raise ScheduleConfigError(f"任务文件不存在: {path.name}")
+    bak = path.with_name(path.name + ".bak")
+    path.replace(bak)
+    return bak
+
+
+def restore_task_bak(path) -> Path:
+    """工单 04：从 .bak 恢复任务文件（无 .bak 报错；恢复后 .bak 消失）。"""
+    path = Path(path)
+    bak = path.with_name(path.name + ".bak")
+    if not bak.exists():
+        raise ScheduleConfigError(f"没有可恢复的备份: {bak.name}")
+    bak.replace(path)
+    return path
+
+
+def set_task_enabled(path, enabled: bool) -> None:
+    """写回 enabled 键（保留文件其余内容；工单 04 起走原子写 + .bak）。"""
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ScheduleConfigError(f"{p.name}: 任务配置必须是 JSON 对象")
+    data["enabled"] = bool(enabled)
+    atomic_write_task(p, data)
+def _notify_on_done(on_done, task: dict, ok: bool, detail: str, status: str = "") -> None:
+    """工单 10：on_done 通知出口统一（三态 status = ok/failed/pending/skipped）。
+
+    3 参旧 receiver 自动降级（inspect 签名探测；探测异常按 3 参处理）；
+    on_done is None 最先短路；钩子调用异常整层吞掉，不影响任务结果。
+    """
+    if on_done is None:
+        return
+    import inspect
+
+    nargs = 3
+    try:
+        params = list(inspect.signature(on_done).parameters.values())
+        if any(
+            p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            for p in params
+        ):
+            nargs = 4
+        elif len(
+            [p for p in params if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD]
+        ) >= 4:
+            nargs = 4
+    except (TypeError, ValueError):
+        nargs = 3
+    try:
+        if nargs == 4:
+            on_done(task, ok, detail, status)
+        else:
+            on_done(task, ok, detail)
+    except Exception:  # 通知钩子失败不影响任务结果
+        pass
 
 
 def resolve_save_path(config: Config, save_path: str) -> Path:
-    """把 save_path 前缀解析为绝对路径。"""
-    validate_schedule_save_path(save_path)
-    save_path = (save_path or "vault:Inbox/").strip()
-    if save_path.startswith("vault:"):
+    """把 save_path 前缀解析为绝对路径（工单 10：vault 可写区 / workspace / 裸相对）。"""
+    raw = (save_path or "").strip() or "vault:Inbox"
+    validate_schedule_save_path(raw)
+    norm = raw.replace("\\", "/")
+    if norm.startswith("vault:"):
         if config.vault_path is None:
             raise ScheduleConfigError(
-                "save_path 指向 vault，但 javis.json 未配置知识库（knowledge_base）；"
+                "save_path 指向 vault，但 jarvis.json 未配置知识库（knowledge_base）；"
                 "请配置知识库或把 save_path 改为 workspace: 路径"
             )
-        return (config.vault_path / save_path[len("vault:"):]).resolve()
-    if save_path.startswith("workspace:"):
-        return (config.project_root / save_path[len("workspace:"):]).resolve()
-    return (config.project_root / save_path).resolve()
+        rel = norm[len("vault:") :].strip("/")
+        return (config.vault_path / rel).resolve()
+    if norm.startswith("workspace:"):
+        return (config.project_root / norm[len("workspace:") :]).resolve()
+    return (config.project_root / norm).resolve()
+
+
+def _proc_lock(task_id: str) -> threading.Lock:
+    """工单 06：per-任务进程内锁（懒创建；同进程重复触发串行去重）。"""
+    with _PROC_JOB_LOCKS_GUARD:
+        lock = _PROC_JOB_LOCKS.get(task_id)
+        if lock is None:
+            lock = threading.Lock()
+            _PROC_JOB_LOCKS[task_id] = lock
+        return lock
+
+
+def acquire_job_lock(sched_dir, task_id: str, stale_seconds: float = JOB_LOCK_STALE_S) -> bool:
+    """工单 06：per-job 跨进程/跨线程锁（schedules/.lock-<task>/pid 目录锁）。
+
+    两级：① 进程内 per-任务 Lock 非阻塞（同进程重复触发立即跳过）；
+    ② 目录锁：自己残留 → 重新持有；他人且未陈旧 → False；陈旧（>stale）
+    → 写自己 pid 接管并回读校验（竞态败者不删他人目录）。
+    成功 = True（需 release_job_lock）；失败 = False。
+    """
+    lock = _proc_lock(task_id)
+    if not lock.acquire(blocking=False):
+        return False
+    try:
+        sched_dir = Path(sched_dir)
+        sched_dir.mkdir(parents=True, exist_ok=True)
+        lock_dir = sched_dir / f".lock-{task_id}"
+        pid = str(os.getpid())
+        try:
+            lock_dir.mkdir()
+        except FileExistsError:
+            pid_file = lock_dir / "pid"
+            try:
+                owner = pid_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                owner = ""
+            try:
+                mtime = lock_dir.stat().st_mtime
+            except OSError:
+                lock.release()
+                return False
+            if owner == pid:
+                return True  # 自己上次残留的锁（进程崩在释放前）
+            if time.time() - mtime <= stale_seconds:
+                lock.release()
+                return False
+            try:  # 陈旧锁接管：写自己 pid，回读校验（败者不 rmtree）
+                pid_file.write_text(pid, encoding="utf-8")
+                if pid_file.read_text(encoding="utf-8").strip() != pid:
+                    lock.release()
+                    return False
+            except OSError:
+                lock.release()
+                return False
+            return True
+        (lock_dir / "pid").write_text(pid, encoding="utf-8")
+        return True
+    except OSError:
+        lock.release()
+        return False
+
+
+def release_job_lock(sched_dir, task_id: str) -> None:
+    """工单 06：释放 per-job 锁（进程内 + 目录锁；仅删 owner 为自己/空的目录）。"""
+    with _PROC_JOB_LOCKS_GUARD:
+        lock = _PROC_JOB_LOCKS.get(task_id)
+    if lock is not None:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
+    try:
+        lock_dir = Path(sched_dir) / f".lock-{task_id}"
+        pid_file = lock_dir / "pid"
+        try:
+            owner = pid_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            owner = ""
+        if owner in ("", str(os.getpid())):
+            pid_file.unlink(missing_ok=True)
+            lock_dir.rmdir()
+        # owner 是他人 → 不动（接管窗口里新 owner 可能已写入）
+    except OSError:
+        pass
+
+
+def idle_gate_wait(is_busy, poll_s=IDLE_POLL_S, max_wait_s=IDLE_MAX_WAIT_S, sleep=time.sleep) -> bool:
+    """工单 06：交互空闲门控——轮询 is_busy 直至空闲或超 max_wait_s。
+
+    fail-open：is_busy 自身抛异常 = 当空闲；判「waited + poll_s >= max_wait_s」
+    先于 sleep；poll_s/max_wait_s/sleep 全走参数（def 时绑定，monkeypatch 生效）。
+    返回 True = 空闲（或 fail-open）可执行；False = 超时放弃本次触发。
+    """
+    waited = 0.0
+    while True:
+        try:
+            busy = bool(is_busy())
+        except Exception:  # fail-open：门本身坏 = 当空闲
+            return True
+        if not busy:
+            return True
+        if waited + poll_s >= max_wait_s:
+            return False
+        sleep(poll_s)
+        waited += poll_s
+
+
+def _idle_gated_run(agent, config: Config, task: dict, on_done=None):
+    """工单 06：cron tick 空闲门控包装（job callable；register_jobs / 重载 / at 注册共用）。
+
+    门不过（交互会话一直忙碌）→ stderr + on_done(False) 放弃本次触发（不写
+    runs、不跑 kernel）；过了 → _run_task（跨进程锁 wrapper）；一次性 at 任务
+    跑完自动归档（enabled=False + 移除进程内 job，归档失败不影响已出结果）。
+    """
+    if not idle_gate_wait(sched_idle.interactive_busy, poll_s=IDLE_POLL_S, max_wait_s=IDLE_MAX_WAIT_S):
+        detail = "交互会话一直忙碌，放弃本次触发（工单 06 空闲门控）"
+        print(f"[定时任务 {task.get('id')}] {detail}", file=sys.stderr, flush=True)
+        _notify_on_done(on_done, task, False, detail, "skipped")
+        return
+    _run_task(agent, config, task, on_done=on_done)
+    if task.get("at"):
+        try:
+            archive_at_task(config, task)
+        except Exception:  # 归档失败不影响本次执行结果
+            traceback.print_exc(file=sys.stderr)
+
+
+def parse_at(raw) -> datetime | None:
+    """工单 06：解析一次性任务 at 字段（ISO 8601；Z → UTC；aware → 本地 naive）。
+
+    空 / 坏值 → None（调用侧按「无 at」处理，不影响 cron 注册）。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def register_at_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done=None) -> list[str]:
+    """工单 06：注册一次性 (at) 任务（DateTrigger；仅 at > now；job id javis-at-{id}）。
+
+    叠加在 cron job 上（at 任务的 cron 条目仍由 register_jobs 照常注册）；
+    过期 / 坏 at 值静默跳过。返回易读描述清单。
+    """
+    lines = []
+    now = datetime.now()
+    for task in load_schedules(config.schedules_dir):
+        at_dt = parse_at(task.get("at"))
+        if at_dt is None or at_dt <= now:
+            continue
+        scheduler.add_job(
+            _idle_gated_run,
+            DateTrigger(run_date=at_dt),
+            args=[agent, config, task, on_done],
+            id=f"javis-at-{task['id']}",
+            replace_existing=True,
+        )
+        lines.append(f"{task['id']}（一次性 {at_dt:%Y-%m-%d %H:%M} 触发，cron {describe_cron(task.get('cron', '0 8 * * *'))}）")
+    return lines
+
+
+def archive_at_task(config: Config, task: dict) -> None:
+    """工单 06：一次性 at 任务终态归档——enabled=False 原子写（工单 04 路径，
+    文件没了静默）+ dict 同步 + 移除全部活调度器的 javis-at-{id}/javis-{id} job（容错）。"""
+    task_id = str(task.get("id") or "")
+    target = Path(config.schedules_dir) / str(task.get("file") or f"{task_id}.json")
+    if target.exists():
+        set_task_enabled(target, False)
+        task["enabled"] = False
+    for live in list(_LIVE_SCHEDULERS):
+        for job_id in (f"javis-at-{task_id}", f"javis-{task_id}"):
+            try:
+                live.remove_job(job_id)
+            except JobLookupError:
+                pass
+
+
+def missed_fire_times(cron: str, now: datetime | None = None, window_hours: float = CATCH_UP_WINDOW_HOURS) -> list[datetime]:
+    """工单 06：回看窗口内 cron 已过的到点（坏 cron → []；上限 10000 个）。
+
+    CronTrigger.get_next_fire_time 从 ref - window 起递推，收 <= ref 的到点；
+    aware ref 转本地 naive（触发器系统全程 naive 本地时）。
+    """
+    ref = now if now is not None else datetime.now()
+    if ref.tzinfo is not None:
+        ref = ref.astimezone().replace(tzinfo=None)
+    try:
+        trigger = CronTrigger.from_crontab(str(cron))
+    except (ValueError, TypeError):
+        return []
+    fires: list[datetime] = []
+    nxt = trigger.get_next_fire_time(None, ref - timedelta(hours=window_hours))
+    while nxt is not None and len(fires) < 10000:
+        naive_nxt = nxt.replace(tzinfo=None) if nxt.tzinfo is not None else nxt
+        if naive_nxt > ref:
+            break
+        fires.append(naive_nxt)
+        nxt = trigger.get_next_fire_time(nxt, nxt)
+    return fires
+
+
+def _catched_marker(sched_dir, task_id: str) -> Path:
+    """工单 06：catch-up 已补跑标记（.catched-{id} 隐藏文件，非 .json，不碰 loader glob）。"""
+    return Path(sched_dir) / f".catched-{task_id}"
+
+
+def _last_catched_ts(sched_dir, task_id: str):
+    """工单 06：最近 catch-up 标记时间戳（mtime）；无标记 = None。"""
+    try:
+        return _catched_marker(sched_dir, task_id).stat().st_mtime
+    except OSError:
+        return None
+
+
+def mark_catched(sched_dir, task_id: str) -> None:
+    """工单 06：写 catch-up 标记（先于 kernel 落盘；失败不阻断任务执行）。"""
+    try:
+        Path(sched_dir).mkdir(parents=True, exist_ok=True)
+        _catched_marker(sched_dir, task_id).write_text("", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def catch_up_due(sched_dir, task: dict, now: datetime | None = None) -> bool:
+    """工单 06：任务是否需 catch-up 补跑（catch_up=true 且窗口内有未标记的到点）。
+
+    无标记 = 需补；有标记 = 只补晚于标记的到点。
+    """
+    if not task.get("catch_up"):
+        return False
+    ref = now if now is not None else datetime.now()
+    last = _last_catched_ts(sched_dir, str(task.get("id") or ""))
+    for fire in missed_fire_times(task.get("cron", "0 8 * * *"), now=ref):
+        if last is None or fire.timestamp() > last:
+            return True
+    return False
+
+
+def plan_catch_ups(config: Config) -> list[dict]:
+    """工单 06：列出需 catch-up 补跑的任务（load_schedules 已滤 enabled）。"""
+    sched_dir = Path(config.schedules_dir)
+    return [task for task in load_schedules(sched_dir) if catch_up_due(sched_dir, task)]
+
+
+def run_catch_ups(agent, config: Config, on_done=None) -> int:
+    """工单 06：启动时对窗口回跑 catch-up 补跑（daemon 线程逐任务串行）。
+
+    门控不过 → 放弃该任务（stderr + on_done(False)，不标记、不跑 kernel）；
+    过了 → 先 mark_catched 再 _run_task（kernel 异常吞掉，审计先行落盘）。
+    返回需补跑任务数（0 = 不起线程）。
+    """
+    due = plan_catch_ups(config)
+    if not due:
+        return 0
+
+    def _run_all() -> None:
+        for task in due:
+            task_id = str(task.get("id") or "")
+            if not idle_gate_wait(sched_idle.interactive_busy, poll_s=IDLE_POLL_S, max_wait_s=IDLE_MAX_WAIT_S):
+                detail = "交互会话一直忙碌，放弃本次 catch-up 补跑（工单 06）"
+                print(f"[定时任务 {task_id}] {detail}", file=sys.stderr, flush=True)
+                _notify_on_done(on_done, task, False, detail, "skipped")
+                continue
+            mark_catched(config.schedules_dir, task_id)
+            try:
+                _run_task(agent, config, task, on_done=on_done)
+            except Exception:  # kernel 已落审计 + 通知，这里吞掉防线程崩
+                traceback.print_exc(file=sys.stderr)
+
+    th = threading.Thread(target=_run_all, name="javis-catch-up", daemon=True)
+    th.start()
+    return len(due)
 
 
 def _run_task(agent, config: Config, task: dict, on_done=None):
-    """执行单个定时任务：跑 agent 研究 → 写结果到 save_path。
+    """工单 06：_run_task_body 外层 per-job 跨进程锁（目录锁 + 进程内 Lock）。
+
+    拿不到锁（他人进程/线程在跑）→ 跳过本次执行（stderr + on_done(False)，
+    不写 runs）；拿到 → _run_task_body + finally 释放。run_task_now 亦走此 wrapper。
+    """
+    task_id = str(task.get("id") or "untitled")
+    sched_dir = Path(config.schedules_dir)
+    if not acquire_job_lock(sched_dir, task_id):
+        detail = "已被其他进程/线程执行，跳过本次执行"
+        print(f"[定时任务 {task_id}] {detail}（工单 06 跨进程锁）", file=sys.stderr, flush=True)
+        _notify_on_done(on_done, task, False, detail, "skipped")
+        return
+    try:
+        _run_task_body(agent, config, task, on_done=on_done)
+    finally:
+        release_job_lock(sched_dir, task_id)
+
+
+def _run_task_body(agent, config: Config, task: dict, on_done=None):
+    """执行单个定时任务（kernel；工单 06 外层包 per-task 锁 + 瞬时失败重试）。
+    autonomy 档（#149 工单 03）→ 跑 agent 研究 → 写结果到 save_path。
+
+    - strict 档 / 无共享 state：地板 HITL 中断 = 任务失败（原失败路径，
+      interrupts 读取修复后真正可达）；
+    - proxy 档：中断 → pending（标记文件 + 既有 on_done 通知渠道，不 raise、
+      不阻塞调度器）；
+    - 每次执行追加 schedules/runs.jsonl 一行（12 键固定 schema，工单 07 目标任务携带 goal 尾键）；
+      proxy+review 档再追加 reviews.jsonl 一行；断路器闭合 → 降级 strict。
 
     失败绝不静默：打印 traceback 到 stderr、在 save_path 写 .error.md 标记，
     再 re-raise 让调度器记录。
@@ -119,83 +647,261 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
     save_path = resolve_save_path(config, str(task.get("save_path", "")))
     save_path.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d")
+    task_id = str(task.get("id") or "")
+    sched_tid = f"sched-{task_id}"
+    sched_dir = Path(config.schedules_dir)
+    t0 = time.monotonic()
 
-    try:
-        prompt = task["task"]
-        req = task.get("requirements", "")
-        if req:
-            prompt = f"{prompt}\n\n要求：{req}"
+    # #149 工单 03：把 autonomy 档落到共享 permission_state（零重建，
+    # 与 yolo/proxy 同一引用语义）；state 缺失时 no-op，回落常规 ask 路径。
+    state = getattr(agent, "permission_state", None)
+    autonomy = sched_autonomy.effective_autonomy(task, sched_dir)
+    sched_autonomy.prepare_proxy_state(state, sched_tid, autonomy)
 
-        # #107: 定时回合 tid 走 turn ContextVar（门/插队判定源）；共享键写入已封死。
-        # finally 成对清理。
-        from src.jump_in_queue import set_current_thread_id
-
-        sched_tid = f"sched-{task['id']}"
-        set_current_thread_id(sched_tid)
-        try:
-            result = agent.invoke(
-                {"messages": [{"role": "user", "content": prompt}]},
-                config={
-                    **commands.thread_config(sched_tid),
-                    "recursion_limit": max(10, int(getattr(config, "execution_max_steps", 200))),
-                },
-            )
-        finally:
-            set_current_thread_id(None)
-        # HITL：定时任务无人审批，若触发审批中断则视为失败（不悬挂，明确记录）
-        interrupts = getattr(result, "interrupts", None) or []
-        if interrupts:
-            names = [
-                a.get("name", "?")
-                for i in interrupts
-                for a in (getattr(i, "value", None) or {}).get("action_requests", [])
-            ]
-            raise RuntimeError(
-                f"任务 {task['id']} 触发了需人工审批的操作（{', '.join(names)}），"
-                "定时任务无审批交互，已跳过。可在 javis.json permissions 设为 allow。"
-            )
-        texts = [m.content for m in result["messages"] if getattr(m, "type", "") == "ai"]
-        if not texts:
-            raise RuntimeError(f"任务 {task['id']} 未产出 AI 回答")
-        body = texts[-1]
-    except Exception:
-        err = traceback.format_exc()
-        print(f"[定时任务 {task['id']}] 执行失败:\n{err}", file=sys.stderr, flush=True)
-        err_file = save_path / f"{task['id']}-{stamp}.error.md"
-        err_file.write_text(
-            f"# 定时任务失败 — {task['id']} — {stamp}\n\n"
-            f"任务：{task.get('task', '')}\n\n```\n{err}\n```\n",
-            encoding="utf-8",
+    # #149 工单 07：目标循环模式（task 的 goal 字段非空）——kernel 驱动目标回合，
+    # 状态从全局 goals.json 恢复（模型侧 complete/blocked/预算写入即生效）；
+    # 预算终态 = budget-transition（不跑 agent，一行 runs + 通知），
+    # blocked/paused/终态 = 静默跳过。
+    gplan = sched_goals.prepare_goal_turn(task) if sched_goals.has_goal(task) else None
+    if gplan is not None and gplan.mode == sched_goals.MODE_BUDGET_TRANSITION:
+        sched_autonomy.append_run(
+            sched_dir,
+            sched_autonomy.make_run_record(
+                task_id, "goal-budget", autonomy,
+                duration_s=round(time.monotonic() - t0, 3),
+                goal_field=gplan.goal_field,
+            ),
         )
-        if on_done is not None:
-            try:
-                on_done(task, False, str(err_file))
-            except Exception:  # 通知钩子失败不影响任务异常传播
-                pass
-        raise
+        _notify_on_done(on_done, task, False, gplan.notify_detail, "skipped")
+        return
+    if gplan is not None and gplan.mode.startswith("skip-"):
+        # blocked/paused/终态：本 tick 静默跳过（无 runs 行、无通知）
+        return
 
-    file_path = save_path / f"{task['id']}-{stamp}.md"
-    header = f"# {task['id']} — {stamp}\n\n"
-    thread_id = f"sched-{task['id']}"
-    virtual_path = f"/vault/Inbox/{file_path.name}"
-    pre_exists, pre_content = inbox_snapshots.read_pre_state(config.vault_path, virtual_path)
-    inbox_snapshots.record_write(
-        project_root(),
-        thread_id=thread_id,
-        checkpoint_id=f"sched-{task['id']}-{stamp}",
-        virtual_path=virtual_path,
-        pre_exists=pre_exists,
-        pre_content=pre_content,
-    )
+    attempt = 0  # 工单 06：瞬时失败重试（MAX_RUN_ATTEMPTS = 首跑 + 1 次重试）
+    while True:
+        attempt += 1
+        verdict_rec = None
+        pending_file: Path | None = None
+        try:
+            prompt = task["task"]
+            req = task.get("requirements", "")
+            if req:
+                prompt = f"{prompt}\n\n要求：{req}"
+            if gplan is not None and gplan.prompt_suffix:
+                prompt = f"{prompt}\n\n{gplan.prompt_suffix}"
+
+            # #107: 定时回合 tid 走 turn ContextVar（门/插队判定源）；共享键写入已封死。
+            # finally 成对清理。
+            from src.jump_in_queue import set_current_thread_id
+
+            set_current_thread_id(sched_tid)
+            try:
+                result = agent.invoke(
+                    {"messages": [{"role": "user", "content": prompt}]},
+                    config={
+                        **commands.thread_config(sched_tid),
+                        "recursion_limit": max(10, int(getattr(config, "execution_max_steps", 200))),
+                    },
+                )
+            finally:
+                set_current_thread_id(None)
+            # 工单 03：invoke 后取本 thread 的 N 档流水线裁决记录（strict 档无记录，
+            # 全空是正常态）；strict / 无 state 时不取，避免误挂旧档残留记录。
+            if state is not None and autonomy != "strict":
+                verdict_rec = proxy_reviewer.latest_thread_record(state, sched_tid)
+            # HITL：定时任务无人审批。工单 03：proxy 档的中断落地 pending（无人可问），
+            # 不再当失败；strict 档 / 无共享 state 仍走下方失败路径。
+            # 注意：invoke 返回 dict，中断在 result["__interrupt__"]
+            # （旧 getattr(result, "interrupts") 死读已修）。
+            interrupts = (
+                (result.get("__interrupt__") if isinstance(result, dict) else None)
+                or getattr(result, "interrupts", None)
+                or []
+            )
+            if interrupts:
+                names = [
+                    a.get("name", "?")
+                    for i in interrupts
+                    for a in ((getattr(i, "value", None) or {}).get("action_requests") or [])
+                ]
+                if autonomy in ("proxy", "proxy+review") and state is not None:
+                    pending_file = _write_pending_marker(
+                        save_path, task_id, stamp, task, names, verdict_rec
+                    )
+                    gfin = sched_goals.finish_goal_run(task, gplan)
+                    sched_autonomy.append_run(
+                        sched_dir,
+                        sched_autonomy.make_run_record(
+                            task_id,
+                            "pending",
+                            autonomy,
+                            verdict_rec=verdict_rec,
+                            duration_s=round(time.monotonic() - t0, 3),
+                            goal_field=(gfin.field if gfin else ""),
+                        ),
+                    )
+                    if autonomy == "proxy+review" and verdict_rec:
+                        sched_autonomy.append_review(
+                            sched_dir,
+                            sched_autonomy.make_review_record(task_id, verdict_rec),
+                        )
+                    _cleanup_thread(agent, task_id)
+                    _notify_on_done(on_done, task, False, str(pending_file), "pending")
+                    return
+                raise HitlInterruptError(
+                    f"任务 {task['id']} 触发了需人工审批的操作（{', '.join(names)}），"
+                    "定时任务无审批交互，已跳过。可在 javis.json permissions 设为 allow。"
+                )
+            texts = [m.content for m in result["messages"] if getattr(m, "type", "") == "ai"]
+            if not texts:
+                raise RuntimeError(f"任务 {task['id']} 未产出 AI 回答")
+            body = texts[-1]
+            break  # 工单 06：成功——落产物（重试只在失败时发生）
+        except Exception as exc:
+            if attempt < MAX_RUN_ATTEMPTS and not isinstance(exc, HitlInterruptError):
+                print(
+                    f"[定时任务 {task_id}] 瞬时失败（{exc!r}），{RUN_RETRY_DELAY_S:.0f}s 后重试（第 {attempt}/{MAX_RUN_ATTEMPTS} 次）",
+                    file=sys.stderr, flush=True,
+                )
+                time.sleep(RUN_RETRY_DELAY_S)
+                continue
+            err = traceback.format_exc()
+            print(f"[定时任务 {task['id']}] 执行失败:\n{err}", file=sys.stderr, flush=True)
+            err_file = save_path / f"{task['id']}-{stamp}.error.md"
+            err_file.write_text(
+                f"# 定时任务失败 — {task['id']} — {stamp}\n\n"
+                f"任务：{task.get('task', '')}\n\n```\n{err}\n```\n",
+                encoding="utf-8",
+            )
+            gfin = sched_goals.finish_goal_run(task, gplan)
+            sched_autonomy.append_run(
+                sched_dir,
+                sched_autonomy.make_run_record(
+                    task_id,
+                    "failed",
+                    autonomy,
+                    verdict_rec=verdict_rec,
+                    duration_s=round(time.monotonic() - t0, 3),
+                    error=err[:2000],
+                    goal_field=(gfin.field if gfin else ""),
+                ),
+            )
+            _notify_on_done(on_done, task, False, str(err_file), "failed")
+            raise
+
+    file_path = save_path / f"{task_id}-{stamp}.md"
+    header = f"# {task_id} — {stamp}\n\n"
+    thread_id = sched_tid
+    # 工单 10：仅 vault 内目标写 inbox 快照（快照服务 /rollback；virtual_path 按
+    # 实际相对位置动态推导，顺修旧版 Inbox 硬编码一层错位）；workspace / 裸相对
+    # 目标 0 行快照，不污染 vault 回退语义。
+    vault_root = Path(config.vault_path).resolve() if config.vault_path else None
+    if vault_root is not None and file_path.is_relative_to(vault_root):
+        virtual_path = "/vault/" + file_path.relative_to(vault_root).as_posix()
+        pre_exists, pre_content = inbox_snapshots.read_pre_state(
+            config.vault_path, virtual_path
+        )
+        inbox_snapshots.record_write(
+            project_root(),
+            thread_id=thread_id,
+            checkpoint_id=f"sched-{task_id}-{stamp}",
+            virtual_path=virtual_path,
+            pre_exists=pre_exists,
+            pre_content=pre_content,
+        )
     file_path.write_text(header + body, encoding="utf-8")
 
-    _cleanup_thread(agent, task["id"])
+    _cleanup_thread(agent, task_id)
 
-    if on_done is not None:
+    # #149 工单 03：runs.jsonl ok 行 + proxy+review 档 reviews.jsonl 行 +
+    # 断路器闭合 → 任务降级 strict（仅成功路径做后置检查；last-event-wins，
+    # 恢复走 sched_autonomy.restore_task）。
+    gfin = sched_goals.finish_goal_run(
+        task, gplan, artifact_path=str(file_path)
+    ) if gplan else None
+    sched_autonomy.append_run(
+        sched_dir,
+        sched_autonomy.make_run_record(
+            task_id,
+            "ok",
+            autonomy,
+            verdict_rec=verdict_rec,
+            duration_s=round(time.monotonic() - t0, 3),
+            goal_field=(gfin.field if gfin else ""),
+        ),
+    )
+    if autonomy == "proxy+review" and verdict_rec:
+        sched_autonomy.append_review(
+            sched_dir, sched_autonomy.make_review_record(task_id, verdict_rec)
+        )
+    if (
+        state is not None
+        and autonomy != "strict"
+        and proxy_reviewer.breaker_tripped(state, sched_tid)
+        and not sched_autonomy.is_downgraded(sched_dir, task_id)
+    ):
+        sched_autonomy.record_downgrade(sched_dir, task_id, "断路器闭合（3 连拒 / 50 窗 10 拒）")
+
+    if gfin is not None and gfin.suppress_ok:
+        # 工单 07 G3：blocked / 预算终态不算正常成功，改发降级通知
+        _notify_on_done(on_done, task, False, gfin.detail, "skipped")
+    else:
+        _notify_on_done(on_done, task, True, str(file_path), "ok")
+
+
+
+def run_task_now(agent, config: Config, task: dict, on_done=None) -> threading.Thread:
+    """工单 05：立即触发一次定时任务执行（面板「立即运行」按钮），不经 cron。
+
+    与 cron tick 共用同一执行 kernel（_run_task）= 同一执行路径与审计
+    （.error.md / runs.jsonl 行 / on_done 通知渠道全同）。后台 daemon 线程
+    执行，kernel 失败路径 re-raise 在此被吞（审计已先行落盘 + on_done 已
+    触发），不炸调用侧（面板 / 调用者）。返回 Thread（name=javis-now-{id}，
+    测试可 join；生产侧 fire-and-forget）。
+    """
+    task_id = str(task.get("id") or "now")
+
+    def _runner() -> None:
         try:
-            on_done(task, True, str(file_path))
-        except Exception:  # 通知钩子失败不影响任务结果
+            _run_task(agent, config, task, on_done=on_done)
+        except Exception:  # noqa: BLE001
+            # kernel 已打印 traceback、落 .error.md + runs failed 行并触发
+            # on_done(False)；此处吞掉 re-raise，daemon 线程不留栈。
             pass
+
+    th = threading.Thread(target=_runner, name=f"javis-now-{task_id}", daemon=True)
+    th.start()
+    return th
+
+def _write_pending_marker(
+    save_path: Path, task_id: str, stamp: str, task: dict, names: list, verdict_rec
+) -> Path:
+    """工单 03：pending 标记文件（待审批工具名 + AI 判定注记 + 暂停说明）。
+
+    返回标记路径；写失败向上抛（外层 except 结算为 failed 并补 runs 审计行）。
+    """
+    pending_file = save_path / f"{task_id}-{stamp}.pending.md"
+    lines = [
+        f"# 定时任务 pending — {task_id} — {stamp}",
+        "",
+        f"任务：{str(task.get('task', '')).strip()}",
+        "",
+        f"待审批工具：{', '.join(names) if names else '（未知）'}",
+    ]
+    rec = verdict_rec if isinstance(verdict_rec, dict) else {}
+    if rec.get("verdict") or rec.get("reasoning"):
+        lines += [
+            "",
+            "AI 判定："
+            f"{str(rec.get('verdict') or '未知')}"
+            f"（风险 {str(rec.get('risk_class') or '未知')}，"
+            f"置信度 {str(rec.get('confidence') or '未知')}）",
+            f"理由：{str(rec.get('reasoning') or '').strip()}",
+        ]
+    lines += ["", "定时任务无审批交互，本回合暂停 pending。", ""]
+    pending_file.write_text("\n".join(lines), encoding="utf-8")
+    return pending_file
 
 
 def _cleanup_thread(agent, task_id: str):
@@ -221,7 +927,7 @@ def register_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done
     for task in tasks:
         cron = task.get("cron", "0 8 * * *")
         scheduler.add_job(
-            _run_task,
+            _idle_gated_run,  # 工单 06：cron tick 走空闲门控（run_task_now 仍直调锁 wrapper）
             CronTrigger.from_crontab(cron),
             args=[agent, config, task, on_done],
             id=f"javis-{task['id']}",
@@ -266,10 +972,19 @@ def register_dream_job(scheduler: BackgroundScheduler, agent, config: Config) ->
 
 
 def make_scheduler(agent, config: Config, on_done=None) -> BackgroundScheduler:
-    """装配调度器：为每个 enabled 任务注册 CronTrigger + 梦境沉淀任务。"""
+    """装配调度器：cron 任务 + 一次性 (at) 任务 + 梦境沉淀 + catch-up 补跑 + 周度元规划。
+    实例登记 _LIVE_SCHEDULERS（archive_at_task 终态移除 at job）；
+    启动时对窗口回跑一次 catch-up 补跑（工单 06）。"""
     scheduler = BackgroundScheduler()
     register_jobs(scheduler, agent, config, on_done=on_done)
+    register_at_jobs(scheduler, agent, config, on_done=on_done)
     register_dream_job(scheduler, agent, config)
+    from src import sched_meta
+
+    sched_meta.register_meta_job(scheduler, config)
+    if scheduler not in _LIVE_SCHEDULERS:
+        _LIVE_SCHEDULERS.append(scheduler)
+    run_catch_ups(agent, config, on_done=on_done)
     return scheduler
 
 
@@ -282,9 +997,17 @@ def reload_schedules(scheduler: BackgroundScheduler, agent, config: Config, on_d
         if job.id.startswith("javis-"):
             job.remove()
     registered = register_jobs(scheduler, agent, config, on_done=on_done)
+    at_lines = register_at_jobs(scheduler, agent, config, on_done=on_done)
     dream_line = register_dream_job(scheduler, agent, config)
-    if not registered:
-        return f"已重载：schedules/ 下无 enabled 定时任务。 {dream_line}。"
+    from src import sched_meta
+
+    meta_line = sched_meta.register_meta_job(scheduler, config)
+    if not registered and not at_lines:
+        return f"已重载：schedules/ 下无 enabled 定时任务。 {dream_line} {meta_line}。"
     lines = [f"已重载 {len(registered)} 个定时任务:"] + [f"  - {r}" for r in registered]
+    if at_lines:
+        lines.append(f"已重载 {len(at_lines)} 个一次性 (at) 任务:")
+        lines += [f"  - {a}" for a in at_lines]
     lines.append(f"  - {dream_line}")
+    lines.append(f"  - {meta_line}")
     return "\n".join(lines)

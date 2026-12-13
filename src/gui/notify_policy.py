@@ -18,6 +18,7 @@ class TaskDoneEvent:
     thread_id: str = ""  # 会话 tid 或 "sched-<task_id>"
     ok: bool = True
     detail: str = ""  # 结果/错误文件路径等补充信息
+    status: str = ""  # 工单 10：ok/failed/pending/skipped；空=按 ok 回落旧文案（向后兼容）
     title: str = ""  # 缺省按 kind+ok 生成
 
     def __post_init__(self) -> None:
@@ -30,6 +31,10 @@ class TaskDoneEvent:
             task_id = (
                 self.thread_id[6:] if self.thread_id.startswith("sched-") else self.thread_id
             )
+            if self.status == "pending":
+                return f"定时任务 {task_id} 等待审批（pending）"
+            if self.status == "skipped":
+                return f"定时任务 {task_id} 已跳过"
             return f"定时任务 {task_id} {ok_word}"
         return f"会话回合{ok_word}"
 
@@ -98,6 +103,10 @@ def policy_log_line(policy: "NotificationPolicy") -> str:
     )
 
 
+# 工单 10：状态词映射；status 空时回落旧文案
+STATUS_ZH = {"ok": "成功", "failed": "失败", "pending": "等待审批", "skipped": "已跳过"}
+
+
 def voice_text(ev: TaskDoneEvent) -> str:
     """语音播报文本 = 标题（＋detail 非空时「，详情：…」）。"""
     text = ev.title or "任务完成"
@@ -124,7 +133,7 @@ def email_content(ev: TaskDoneEvent) -> str:
         f"项目：{ev.root or '-'}",
         f"会话/任务：{task_id}" if ev.kind == "scheduled" else f"会话：{ev.thread_id or '-'}",
         f"结果文件：{ev.detail}" if ev.detail else "结果：-（无补充信息）",
-        "状态：成功" if ev.ok else "状态：失败",
+        f"状态：{STATUS_ZH[ev.status] if ev.status in STATUS_ZH else ('成功' if ev.ok else '失败')}",
     ]
     return "\n".join(lines)
 

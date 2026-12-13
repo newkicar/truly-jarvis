@@ -67,7 +67,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     ensure_user_home()
 
     argv = argv if argv is not None else sys.argv[1:]
-    enable_mcp = "--mcp" in argv
+    # #160: 无 --mcp flag 时传「未指定」(None) → runtime 层按 config.mcp_enabled 解析（缺省 True）
+    enable_mcp = True if "--mcp" in argv else None
     enable_scheduled = "--scheduled" in argv
 
     from src.gui import llm_config

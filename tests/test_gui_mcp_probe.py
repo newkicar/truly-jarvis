@@ -117,20 +117,49 @@ def test_about_to_show_refills_after_config_change(qapp, monkeypatch):
         cleanup_home(home)
 
 
-def test_not_injected_overlay(qapp, monkeypatch):
-    """未带 --mcp 启动：顶层「未启用」提示行 + 逐 server「未加载进 agent」。"""
+def test_not_injected_overlay_config_disabled(qapp, monkeypatch):
+    """#160：mcp_enabled=false（配置关闭态）→ 顶层「配置关闭（mcp_enabled=false）」提示行
+    + 逐 server「未加载进 agent」；提示行禁用。"""
+    win, rt = make_window(qapp, monkeypatch, injected=False)
+    home = rt._home
+    try:
+        rt.config.mcp_enabled = False
+        m = QMenu()
+        win._populate_mcp_menu(m)
+        top = [a for a in m.actions() if a.text() and a.menu() is None]
+        hint = [a for a in top if "配置关闭（mcp_enabled=false）" in a.text()]
+        assert hint and not hint[0].isEnabled()
+        subs = m.findChildren(QMenu)
+        assert len(subs) == 4
+        for s in subs:
+            assert "（已停用）" in s.title() or "未加载进 agent" in s.title()
+    finally:
+        cleanup_home(home)
+
+
+def test_not_injected_generic_hint_when_mcp_enabled_not_false(qapp, monkeypatch):
+    """#160：未注入但 mcp_enabled 非 false（其他原因）→ 通用「MCP 未启用」提示行。"""
     win, rt = make_window(qapp, monkeypatch, injected=False)
     home = rt._home
     try:
         m = QMenu()
         win._populate_mcp_menu(m)
         top = [a for a in m.actions() if a.text() and a.menu() is None]
-        hint = [a for a in top if "未启用 --mcp" in a.text()]
+        hint = [a for a in top if "MCP 未启用" in a.text()]
         assert hint and not hint[0].isEnabled()
-        subs = m.findChildren(QMenu)
-        assert len(subs) == 4
-        for s in subs:
-            assert "（已停用）" in s.title() or "未加载进 agent" in s.title()
+    finally:
+        cleanup_home(home)
+
+
+def test_injected_no_disabled_hint(qapp, monkeypatch):
+    """#160：已注入（flag/配置开启）→ 无「配置关闭 / MCP 未启用」提示行。"""
+    win, rt = make_window(qapp, monkeypatch, injected=True)
+    home = rt._home
+    try:
+        m = QMenu()
+        win._populate_mcp_menu(m)
+        texts = [a.text() for a in m.actions() if a.text() and a.menu() is None]
+        assert not any(("配置关闭" in t) or ("MCP 未启用" in t) for t in texts)
     finally:
         cleanup_home(home)
 

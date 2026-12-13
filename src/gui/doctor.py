@@ -130,23 +130,27 @@ def build_doctor_report(
         )
     if mcp_tool_count is None:
         servers = (config.mcps or {}).get("servers", {})
-        rows.append(
-            DoctorRow(
-                "可选依赖", "MCP", STATUS_OK,
-                f"配置 {len(servers)} 个 server（未启用 --mcp 或未加载）"
-                if servers
-                else "未配置 mcps.servers（基础客户端零 MCP）",
+        # #160: 配置关闭态（mcp_enabled=false）单独成行；「未配置 MCP」仍是零副作用基线
+        if servers and getattr(config, "mcp_enabled", True) is False:
+            detail = (
+                f"配置关闭（mcp_enabled=false）：{len(servers)} 个 server 不会注入 agent，"
+                "探测仅验证连通性"
             )
-        )
+        elif servers:
+            detail = f"配置 {len(servers)} 个 server（未加载进 agent）"
+        else:
+            detail = "未配置 mcps.servers（基础客户端零 MCP）"
+        rows.append(DoctorRow("可选依赖", "MCP", STATUS_OK, detail, ""))
     else:
-        rows.append(
-            DoctorRow(
-                "可选依赖", "MCP", STATUS_OK,
-                f"已加载 {mcp_tool_count} 个 MCP 工具（server 前缀）"
-                if mcp_tool_count
-                else "MCP 0 工具（未启用或连接失败=警告跳过，不影响启动）",
-            )
-        )
+        # #160: 0 工具分三态：配置关闭 / 连接失败或无工具 / （servers 空=注入但零工具，正常）
+        if not mcp_tool_count:
+            if getattr(config, "mcp_enabled", True) is False:
+                detail = "MCP 0 工具（配置关闭 mcp_enabled=false，工具对 agent 不可见）"
+            else:
+                detail = "MCP 0 工具（未启用或连接失败=警告跳过，不影响启动）"
+        else:
+            detail = f"已加载 {mcp_tool_count} 个 MCP 工具（server 前缀）"
+        rows.append(DoctorRow("可选依赖", "MCP", STATUS_OK, detail, ""))
 
     # ---- 记忆路径（dotdir：项目级 .jarvis/memory 缺省；~/.jarvis 全局目录仍展示）
     home = user_home()

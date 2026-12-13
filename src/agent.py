@@ -42,6 +42,7 @@ from src.permissions import (
     build_permission_interrupts_extended,
     build_permission_interrupts_from_state,
     inject_hard_sandbox_state,
+    inject_proxy_decide,
     inject_proxy_review_deps,
     inject_proxy_rules,
     inject_proxy_tiers,
@@ -475,6 +476,7 @@ def build_agent(  # noqa: C901
     )
     # #121 P2: execution-trust tier policy (config.proxy_tiers) into shared state
     inject_proxy_tiers(permission_state, config.proxy_tiers)
+    inject_proxy_decide(permission_state, config.proxy_floor_patterns, config.proxy_neutral_as)
     deny_middleware = build_permission_deny_middleware(permission_state)
     deprecated_guard = DeprecatedPathMiddleware()
     from src.system_context_enforcer import SystemContextEnforcerMiddleware
@@ -781,6 +783,10 @@ def build_agent(  # noqa: C901
         jump_in_registry=jump_in_registry,
         profile_spec=profile_spec,
     ))
+    # #149 工单 03: 定时任务 autonomy 执行——scheduler 经
+    # getattr(agent, "permission_state") 读共享 state（prepare_proxy_state 置
+    # proxy 档 / 断路器 / runs 审计），与 yolo/proxy 同一引用零重建语义。
+    setattr(compiled, "permission_state", permission_state)
     return compiled
 
 def create_jarvis(

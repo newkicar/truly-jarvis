@@ -59,6 +59,8 @@ GLOBAL_DEFAULTS: dict = {
     "goals": {"max_turns": 200},
     "tui": {"copy_on_select": True},
     "share_agent_skills": True,
+    # #160: GUI MCP 注入开关（双击 exe 开箱可用：缺省 True，配了 servers 即生效）
+    "mcp_enabled": True,
 }
 
 # #18: 裁决层（proxy.review，LLM 替我审批）缺省配置。
@@ -233,6 +235,8 @@ class Config:
     goals_token_budget: int | None = None
     # issue-12: ~/.agents/skills 共享 skill 层开关（默认 True；非布尔值回落 True 并告警）
     share_agent_skills: bool = True
+    # #160: GUI MCP 注入开关（jarvis.json 顶层 mcp_enabled，项目级；缺省 True，切项目自动重解析）
+    mcp_enabled: bool = True
     # #18: 裁决层（proxy.review）完整配置 dict（缺键已由 resolve_proxy_review 补齐），
     # 注入共享 permission state 供 #19 LLM 裁决 middleware 消费；缺省 = PROXY_REVIEW_DEFAULTS 深拷贝
     proxy_review: dict = field(default_factory=dict)
@@ -245,6 +249,10 @@ class Config:
     # injected into the shared permission state; P4b will honor "allow",
     # P2 only honors "deny")
     proxy_tiers: dict = field(default_factory=dict)
+    # #149 工单 01: 代理决策核心（jarvis.json proxy.floor_patterns 原样透传，
+    # None = 5 种子族；proxy.neutral_as 归一 n/s/s-no-structural，缺省 n = 现状不变）
+    proxy_floor_patterns: object = None
+    proxy_neutral_as: str = "n"
     # #126 P4b: 硬沙箱配置（jarvis.json 顶层 sandbox 键，resolve_sandbox_config 解析；
     # 缺省 hard=True + write_roots project/temp + network_default_off=True）
     sandbox: dict = field(default_factory=dict)
@@ -584,6 +592,11 @@ def load_config(  # noqa: C901
     if not isinstance(share_agent_skills, bool):
         logging.warning("share_agent_skills 非布尔，回落默认 True: %r", share_agent_skills)
         share_agent_skills = True
+    # #160: mcp_enabled 缺省 True（配了 servers 即生效）；非布尔 fail-soft 回落 True 并告警
+    mcp_enabled = data.get("mcp_enabled", True)
+    if not isinstance(mcp_enabled, bool):
+        logging.warning("mcp_enabled 非布尔，回落默认 True: %r", mcp_enabled)
+        mcp_enabled = True
 
     # #111: /model 模型候选（jarvis.json models 段；条目 str 或 {"name":..., "reasoning":...}；
     # 归一为 {name, reasoning|None}，坏条目丢弃并告警；缺省空列表 = 现状零变化）
@@ -619,6 +632,10 @@ def load_config(  # noqa: C901
     proxy_danger_rules = proxy_cfg.get("danger_rules")
     # #121 P2: execution-trust tier policy table (proxy.tiers)
     proxy_tiers = resolve_proxy_tiers(proxy_cfg.get("tiers"))
+    # #149 工单 01: 地板清单（原样透传，注入时归一）+ neutral_as 旋钮（缺省 n）
+    from src.proxy_decide import normalize_neutral_as
+    proxy_floor_patterns = proxy_cfg.get("floor_patterns")
+    proxy_neutral_as = normalize_neutral_as(proxy_cfg.get("neutral_as"))
     # #126 P4b: 硬沙箱配置（jarvis.json 顶层 sandbox 键，非 proxy 段）
     sandbox = resolve_sandbox_config(data.get("sandbox"))
     pricing_cfg = data.get("pricing")
@@ -657,10 +674,13 @@ def load_config(  # noqa: C901
         goals_max_turns=goals_max_turns,
         goals_token_budget=goals_token_budget,
         share_agent_skills=share_agent_skills,
+        mcp_enabled=mcp_enabled,
         proxy_review=proxy_review,
         proxy_safe_rules=proxy_safe_rules,
         proxy_danger_rules=proxy_danger_rules,
         proxy_tiers=proxy_tiers,
+        proxy_floor_patterns=proxy_floor_patterns,
+        proxy_neutral_as=proxy_neutral_as,
         # #126 P4b
         sandbox=sandbox,
         execution_auto_compact_on_overflow=auto_compact_on_overflow,

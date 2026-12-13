@@ -28,6 +28,10 @@ ALLOW_JSON = '{"risk": "low", "authorization": "low", "rationale": "低危"}'
 CRITICAL_JSON = '{"risk": "critical", "authorization": "critical", "rationale": "不可逆"}'
 ASK_JSON = '{"risk": "high", "authorization": "low", "rationale": "定不了"}'
 
+# #149 工单 02：AI 主判新语义（verdict/reasoning/confidence/risk_class）
+SAFE_JSON = '{"verdict": "safe", "reasoning": "只读操作", "confidence": "high", "risk_class": ""}'
+RISKY_JSON = '{"verdict": "risky", "reasoning": "风险操作", "confidence": "high", "risk_class": "破坏性"}'
+
 # 每个 gated 工具各取一组「基础动作维持 ask」的参数（#54 地板已移除；execute 未命中只读表）
 _GATE_ARGS = {
     "execute": {"command": "curl http://example.com"},
@@ -388,21 +392,20 @@ def test_yolo_short_circuit_zero_model(env):
     assert state[PROXY_REVIEW_LAST_KEY] == {}
 
 
-def test_proxy_file_write_no_floor_goes_reviewer(env):
-    """#54：地板随 proxy_auto_allow 移除——proxy 下根内写不再自动放行。
+def test_proxy_file_write_never_enters_pipeline(env):
+    """#149 工单 02 双轴不变量：文件工具（write_file/edit_file/delete）不入
+    N 判定流水线——proxy 下根内写维持基础 ask，零模型调用、LAST 保持空。
 
-    基础动作维持 ask，进入 LLM 裁决层：裁决 allow（low 风险）时 when=False
-    但模型被调用一次并落 LAST 记录；zero-model 仅 yolo/只读启发式路径享有。
+    （legacy #54 语义「根内写进入 LLM 裁决层」被工单 02 取代：裁决层升级为
+    execute-only N 流水线，文件工具保持 ask 语义逐字节不变。）
     """
-    model = FakeModel(content=ALLOW_JSON)
+    model = FakeModel(content=SAFE_JSON)
     io, state = _make_state(env, model)
     req = _req("write_file", {"file_path": "notes.md", "content": "x"})
-    # 根内 write_file → 基础 ask → 裁决层自动放行（low 风险）→ when False，模型调 1 次
-    assert io["write_file"]["when"](req) is False
-    assert model.calls == 1
-    last = state[PROXY_REVIEW_LAST_KEY]
-    assert last["tool"] == "write_file"
-    assert last["outcome"] == "allow"
+    # 根内 write_file → 基础 ask（流水线不跑）→ when True，模型零调用
+    assert io["write_file"]["when"](req) is True
+    assert model.calls == 0
+    assert state[PROXY_REVIEW_LAST_KEY] == {}
 
 
 def test_explicit_deny_no_when(env):
@@ -432,20 +435,33 @@ def test_proxy_thread_off_gate_inert(env):
 # ---------- when 谓词端到端 ----------
 
 def test_when_low_verdict_auto_allows(env):
-    model = FakeModel(content=ALLOW_JSON)
+    """工单 02：N 命令 + AI 主判 safe（high）→ 自动放行（when False），
+    LAST 记录 verdict/confidence/cmd，审计行 1 条（G3 键齐全）。"""
+    model = FakeModel(content=SAFE_JSON)
     io, state = _make_state(env, model)
     args = _GATE_ARGS["execute"]
     assert io["execute"]["when"](_req("execute", args)) is False
-    assert state[PROXY_REVIEW_LAST_KEY]["outcome"] == "allow"
+    last = state[PROXY_REVIEW_LAST_KEY]
+    assert last["outcome"] == "allow"
+    assert last["verdict"] == "safe"
+    assert last["confidence"] == "high"
+    assert last["cmd"] == "curl http://example.com"
     assert len(_audit_lines(env.audit)) == 1
 
 
-def test_when_critical_verdict_keeps_interrupt(env):
-    model = FakeModel(content=CRITICAL_JSON)
+def test_when_risky_verdict_denies_neutral(env):
+    """工单 02：AI 主判 risky → N 自动拒绝（when False，无 HITL 弹窗），
+    LAST/审计行携带 verdict + risk_class。legacy「critical verdict keeps
+    interrupt」（文件工具入裁决层）被取代：interrupt 只保留给 floor / 断路器
+    / 覆盖上限路径。"""
+    model = FakeModel(content=RISKY_JSON)
     io, state = _make_state(env, model)
-    args = _GATE_ARGS["delete"]
-    assert io["delete"]["when"](_req("delete", args)) is True
-    assert state[PROXY_REVIEW_LAST_KEY]["outcome"] == "deny"
+    args = _GATE_ARGS["execute"]
+    assert io["execute"]["when"](_req("execute", args)) is False
+    last = state[PROXY_REVIEW_LAST_KEY]
+    assert last["outcome"] == "deny"
+    assert last["verdict"] == "risky"
+    assert last["risk_class"] == "破坏性"
     assert len(_audit_lines(env.audit)) == 1
 
 
@@ -460,11 +476,20 @@ def test_enabled_false_inert(env):
     assert state[PROXY_REVIEW_LAST_KEY] == {}
 
 
-def test_no_model_inert(env):
+def test_no_model_fail_closed(env):
+    """D7 fail-closed：裁决层无模型（LLM 不可用）→ N 一律 deny、绝不
+    auto-allow；LAST 记录 verdict 空 + fail-closed 注记，审计行 1 条
+    （ai_used=False，G3 键齐全）。"""
     io, state = _make_state(env, None)
     args = _GATE_ARGS["execute"]
-    assert io["execute"]["when"](_req("execute", args)) is True
-    assert state[PROXY_REVIEW_LAST_KEY] == {}
+    assert io["execute"]["when"](_req("execute", args)) is False
+    last = state[PROXY_REVIEW_LAST_KEY]
+    assert last["outcome"] == "deny"
+    assert last["verdict"] == ""
+    assert "fail-closed" in last["note"]
+    lines = _audit_lines(env.audit)
+    assert len(lines) == 1
+    assert lines[0]["ai_used"] is False
 
 
 # ---------- 提示词装配 ----------

@@ -399,7 +399,34 @@ def main(argv=None) -> int:  # noqa: C901
             jump_in_registry=registry,
         )
 
-        sched = scheduler.make_scheduler(agent, config)
+        _app_box: dict = {}
+
+        def _sched_done_notify(task, ok, detail, status=""):
+            """定时任务完成通知（工单 10）：TUI→notify / CLI→stderr；thread_id = sched-<id>。"""
+            eff = status or ("ok" if ok else "failed")
+            try:
+                from src.gui.notify_policy import NotificationPolicy, TaskDoneEvent, TaskNotifier
+
+                ev = TaskDoneEvent(
+                    kind="scheduled",
+                    root=str(config.project_root),
+                    thread_id=f"sched-{task.get('id', '?')}",
+                    ok=bool(ok),
+                    detail=str(detail or ""),
+                    status=eff,
+                )
+                TaskNotifier(
+                    None, NotificationPolicy.from_config(getattr(config, "notifications", None))
+                ).fire(ev)
+                app = _app_box.get("app")
+                if app is not None:
+                    app.call_from_thread(lambda: app.notify(ev.title, title="定时任务通知"))
+                else:
+                    print(f"[定时任务] {ev.title}: {detail}", file=sys.stderr, flush=True)
+            except Exception:
+                pass
+
+        sched = scheduler.make_scheduler(agent, config, on_done=_sched_done_notify)
         sched.start()
         # #143: checkpoint 保留策略 GC daemon（幂等注册表；触发点1=启动即跑一次；
         # 空闲 30min 触发点2 由 daemon 自驱动；P0 高水位接缝 on_high_watermark 属 #144-D）
@@ -432,7 +459,7 @@ def main(argv=None) -> int:  # noqa: C901
                     startup_lines.append(
                         f"警告：IME 输入通道状态 {status}；中文输入可能受影响，详见 /doctor。"
                     )
-                JarvisApp(
+                app = JarvisApp(
                     config,
                     agent,
                     permission_state,
@@ -441,7 +468,9 @@ def main(argv=None) -> int:  # noqa: C901
                     mcp_tool_count=len(mcp_tools),
                     startup_lines=startup_lines,
                     jump_in_registry=registry,
-                ).run()
+                )
+                _app_box["app"] = app
+                app.run()
             else:
                 _run_session(agent, thread_id, sched, permission_state, config)
         finally:

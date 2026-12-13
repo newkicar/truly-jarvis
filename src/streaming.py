@@ -306,7 +306,8 @@ def collect_interrupt_decisions(  # noqa: C901
                     from src.proxy_reviewer import record_override, review_last_record
 
                     rec = review_last_record(permission_state, inv.name, thread_id)
-                    if rec and rec.get("outcome") == "deny":
+                    # #149 工单 02：地板放行（override_eligible）越过 AI risky/dangerous 也记一次覆盖预算
+                    if rec and (rec.get("outcome") == "deny" or rec.get("override_eligible")):
                         record_override(permission_state, thread_id)
             elif decision == "reject":
                 _emit("approval_rejected", inv.name)
@@ -553,7 +554,22 @@ def _looks_like_image_rejection(exc: BaseException) -> bool:
     return getattr(exc, "status_code", None) in (400, 415, 422)
 
 
-def run_agent_turn(  # noqa: C901
+def run_agent_turn(agent, thread_id: str, user_input=None, **kwargs):
+    """#149 工单 06：薄封装——交互回合进/出标记 busy（供定时任务空闲门控）。
+
+    定时任务 kernel 直调 agent.invoke 不走这里（定时回合互不阻塞）；
+    这是交互回合的唯一入口，finally 保证异常后也清 busy。
+    """
+    from src import sched_idle
+
+    sched_idle.begin_turn(thread_id)
+    try:
+        return _run_agent_turn_impl(agent, thread_id, user_input=user_input, **kwargs)
+    finally:
+        sched_idle.end_turn(thread_id)
+
+
+def _run_agent_turn_impl(  # noqa: C901
     agent,
     thread_id: str,
     user_input: str | list | None = None,
