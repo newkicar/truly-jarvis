@@ -908,15 +908,37 @@ def test_run_agent_turn_auto_compact_second_overflow_falls_back():
 
 
 def test_run_agent_turn_auto_compact_failure_falls_back():
-    """#32: compact 返回失败文案 → 提示失败文本、不再重试 stream、异常上抛。"""
+    """#32 + #171 G3: compact 返回失败文案（未写回）→ 状态行提示、不再重试 stream，
+    带标记异常 AutoCompactFailedError 上抛（携带原始超限异常 original）。"""
     agent = _OverflowAgent(fail_times=99)
     agent.compact_result = "消息太少（2 条；至少 4 条），无需压缩"
     statuses: list = []
-    with pytest.raises(ValueError, match="maximum context length"):
+    with pytest.raises(streaming.AutoCompactFailedError, match="自动压缩失败"):
         _run_with_auto_compact(agent, "hi", statuses)
     assert len(agent.compact_calls) == 1
     assert len(agent.stream_calls) == 1
     assert any("消息太少" in s for s in statuses)
+
+
+def test_run_agent_turn_auto_compact_budget_failure_not_misreported():
+    """#171 G3: 压不进预算（历史未改动）→ AutoCompactFailedError 携带原始超限异常；
+    用户可见文案（失败提示 + 显示层短句）不含「已自动压缩」，且含 /delete-session。"""
+    agent = _OverflowAgent(fail_times=99)
+    agent.compact_result = (
+        "上下文压缩失败（历史未改动）：compact prompt 超出 token 预算（估算 40000 > 预算 100），"
+        "裁剪至骨架仍超限。"
+        "\n解决指引：① 本会话历史过大，/compact 无法压回预算内——执行 /delete-session 开新会话；"
+        "② 或调高 jarvis.json 的 context_limit 放宽预算。"
+    )
+    statuses: list = []
+    with pytest.raises(streaming.AutoCompactFailedError) as err_info:
+        _run_with_auto_compact(agent, "hi", statuses)
+    err = err_info.value
+    assert "maximum context length" in str(err.original)  # 携带原始超限异常
+    assert len(agent.stream_calls) == 1  # 失败后不重试
+    visible = " ".join(statuses + [streaming.format_agent_error(err)])
+    assert "已自动压缩" not in visible
+    assert "/delete-session" in visible
 
 
 def test_run_agent_turn_auto_compact_disabled_no_compact():
