@@ -1868,3 +1868,109 @@ def test_dispatch_usage_no_data_fallback():
     text, nt, rc = commands.dispatch_command(FakeDispatchAgent(), "tu", "/usage")
     assert text == usage.NO_DATA_TEXT
     assert nt is None and rc is None
+
+#
+# ---- #169: compact token 预算防护（compact prompt 自身超限时不再裸 400）----
+
+
+def _huge_compact_msgs(n: int = 200, size: int = 200):
+    """构造超大历史：user/JARVIS/tool 循环，工具结果占大头（#169 接缝）。"""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    msgs = []
+    for i in range(n):
+        msgs.append(HumanMessage(content=f"用户问题 {i} " + "a" * size))
+        msgs.append(AIMessage(content=f"JARVIS 回答 {i} " + "b" * size))
+        if i % 4 == 0:
+            msgs.append(
+                ToolMessage(
+                    content=f"工具结果 {i} " + "c" * size,
+                    name="execute",
+                    tool_call_id=f"tc-{i}",
+                )
+            )
+    return msgs
+
+
+def test_compact_token_budget_from_context_limit(monkeypatch):
+    """#169: 预算 = context_limit × 0.9；0/未知/读配异常 → 回落 131072。"""
+    import src.config as cfgmod
+
+    class _Cfg:
+        def __init__(self, limit):
+            self.context_limit = limit
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda: _Cfg(200000))
+    assert commands._compact_token_budget() == 180000  # 200000 × 0.9
+    monkeypatch.setattr(cfgmod, "load_config", lambda: _Cfg(0))
+    assert commands._compact_token_budget() == 117964  # 0 = 未知 → 131072 × 0.9
+
+    def _boom():
+        raise KeyError("MODEL_ID")
+
+    monkeypatch.setattr(cfgmod, "load_config", _boom)
+    assert commands._compact_token_budget() == 117964  # 异常回落，永不阻断 compact
+
+
+def test_compact_helpers_select_and_lines():
+    """#169: 二次裁剪助手——工具结果优先丢；trunc>0 截断带标记；trunc=0 留角色骨架。"""
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    msgs = _huge_compact_msgs()  # 450 条：400 user/JARVIS + 50 工具结果
+    full = commands._select_compact_messages(msgs, 200, drop_tools=False)
+    assert len(full) == 200
+    no_tool = commands._select_compact_messages(msgs, 200, drop_tools=True)
+    assert len(no_tool) == 200
+    assert not any(isinstance(m, ToolMessage) for m in no_tool)
+    # 文本截断：>600 打标记（标记含原文长度），0 = 骨架（仅角色标签）
+    one = [HumanMessage(content="x" * 700)]
+    lines = commands._compact_build_lines(one, str, 600)
+    assert lines == ["[用户] " + "x" * 600 + "…（截断，原文 700 字符）"]
+    skeleton = commands._compact_build_lines(one, str, 0)
+    assert skeleton == ["[用户] …"]
+
+
+def test_compact_prompt_over_budget_trims_secondarily(monkeypatch):
+    """#169: 超大历史 → compact prompt 超预算 → 二次裁剪（丢工具结果/减条数/降截断）后成功。
+
+    fake model 对超预算 prompt 抛 400：裁剪成功后 prompt ≤ 预算，400 永不发生。
+    """
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    class _BudgetBusterModel(FakeCompactModel):
+        def invoke(self, msgs):
+            est = count_tokens_approximately(msgs, chars_per_token=2.0)
+            if est > self.budget:
+                raise RuntimeError(
+                    "Error code: 400 - This model maximum context length is 131072 tokens. "
+                    "However, your prompt contains at least 131073 input tokens."
+                )
+            self.prompts.append([m.content for m in msgs])
+            from langchain_core.messages import AIMessage
+
+            return AIMessage(content=self.content)
+
+    model = _BudgetBusterModel(content="这是摘要内容")
+    model.budget = 4000  # 与 compact 同一估算口径
+    agent = FakeCompactAgent(_huge_compact_msgs(), model=model)
+    monkeypatch.setattr(commands, "_compact_token_budget", lambda: 4000)
+    text = commands.compact(agent, "t")
+    assert text.startswith("已压缩上下文")
+    role, human = model.prompts[-1]
+    assert count_tokens_approximately([role, human], chars_per_token=2.0) <= 4000
+    assert "已丢弃工具结果" in human  # 二次裁剪①：工具结果优先丢
+    assert "[工具:" not in human
+
+
+def test_compact_prompt_unfittable_explicit_failure(monkeypatch):
+    """#169: 裁剪到骨架仍超预算 → 跳过模型调用，返回明确失败文案（含 /delete-session），不裸抛 400。"""
+    model = FakeCompactModel()
+    agent = FakeCompactAgent(_huge_compact_msgs(), model=model)
+    monkeypatch.setattr(commands, "_compact_token_budget", lambda: 1)
+    text = commands.compact(agent, "t")
+    assert model.prompts == []  # 预算耗尽前不调模型
+    assert text.startswith("上下文压缩失败（历史未改动）")
+    assert "预算" in text
+    assert "/delete-session" in text
+    assert "maximum context length" not in text  # 不再裸吐 400 异常原文
+    assert agent.state_updates == []  # 历史未改动

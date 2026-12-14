@@ -936,6 +936,87 @@ def test_run_agent_turn_overflow_without_user_input_no_compact():
     with pytest.raises(ValueError, match="maximum context length"):
         _run_with_auto_compact(agent, None, statuses)
     assert not agent.compact_calls
+
+
+def test_run_agent_turn_auto_compact_huge_history_trims_in_place(monkeypatch):
+    """#169: 超大历史自动 compact——compact prompt 本身超模型预算时，裁剪循环
+    （丢工具结果/减条数/降截断→骨架）保证 compact prompt 不超限，不再裸 400；
+    自动压缩成功后回合继续。不 monkeypatch commands.compact（走真实裁剪路径），
+    只压小预算逼裁剪循环生效。"""
+    import src.commands as cmd
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.messages.utils import count_tokens_approximately
+    from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+    # 200×200 字超大历史（user/JARVIS 循环，~4 万字 → compact prompt 远超 400 预算）
+    huge = []
+    for i in range(100):
+        huge.append(HumanMessage(content=f"用户问题 {i} " + "a" * 200))
+        huge.append(AIMessage(content=f"JARVIS 回答 {i} " + "b" * 200))
+
+    class _BudgetModel:
+        """只记 prompt；预算由 commands._compact_token_budget 裁剪循环保证，永不 400。"""
+
+        def __init__(self):
+            self.prompts = []
+
+        def invoke(self, msgs):
+            self.prompts.append([m.content for m in msgs])
+            return AIMessage(content="这是摘要内容")
+
+    model = _BudgetModel()
+
+    class _HugeAgent:
+        checkpointer = None
+
+        def __init__(self):
+            self.stream_calls = []
+            self.state_updates = []
+            self._jarvis_model = model
+            self._first_fail = True
+
+        def stream_events(self, payload, *, version, config, control=None):
+            self.stream_calls.append(payload)
+            if self._first_fail:
+                self._first_fail = False
+                raise ValueError(
+                    "Error code: 400 - This model maximum context length is 131072 tokens. "
+                    "However, your prompt contains at least 131073 input tokens."
+                )
+            return _Stream([])
+
+        def get_state(self, cfg, *a, **k):
+            return type("Head", (), {"values": {"messages": huge}})()
+
+        def update_state(self, cfg, values, as_node=None, **k):
+            self.state_updates.append((cfg, values, as_node))
+
+    agent = _HugeAgent()
+    monkeypatch.setattr(cmd, "_compact_token_budget", lambda: 400)
+    statuses: list = []
+    ok = streaming.run_agent_turn(
+        agent,
+        "t169",
+        "请继续",
+        handle_interrupts=lambda _: None,
+        callbacks={
+            "on_subagent": lambda *a: None,
+            "on_tool_call": lambda *a: None,
+            "on_message_delta": lambda d: None,
+            "on_status": statuses.append,
+        },
+    )
+    assert ok.ok is True  # 自动压缩成功，任务继续（不 raise）
+    assert any("已自动压缩" in s for s in statuses)
+    assert len(agent.stream_calls) == 2  # 400 后重放用户输入
+    assert agent.state_updates, "compact 成功应整表重写（REMOVE_ALL + 摘要）"
+    cfg, values, as_node = agent.state_updates[0]
+    assert as_node is None
+    assert values["messages"][0].id == REMOVE_ALL_MESSAGES
+    # 裁剪循环保证末次 compact prompt ≤ 预算（与 fake 同一估算口径）
+    role, human = model.prompts[-1]
+    assert count_tokens_approximately([role, human], chars_per_token=2.0) <= 400
+
 # ---------- #24: LLM 调用 token 汇总（事件级汇总，含子代理会计） ----------
 
 

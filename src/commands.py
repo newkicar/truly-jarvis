@@ -1515,6 +1515,98 @@ def undo(agent, thread_id: str, n: int = 1) -> str:
     return f"已撤回 {n} 条消息（仅消息层；文件未动；HITL 悬挂已作废）{suffix}{_undo_file_hint(messages, cut)}"
 
 
+# ---- #169: compact token 预算防护（compact prompt 自身超模型上下文限时的二级裁剪阶梯）----
+_COMPACT_MSG_WINDOW = 200
+_COMPACT_MIN_COUNT = 10
+_COMPACT_TRUNC_STEPS = (600, 300, 150, 80, 40, 0)
+_COMPACT_SAFETY_FACTOR = 0.9
+_COMPACT_FALLBACK_LIMIT = 131072
+
+
+def _compact_token_budget() -> int:
+    """#169: compact prompt 的 token 预算 = context_limit × 0.9（未知/读配异常回落 131072）。
+
+    经 src.config 模块属性惰性读取（调用时 import，测试可 monkeypatch 该属性）；
+    任何异常回落默认限额，永不阻断 /compact。
+    """
+    limit = 0
+    try:
+        from src import config as _cfg_mod
+
+        limit = int(getattr(_cfg_mod.load_config(), "context_limit", 0) or 0)
+    except Exception:
+        limit = 0
+    if limit <= 0:
+        limit = _COMPACT_FALLBACK_LIMIT
+    return max(1, int(limit * _COMPACT_SAFETY_FACTOR))
+
+
+def _select_compact_messages(messages, count, drop_tools=False):
+    """#169: 取最近 count 条；drop_tools 先整体滤掉 ToolMessage 再取尾段。"""
+    from langchain_core.messages import ToolMessage
+
+    sel = messages
+    if drop_tools:
+        sel = [m for m in sel if not isinstance(m, ToolMessage)]
+    return sel[-count:]
+
+
+def _compact_message_tag(m) -> str:
+    """#169: 行首角色标签（[用户] / [JARVIS](+调用工具) / [工具:名] / [系统] / [ClassName]）。"""
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+    if isinstance(m, HumanMessage):
+        return "[用户]"
+    if isinstance(m, AIMessage):
+        calls = getattr(m, "tool_calls", None) or []
+        if calls:
+            return "[JARVIS]（调用工具: " + "、".join(str(c.get("name", "?")) for c in calls) + "）"
+        return "[JARVIS]"
+    if isinstance(m, ToolMessage):
+        return "[工具:%s]" % (getattr(m, "name", None) or "?")
+    if isinstance(m, SystemMessage):
+        return "[系统]"
+    return "[%s]" % type(m).__name__
+
+
+def _compact_build_lines(sel, content_text, trunc: int) -> list:
+    """#169: 逐条生成压缩行。
+
+    trunc > 0：超长截断并附原文长度标记（标记统计的是截断前 txt 长度）；
+    trunc = 0：只留角色骨架（标签 + 省略号）。空结果/工具调用/空消息保留空位标记。
+    """
+    from langchain_core.messages import ToolMessage
+
+    lines: list = []
+    for m in sel:
+        tag = _compact_message_tag(m)
+        if trunc <= 0:
+            lines.append(tag + " …")
+            continue
+        txt = content_text(getattr(m, "content", ""))
+        if len(txt) > trunc:
+            txt = txt[:trunc] + "…（截断，原文 %d 字符）" % len(txt)
+        if txt:
+            lines.append(tag + " " + txt)
+        elif isinstance(m, ToolMessage):
+            lines.append(tag + " （空结果）")
+        elif getattr(m, "tool_calls", None):
+            lines.append(tag + " （工具调用）")
+        else:
+            lines.append(tag + " （空消息）")
+    return lines
+
+
+def _compact_estimate_tokens(role: str, human_text: str) -> int:
+    """#169: compact prompt 的近似 token 估算（与测试/fake 模型同一口径，chars_per_token=2.0）。"""
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    return count_tokens_approximately(
+        [SystemMessage(role), HumanMessage(human_text)], chars_per_token=2.0
+    )
+
+
 def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C901
     """压缩当前会话历史为一条延续性摘要，写回 checkpointer（纯消息层；文件/Inbox 不动）。
 
@@ -1522,6 +1614,10 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
     ≤800 字中文摘要；成功后以 REMOVE_ALL_MESSAGES + SystemMessage 整表重写（与
     sanitize_history 同手法，随 checkpoint 持久化）。模型摘要为空 → 本地简摘兜底（消息层不动）；模型调用异常 → 返回解决指引，历史不动。
     guide 非空时追加用户倾向提示，压缩优先保留相关细节。
+    #169: compact prompt 自身超模型上下文限时不再裸 400——调用前按 context_limit × 0.9
+    估算 token 预算（未知/读配异常回落 131072），超预算走二级裁剪阶梯（丢工具结果 →
+    条数减半至 10 → 截断 600/300/150/80/40 → 单条留骨架）；裁剪至骨架仍超限则跳过
+    模型调用，返回明确失败文案（含 /delete-session 指引），历史未改动。
     """
     from langchain_core.messages import (
         AIMessage,
@@ -1540,8 +1636,8 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
     if len(messages) < 4:
         return f"消息太少（{len(messages)} 条；至少 4 条），无需压缩"
 
-    def content_text(m: BaseMessage) -> str:
-        c = getattr(m, "content", "")
+    def line_content(raw) -> str:
+        c = raw
         if isinstance(c, list):
             parts = []
             for b in c:
@@ -1552,29 +1648,8 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
             c = " ".join(p for p in parts if p)
         return str(c).strip()
 
-    lines: list[str] = []
-    for m in messages[-200:]:
-        if isinstance(m, HumanMessage):
-            txt = content_text(m)
-            lines.append(("[用户] " + txt) if txt else "[用户] （空消息）")
-        elif isinstance(m, AIMessage):
-            txt = content_text(m)
-            extra = ""
-            calls = getattr(m, "tool_calls", None) or []
-            if calls:
-                extra = "（调用工具: " + "、".join(str(c.get("name", "?")) for c in calls) + "）"
-            lines.append(("[JARVIS] " + txt) if txt else "[JARVIS] （工具调用）" + extra)
-        elif isinstance(m, ToolMessage):
-            name = getattr(m, "name", None) or "?"
-            lines.append("[工具:%s] %s" % (name, content_text(m)))
-        elif isinstance(m, SystemMessage):
-            lines.append("[系统] " + content_text(m))
-        else:
-            lines.append("[%s] %s" % (type(m).__name__, content_text(m)))
-
-    for i, ln in enumerate(lines):
-        if len(ln) > 600:
-            lines[i] = ln[:600] + "…（截断，原文 %d 字符）" % len(ln)
+    def content_text(m: BaseMessage) -> str:
+        return line_content(getattr(m, "content", ""))
 
     role = (
         "你是 JARVIS 代理的会话压缩器。把用户消息里的对话历史压缩为一段不超过 800 字的中文"
@@ -1583,7 +1658,44 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
         "摘要之后代理将立即继续执行未完成任务，不得停下等待新指令。只输出摘要本身，不要附加任何其他文字。\n"
     )
     guide_part = ("用户提示（压缩时优先保留与该提示相关的细节）：%s\n" % guide) if guide else ""
-    human_text = guide_part + "对话历史（最近 200 条，单条截断）：\n" + "\n".join(lines)
+    # #169: compact prompt 预算防护——超预算走二级裁剪阶梯
+    # （丢工具结果 → 条数减半至 10 → 截断 600/300/150/80/40 → 单条留骨架）
+    budget = _compact_token_budget()
+    count = _COMPACT_MSG_WINDOW
+    step_idx = 0
+    trunc = _COMPACT_TRUNC_STEPS[step_idx]
+    drop_tools = False
+    sel = _select_compact_messages(messages, count, drop_tools)
+    while True:
+        lines = _compact_build_lines(sel, line_content, trunc)
+        trunc_part = "单条截断 %d 字" % trunc if trunc > 0 else "单条留骨架"
+        drop_note = "，已丢弃工具结果" if drop_tools else ""
+        human_text = (
+            guide_part
+            + "对话历史（最近 %d 条，%s%s）：\n" % (len(sel), trunc_part, drop_note)
+            + "\n".join(lines)
+        )
+        est = _compact_estimate_tokens(role, human_text)
+        if est <= budget:
+            break
+        if not drop_tools and any(isinstance(m, ToolMessage) for m in sel):
+            drop_tools = True
+            sel = _select_compact_messages(messages, count, drop_tools)
+            continue
+        if count > _COMPACT_MIN_COUNT:
+            count = max(_COMPACT_MIN_COUNT, count // 2)
+            sel = _select_compact_messages(messages, count, drop_tools)
+            continue
+        if step_idx + 1 < len(_COMPACT_TRUNC_STEPS):
+            step_idx += 1
+            trunc = _COMPACT_TRUNC_STEPS[step_idx]
+            continue
+        return (
+            "上下文压缩失败（历史未改动）：compact prompt 超出 token 预算（估算 %d > 预算 %d），"
+            "裁剪至骨架仍超限。\n"
+            "解决指引：① 本会话历史过大，/compact 无法压回预算内——执行 /delete-session 开新会话；"
+            "② 或调高 jarvis.json 的 context_limit 放宽预算。" % (est, budget)
+        )
 
     summary = ""
     note = ""
