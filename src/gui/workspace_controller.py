@@ -226,6 +226,10 @@ class WorkspaceController:
                 e.presenter = wire_presenter(
                     e.runtime, self.bridge,
                     card_factory=self._card_factory if self._card_factory is not None else None,
+                    # #170: 跨项目 goal 完成 app 级 notify supplier——活动窗口 root 取现在活动项目（无参绑定方法，调用时取値）；
+                    # 展示名取本 entry 属项目名（registry 名，回落目录名），不随 r 变。
+                    active_root_supplier=self.active_root,
+                    project_name_supplier=lambda r: self.project_name(e.root),
                 )
             except Exception:
                 e.presenter = None

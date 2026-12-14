@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from threading import Lock, Thread
 from typing import Any, Callable
 
-from src import commands, permissions, streaming
+from src import commands, goals, permissions, streaming
 from src.agent import build_agent
 from src.checkpoint_router import RoutingCheckpointer, install_wal_checkpoint_atexit
 from src.config import Config
@@ -239,6 +239,11 @@ class SchedulerGate:
 # ---------------------------------------------------------------- 回合 worker
 
 
+# #170: _turn_worker/_launch 的 pre_goal_status 缺省标记——None 是合法快照值
+# （「该线程无 goal 记录」），只有未传（旧 4 参直调语义）才在 worker 侧重拍。
+PRE_GOAL_UNSET: Any = object()
+
+
 class GuiPresenter:
     """worker 线程宿主：start_turn 起 worker 跑 run_agent_turn，事件走 UiBridge。
 
@@ -258,6 +263,11 @@ class GuiPresenter:
         # 不再共享文件/连接；按 tid 锁仍保留（图变更 worker 串行：turn/replay/fork/command）。
         self._tid_locks: dict[str, "Lock"] = {}
         self._locks_guard = Lock()
+        # #170: 跨项目 goal 完成 notify 的 supplier（由 WorkspaceController 注入；
+        # 未注入 = 单项目 / CLI / TUI 零影响）。active_root_supplier() → 当前活动窗口 root；
+        # project_name_supplier(root) → 项目展示名（UI 展示语义，缺省回落 Path(project_root).name）。
+        self._active_root_supplier: Callable[[], Any] | None = None
+        self._project_name_supplier: Callable[[Any], str] | None = None
 
     def _get_lock(self, tid: str) -> "Lock":
         with self._locks_guard:
@@ -417,6 +427,65 @@ class GuiPresenter:
     def set_ask_action(self, fn: Callable[[Any, str], dict | None]) -> None:
         self._ask_action = fn
 
+    # ---- #170: 跨项目 goal 完成 notify supplier（WorkspaceController switch_project 注入）
+    def set_active_root_supplier(self, fn: Callable[[], Any]) -> None:
+        """fn(): 当前活动窗口的 root（无参 → 现在活动项目根）。"""
+        self._active_root_supplier = fn
+
+    def set_project_name_supplier(self, fn: Callable[[Any], str]) -> None:
+        """fn(root) → 项目展示名（UI 展示语义；异常/空回落 Path(project_root).name）。"""
+        self._project_name_supplier = fn
+
+    @staticmethod
+    def _goal_status_snapshot(thread_id: str) -> str | None:
+        """该线程 goal 当前状态快照（无记录 / 异常 → None）——绝不能炸穿回合。"""
+        # goals 走模块顶层导入（#170 修复）：worker 热路径首次 import 约 2.7ms，
+        # 会拖慢 start_turn 起的 worker 线程、拖垮 idle 重投竞态（test_gui_queue_jump）；
+        # 顶层导入把成本挪到 GUI 装配期，worker 侧只剩文件检查（约 0.2ms）。
+        try:
+            g = goals.goal_status(thread_id=thread_id)
+        except Exception:  # noqa: BLE001 — 快照失败不影响回合本身
+            return None
+        return getattr(g, "status", None)
+
+    def _emit_cross_project_goal_notice(
+        self, kick_tid: str, pre_status: str | None
+    ) -> None:
+        """#170：回合正常收口后，若 goal 恰在本轮转入终态且活动窗口 owner ≠ goal 所属
+        项目 → 发一条 app 级 notify（空 tid，走主槽路由，绕开 #43 的 per-thread _tid_owned
+        门），文案「{项目名} 的 goal 任务已完成，切回查看」。
+
+        pre/post 双快照是承重结构：只看 post 会在「goal 早已完成」的会话每次普通轮误发。
+        任一 supplier 缺失 → 跳过（单项目 / CLI / TUI 零影响）。best-effort：整体
+        try/except，失败绝不炸穿回合。"""
+        try:
+            if self._active_root_supplier is None or self._project_name_supplier is None:
+                return
+            if pre_status is None or pre_status in goals.TERMINAL_STATUSES:
+                return  # 无 goal / 进回合前已终态 → 本轮不是「刚转入」，重复门
+            post = self._goal_status_snapshot(kick_tid)
+            if post is None or post not in goals.TERMINAL_STATUSES:
+                return  # 本轮未收口（仍非终态）
+            active_root = self._active_root_supplier()
+            if not active_root:
+                return
+            from src.gui.runtime_registry import normalize_root_key
+
+            own_root = self.runtime.config.project_root
+            if normalize_root_key(active_root) == normalize_root_key(own_root):
+                return  # owner 匹配 → 正常 [目标续跑] 卡已展示，不重复
+            try:
+                name = self._project_name_supplier(active_root)
+            except Exception:  # noqa: BLE001
+                name = None
+            if not name:
+                from pathlib import Path
+
+                name = Path(str(own_root)).name
+            self.bridge.notify.emit(f"{name} 的 goal 任务已完成，切回查看", "")
+        except Exception:  # noqa: BLE001 — notify 是增强，失败不炸回合
+            pass
+
     def _default_ask(self, inv: Any, tid: str) -> dict | None:
         self.bridge.notify.emit(
             f"工具 {inv.name} 需审批：GUI 审批卡片尚未启用（工单 04），本轮已拒绝执行。",
@@ -463,13 +532,28 @@ class GuiPresenter:
             n = self.gate.queued_count(tid)
             self.bridge.notify.emit(f"该会话回合进行中，消息已排队（当前第 {n} 条）。", tid)
             return verdict
-        self._launch(tid, user_text, user_input, user_input_fallback)
+        # #170: goal 进回合前快照在调用方（UI 线程）取——worker 热路径零新增（快照进
+        # worker 会把 start_turn 起的线程拖慢，翻掉 idle 重投竞态，见 test_gui_queue_jump）。
+        # 未注入 supplier（单项目 / CLI / TUI / 测试）时完全不取快照：主路径保持基线
+        # 零成本，emit 端按「supplier 缺失」门跳过，None = 「该线程无 goal 记录」。
+        if self._active_root_supplier is None or self._project_name_supplier is None:
+            pre_goal_status = None
+        else:
+            pre_goal_status = self._goal_status_snapshot(self.side_parent(tid) or tid)
+        self._launch(tid, user_text, user_input, user_input_fallback, pre_goal_status)
         return verdict
 
-    def _launch(self, tid: str, user_text: str, user_input: Any | None, user_input_fallback: str | None) -> None:
+    def _launch(
+        self,
+        tid: str,
+        user_text: str,
+        user_input: Any | None,
+        user_input_fallback: str | None,
+        pre_goal_status: Any = PRE_GOAL_UNSET,
+    ) -> None:
         th = Thread(
             target=self._turn_worker,
-            args=(tid, user_text, user_input, user_input_fallback),
+            args=(tid, user_text, user_input, user_input_fallback, pre_goal_status),
             daemon=True,
             name=f"jarvis-gui-turn-{tid[:10]}",
         )
@@ -542,6 +626,7 @@ class GuiPresenter:
         user_text: str,
         user_input: Any | None,
         user_input_fallback: str | None,
+        pre_goal_status: Any = PRE_GOAL_UNSET,
     ) -> None:
         rt = self.runtime
         b = self.bridge
@@ -558,6 +643,11 @@ class GuiPresenter:
         with self._get_lock(tid):
             # 压缩基线 pre 快照（与回合同锁，防并发 get_state 交错）
             pre_records, pre_count = self._pre_compact_probe(rt, tid)
+            # #170: goal 进回合前快照（start_turn 已在调用方取好传入，新回合热路径
+            # 零新增；仅未传——旧 4 参直调语义——才在 worker 内补快照。None 是合法值
+            # （「该线程无 goal 记录」），不得触发重拍（重复门承重，见 _emit_cross_project_goal_notice）
+            if pre_goal_status is PRE_GOAL_UNSET:
+                pre_goal_status = self._goal_status_snapshot(kick_tid)
             try:
                 turn = streaming.run_agent_turn(
                     rt.agent,
@@ -628,6 +718,8 @@ class GuiPresenter:
                             self.gate.try_start(kick_tid, result.prompt)
                         else:
                             self.start_turn(kick_tid, result.prompt)
+                    # #170: 跨项目 goal 完成 app 级 notify（owner ≠ goal 所属项目 → 空 tid 主槽）
+                    self._emit_cross_project_goal_notice(kick_tid, pre_goal_status)
                 # 首轮成功 → 后台 AI 命名（工单 05）
                 self._maybe_name(tid, ok)
                 # 非破坏性压缩基线（#compact 显示）：回合后消息数收缩 = 本轮压缩过，
