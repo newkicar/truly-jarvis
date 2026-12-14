@@ -94,3 +94,6 @@ tests/.tmp_tool_guard/
 .scratch_*
 scratch_*
 _*.ps1
+
+# 本地 git worktree 目录（防 wt5/wt6 式误提交，worktree 本体不入仓库）
+.worktrees/
