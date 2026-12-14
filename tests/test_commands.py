@@ -1974,3 +1974,62 @@ def test_compact_prompt_unfittable_explicit_failure(monkeypatch):
     assert "/delete-session" in text
     assert "maximum context length" not in text  # 不再裸吐 400 异常原文
     assert agent.state_updates == []  # 历史未改动
+
+
+# 
+# ---- #171 G2: compact 前缀契约护栏（写回路径 vs 未写回路径，纯内存零 IO）----
+
+
+def test_compact_contract_writeback_paths():
+    """#171 G2: 唯一成功判据 startswith("已压缩上下文")——写回的两种路径
+    （正常摘要 / 空摘要本地简摘兜底）都必须满足前缀 + 恰好一次 update_state，
+    且整表重写首条为带 REMOVE_ALL_MESSAGES 的 RemoveMessage。"""
+    from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+    agent = FakeCompactAgent(_compact_msgs(), model=FakeCompactModel(content="这是摘要内容"))
+    text = commands.compact(agent, "t171a")
+    assert text.startswith("已压缩上下文")
+    assert len(agent.state_updates) == 1
+    _cfg, values, as_node = agent.state_updates[0]
+    assert values["messages"][0].id == REMOVE_ALL_MESSAGES
+    assert as_node is None  # head 终态，不复活（#169 同约定）
+
+
+def test_compact_contract_empty_summary_local_brief():
+    """#171 G2: 模型摘要为空 → 本地简摘兜底，仍是写回路径（前缀 + 一次 update）。"""
+    agent = FakeCompactAgent(_compact_msgs(), model=FakeCompactModel(content=""))
+    text = commands.compact(agent, "t171b")
+    assert text.startswith("已压缩上下文")
+    assert "本地简摘" in text
+    assert len(agent.state_updates) == 1
+
+
+def test_compact_contract_non_writeback_paths(monkeypatch):
+    """#171 G2: 四条未写回路径都不带「已压缩上下文」前缀且 update_state 零次：
+    ① 模型不可用；② 消息太少；③ 模型调用异常；④ 预算未达成（跳过模型）。"""
+    # ① 模型不可用
+    agent = FakeCompactAgent(_compact_msgs(), model=None)
+    text = commands.compact(agent, "t171c")
+    assert not text.startswith("已压缩上下文")
+    assert "模型不可用" in text
+    assert agent.state_updates == []
+    # ② 消息太少
+    agent = FakeCompactAgent(_compact_msgs()[:3], model=FakeCompactModel())
+    text = commands.compact(agent, "t171d")
+    assert text.startswith("消息太少")
+    assert agent.state_updates == []
+    # ③ 模型调用异常
+    agent = FakeCompactAgent(_compact_msgs(), model=FakeCompactModel(fail=True))
+    text = commands.compact(agent, "t171e")
+    assert text.startswith("上下文压缩失败（历史未改动）")
+    assert "RuntimeError" in text
+    assert agent.state_updates == []
+    # ④ 预算未达成：不调模型，返回含 /delete-session 的失败文案
+    model = FakeCompactModel()
+    agent = FakeCompactAgent(_huge_compact_msgs(), model=model)
+    monkeypatch.setattr(commands, "_compact_token_budget", lambda: 1)
+    text = commands.compact(agent, "t171f")
+    assert model.prompts == []  # 预算耗尽前不调模型
+    assert text.startswith("上下文压缩失败（历史未改动）")
+    assert "/delete-session" in text
+    assert agent.state_updates == []

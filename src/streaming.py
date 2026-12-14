@@ -39,8 +39,29 @@ class TurnOutcome:
         return self.ok
 
 
+class AutoCompactFailedError(Exception):
+    """#171 G3: 上下文超限触发自动压缩，但 compact 未写回（历史未改动）。
+
+    携带 compact 返回文案（compact_result）与原始超限异常（original）；
+    显示层 format_agent_error 据此报「历史未改动」+ 解决指引，不再误报「历史已自动压缩」。
+    """
+
+    def __init__(self, compact_result: str, original: BaseException | None = None) -> None:
+        super().__init__(f"自动压缩失败：{compact_result}")
+        self.compact_result = compact_result
+        self.original = original
+
+
 def format_agent_error(exc: BaseException) -> str:
     """把 agent/API 异常转为 TUI/CLI 可读短句。"""
+    if isinstance(exc, AutoCompactFailedError):
+        guide = ""
+        if "/delete-session" not in exc.compact_result:
+            guide = (
+                "\n解决指引：① 本会话历史过大——执行 /delete-session 开新会话；"
+                "② 或调高 jarvis.json 的 context_limit 放宽 compact 预算后重试。"
+            )
+        return f"上下文超限且自动压缩失败（历史未改动）：{exc.compact_result}{guide}"
     name = type(exc).__name__
     msg = str(exc).replace("\n", " ")
     if len(msg) > 400:
@@ -979,6 +1000,9 @@ def _run_agent_turn_impl(  # noqa: C901
                         callbacks["on_status"](compact_result)
                     elif on_fallback_message:
                         on_fallback_message(compact_result)
+                    # #171 G3: compact 未写回（历史未改动）——带标记异常终止回合；
+                    # 显示层报「历史未改动」+ 解决指引，不再误报「历史已自动压缩」。
+                    raise AutoCompactFailedError(compact_result, original=exc) from exc
                 elif (
                     resilience.classify_error(exc) == "context_overflow"
                     and user_input is not None
