@@ -52,6 +52,24 @@ def goal_state(task_id: str, goals_path: Path | None = None) -> str | None:
     return g.status if g else None
 
 
+def should_retain_thread(task_id: str, goals_path: Path | None = None) -> bool:
+    """#168：kernel 本 tick 结束后是否保留 sched-{task_id} checkpoint 线程。
+
+    无目标记录 → False（照旧清理）；非终态（active/paused/blocked）→ True
+    （下 tick run-continue 依赖该会话，清理即失忆）；终态（complete /
+    budget_limited）→ False；存储异常 → 保守 True。调用方须先算完
+    finish_goal_run（RUN_BUDGET 副作用可把 goal 落 budget_limited 终态），
+    判定再落在终态之上。
+    """
+    try:
+        st = goal_state(task_id, goals_path)
+    except Exception:  # 存储异常 → 保守保留（宁可留线程不失忆）
+        return True
+    if st is None:
+        return False
+    return st not in goals.TERMINAL_STATUSES
+
+
 @dataclass(frozen=True)
 class GoalPlan:
     """一个 cron tick 的目标回合计划（prepare_goal_turn 产物，kernel 唯一输入）。"""
