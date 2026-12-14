@@ -646,7 +646,9 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
     """
     save_path = resolve_save_path(config, str(task.get("save_path", "")))
     save_path.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y-%m-%d")
+    # #168: tick 产物秒级时间戳（同日多 tick 不再互相覆盖产物；
+    # .error.md / .pending.md / inbox 快照 checkpoint_id 继承同一命名）。
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     task_id = str(task.get("id") or "")
     sched_tid = f"sched-{task_id}"
     sched_dir = Path(config.schedules_dir)
@@ -678,6 +680,18 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
         # blocked/paused/终态：本 tick 静默跳过（无 runs 行、无通知）
         return
 
+    # #168: run-continue / 预算收尾轮 prompt 携带上一 tick 产物指针
+    # （先读再续做，不重做已确认完成的工作）。
+    prev_art_note = ""
+    if gplan is not None and gplan.mode in (sched_goals.MODE_RUN_CONTINUE, sched_goals.MODE_RUN_BUDGET):
+        prev_art = _latest_artifact(save_path, task_id)
+        if prev_art:
+            prev_art_note = (
+                "\n\n【上一 tick 产物】" + prev_art + "\n"
+                "开始执行前先读取该文件，确认上一轮已完成与剩余工作，从那里接着做；"
+                "不重做已确认完成的工作。"
+            )
+
     attempt = 0  # 工单 06：瞬时失败重试（MAX_RUN_ATTEMPTS = 首跑 + 1 次重试）
     while True:
         attempt += 1
@@ -690,6 +704,8 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                 prompt = f"{prompt}\n\n要求：{req}"
             if gplan is not None and gplan.prompt_suffix:
                 prompt = f"{prompt}\n\n{gplan.prompt_suffix}"
+            if prev_art_note:
+                prompt += prev_art_note
 
             # #107: 定时回合 tid 走 turn ContextVar（门/插队判定源）；共享键写入已封死。
             # finally 成对清理。
@@ -746,7 +762,9 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                             sched_dir,
                             sched_autonomy.make_review_record(task_id, verdict_rec),
                         )
-                    _cleanup_thread(agent, task_id)
+                    # #168: pending 路径同门控（gfin 已先行结算；goal 非终态 → 保留线程）。
+                    if gplan is None or not sched_goals.should_retain_thread(task_id):
+                        _cleanup_thread(agent, task_id)
                     _notify_on_done(on_done, task, False, str(pending_file), "pending")
                     return
                 raise HitlInterruptError(
@@ -812,14 +830,18 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
         )
     file_path.write_text(header + body, encoding="utf-8")
 
-    _cleanup_thread(agent, task_id)
+    # #168: 先结算 gfin（RUN_BUDGET 副作用可把 goal 落 budget_limited 终态），
+    # 再判定是否保留 checkpoint 线程：goal 非终态 → 保留（下 tick run-continue
+    # 依赖该会话）；终态或无 goal → 照旧清理。
+    gfin = sched_goals.finish_goal_run(
+        task, gplan, artifact_path=str(file_path)
+    ) if gplan else None
+    if gplan is None or not sched_goals.should_retain_thread(task_id):
+        _cleanup_thread(agent, task_id)
 
     # #149 工单 03：runs.jsonl ok 行 + proxy+review 档 reviews.jsonl 行 +
     # 断路器闭合 → 任务降级 strict（仅成功路径做后置检查；last-event-wins，
     # 恢复走 sched_autonomy.restore_task）。
-    gfin = sched_goals.finish_goal_run(
-        task, gplan, artifact_path=str(file_path)
-    ) if gplan else None
     sched_autonomy.append_run(
         sched_dir,
         sched_autonomy.make_run_record(
@@ -904,10 +926,33 @@ def _write_pending_marker(
     return pending_file
 
 
+def _latest_artifact(save_path: Path, task_id: str) -> str | None:
+    """#168：save_path 下该任务最新产物（{task_id}-*.md，排除 .error.md /
+    .pending.md）；未找到返回 None。
+
+    iterdir + 过滤而非 glob（task id 可能含 glob 特殊字符）；
+    秒级精度唯一命名 → 字典序 = 时间序。
+    """
+    prefix = f"{task_id}-"
+    try:
+        cands = [
+            p.name
+            for p in save_path.iterdir()
+            if p.is_file()
+            and p.name.startswith(prefix)
+            and p.name.endswith(".md")
+            and not p.name.endswith((".error.md", ".pending.md"))
+        ]
+    except OSError:
+        return None
+    return str(save_path / max(cands)) if cands else None
+
+
 def _cleanup_thread(agent, task_id: str):
     """删除定时任务自己的 checkpoint 线程，避免累积污染 /sessions 与 checkpoints 表。
 
     任务结果已写文件，会话过程无保留价值；失败也不影响（静默跳过）。
+    保留 / 清理决策已上移到调用方（#168：goal 非终态任务保留线程）。
     """
     checkpointer = getattr(agent, "checkpointer", None)
     if checkpointer is None:
