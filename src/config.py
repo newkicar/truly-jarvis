@@ -79,7 +79,30 @@ PROXY_REVIEW_DEFAULTS: dict = {
     "policy_extra": "",
     "breaker": {"deny_streak": 3, "deny_in_window": 10, "window": 50},
     "audit_log": "~/.jarvis/logs/proxy-review.jsonl",
+    # #176: LLM 判定层接入文件工具（write_file/edit_file/delete）。缺省关闭；
+    # 开启后文件工具先走零模型 floor（vault/区外/递归删除/编辑体量），
+    # 其余交 LLM 裁决；失败关闭 = 回落人工审批（ask），绝不 deny。
+    "file_tools": False,
+    # #176: 按工具的受信路径区（token 解析见 src/proxy_decide.resolve_trusted_roots）；
+    # 区外路径命中 floor → 直接人工审批（零模型调用）。
+    "file_trusted_roots": {
+        "write_file": ["project_root", "%TEMP%", "~/.jarvis"],
+        "edit_file": ["project_root", "%TEMP%", "~/.jarvis"],
+        "delete": ["%TEMP%", "project_root"],
+    },
 }
+
+
+def _clean_trusted_roots_list(val: object) -> list[str] | None:
+    """#176: 校验受信路径区列表（file_trusted_roots 的每个工具一项）。
+
+    接受非空字符串列表 → 返回 strip 后去掉空串的列表；
+    形状不符（非 list / 含非 str / 清理后为空）→ 返回 None（调用方保留缺省）。
+    """
+    if not isinstance(val, list) or not all(isinstance(r, str) for r in val):
+        return None
+    cleaned = [r.strip() for r in val if r.strip()]
+    return cleaned or None
 
 
 def resolve_proxy_review(raw: object) -> dict:
@@ -87,7 +110,10 @@ def resolve_proxy_review(raw: object) -> dict:
 
     - 非 dict / None → 返回全部缺省值的深拷贝（不别名 PROXY_REVIEW_DEFAULTS）；
     - dict → 逐键覆盖、缺键补默认、未知键保留；
-    - breaker 两侧均为 dict 时做 dict 级合并（raw 覆盖缺省），否则整值取 raw。
+    - breaker 两侧均为 dict 时做 dict 级合并（raw 覆盖缺省），否则整值取 raw；
+    - #176: file_trusted_roots 两侧均为 dict 时按工具合并——每工具值须是
+      非空字符串列表（strip 后去掉空串），合格工具覆盖缺省、不合格工具
+      保留缺省；非 dict 的 raw 整键保留缺省。
     纯函数：不修改入参，返回值每次都是新 dict。
     """
     resolved = json.loads(json.dumps(PROXY_REVIEW_DEFAULTS))
@@ -100,6 +126,16 @@ def resolve_proxy_review(raw: object) -> dict:
                 merged = dict(base_breaker)
                 merged.update(val)
                 resolved["breaker"] = merged
+                continue
+        if key == "file_trusted_roots" and isinstance(val, dict):
+            base = resolved.get("file_trusted_roots")
+            if isinstance(base, dict):
+                merged_roots = json.loads(json.dumps(base))
+                for tool, roots in val.items():
+                    cleaned = _clean_trusted_roots_list(roots)
+                    if cleaned is not None:
+                        merged_roots[tool] = cleaned
+                resolved["file_trusted_roots"] = merged_roots
                 continue
         resolved[key] = val
     return resolved
