@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import fnmatch
+import os
+import tempfile
 from datetime import datetime, timezone
 
 from src.proxy_policy import (
@@ -264,3 +266,105 @@ def audit_record(
         "task_id": task_id,
         "cache_hit": bool(cache_hit),
     }
+# ---------------- #176: 文件工具地板区 + 裁决矩阵变体 ----------------
+
+FILE_TOOLS: tuple[str, ...] = ("write_file", "edit_file", "delete")
+
+FLOOR_OUTSIDE_ZONE = "file:outside-zone"
+FLOOR_DELETE_DIR = "file:delete-dir"
+FLOOR_OVERSIZED_EDIT = "file:oversized-edit"
+_EDIT_PATCH_CHAR_CAP = 4000
+
+
+def resolve_trusted_roots(cfg_roots: object, project_root: object) -> tuple[str, ...]:
+    """每工具受信路径区 token → 归一绝对路径（normcase，去重保序）。
+
+    token（lower 判）：project_root/project-root/project/. → project_root（空→跳过）；
+    %temp%/temp/%tmp%/tmp → tempfile.gettempdir()；~ 前缀 → expanduser；
+    其余 → expandvars+expanduser+abspath。输入 None/非 list-tuple/空 → ()。
+    """
+    if not isinstance(cfg_roots, (list, tuple)) or not cfg_roots:
+        return ()
+    pr = str(project_root or "").strip()
+    out: list[str] = []
+    for tok in cfg_roots:
+        t = str(tok).strip()
+        if not t:
+            continue
+        low = t.lower()
+        if low in ("project_root", "project-root", "project", "."):
+            if not pr:
+                continue
+            path = os.path.abspath(os.path.expanduser(pr))
+        elif low in ("%temp%", "%tmp%", "temp", "tmp"):
+            path = tempfile.gettempdir()
+        else:
+            path = os.path.abspath(os.path.expanduser(os.path.expandvars(t)))
+        n = os.path.normcase(path)
+        if n not in out:
+            out.append(n)
+    return tuple(out)
+
+
+def resolve_target_path(path: object, project_root: object) -> str | None:
+    """目标路径 → normcase 绝对路径；空 → None。~ 展开；绝对原样；相对以 project_root 为基准（无则 cwd）。"""
+    s = str(path or "").strip()
+    if not s:
+        return None
+    s = os.path.expanduser(s)
+    if not os.path.isabs(s):
+        pr = str(project_root or "").strip()
+        if pr:
+            s = os.path.join(pr, s)
+    return os.path.normcase(os.path.abspath(s))
+
+
+def file_floor_hits(tool, args, patterns=None, *, vault_root=None, trusted_roots=(), project_root=None):
+    """#176 文件工具地板（零模型），返回去重保序 label 列表：
+
+    ① floor_hits 文本地板（不变）；② 目标落真实 vault 区 → FLOOR_VAULT_ALIAS；
+    ③ trusted_roots 非空且目标不在任何区 → FLOOR_OUTSIDE_ZONE（区未定义=不判区外）；
+    ④ delete + 目标已存在目录 → FLOOR_DELETE_DIR；
+    ⑤ edit_file + len(old_str)+len(new_str) > 4000 → FLOOR_OVERSIZED_EDIT。
+    """
+    hits = list(floor_hits(tool, args, patterns))
+    target = resolve_target_path(
+        arg_value(args, "file_path", "path", "pattern", "command"), project_root
+    )
+    if target is None:
+        return hits
+
+    def _add(label):
+        if label not in hits:
+            hits.append(label)
+
+    vr = resolve_target_path(vault_root, None) if vault_root else None
+    if vr and (target == vr or target.startswith(vr + os.sep)):
+        _add(FLOOR_VAULT_ALIAS)
+    if trusted_roots and not any(
+        target == r or target.startswith(r + os.sep) for r in trusted_roots
+    ):
+        _add(FLOOR_OUTSIDE_ZONE)
+    if tool == "delete" and os.path.isdir(target):
+        _add(FLOOR_DELETE_DIR)
+    if tool == "edit_file":
+        d = args if isinstance(args, dict) else {}
+        old = str(d.get("old_str", d.get("old_string", "")) or "")
+        new = str(d.get("new_str", d.get("new_string", "")) or "")
+        if len(old) + len(new) > _EDIT_PATCH_CHAR_CAP:
+            _add(FLOOR_OVERSIZED_EDIT)
+    return hits
+
+
+def ai_verdict_outcome_file(verdict: object) -> str:
+    """#176 文件工具裁决矩阵：safe + high/medium → "allow"；其余（risky/dangerous/
+    low/{}/模型不可用）→ "ask"（回落人工审批，绝不 deny —— 文件工具无「deny 后
+    换方案」闭环；最坏情形 = 现状弹窗）。"""
+    if (
+        isinstance(verdict, dict)
+        and verdict.get("verdict") == "safe"
+        and verdict.get("confidence") in ("high", "medium")
+    ):
+        return "allow"
+    return "ask"
+

@@ -46,6 +46,7 @@ from src.permissions import (
     inject_proxy_review_deps,
     inject_proxy_rules,
     inject_proxy_tiers,
+    inject_proxy_vault_root,
     merge_permissions_deny_wins,
 )
 from src.plugins import load_plugin_wiring
@@ -477,6 +478,9 @@ def build_agent(  # noqa: C901
     # #121 P2: execution-trust tier policy (config.proxy_tiers) into shared state
     inject_proxy_tiers(permission_state, config.proxy_tiers)
     inject_proxy_decide(permission_state, config.proxy_floor_patterns, config.proxy_neutral_as)
+    # #176: 知识库真实盘路径注入共享 permission state（file_tools 地板判定用；
+    # 未配置 vault = None = 不判 vault 区，零行为变化）
+    inject_proxy_vault_root(permission_state, config.vault_path)
     deny_middleware = build_permission_deny_middleware(permission_state)
     deprecated_guard = DeprecatedPathMiddleware()
     from src.system_context_enforcer import SystemContextEnforcerMiddleware
