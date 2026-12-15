@@ -19,6 +19,7 @@ from src.permissions import (
     PROXY_REVIEW_KEY,
     PROXY_REVIEW_LAST_KEY,
     PROXY_REVIEW_OVERRIDES_KEY,
+    PROXY_VAULT_ROOT_KEY,
     build_permission_interrupts,
     proxy_on,
     yolo_on,
@@ -80,7 +81,8 @@ class FakeModel:
 
 
 def _make_state(env, model, *, enabled=True, retries=3, reasoning_blind=True,
-                policy_extra="", tid="t1", proxy_thread=True, permissions=None):
+                policy_extra="", tid="t1", proxy_thread=True, permissions=None,
+                file_tools=None, trusted_roots=None, vault_root=None):
     cfg = resolve_proxy_review({})
     cfg["enabled"] = enabled
     cfg["audit_log"] = str(env.audit)
@@ -96,6 +98,12 @@ def _make_state(env, model, *, enabled=True, retries=3, reasoning_blind=True,
     state["thread_id"] = tid
     if proxy_thread:
         proxy_on(state, tid)
+    if file_tools is not None:
+        cfg["file_tools"] = file_tools
+    if trusted_roots is not None:
+        cfg["file_trusted_roots"] = trusted_roots
+    if vault_root is not None:
+        state[PROXY_VAULT_ROOT_KEY] = str(vault_root)
     return io, state
 
 
@@ -892,4 +900,39 @@ def test_upgrade_no_probe_when_stage1_allow(env):
     last = state[PROXY_REVIEW_LAST_KEY]
     assert "probed" not in last
     assert last["outcome"] == "allow"
+
+# ---------- #176：gate 级文件工具（when 谓词）----------
+
+
+def test_gate_file_write_safe_allows(env):
+    """AC#2（gate 侧）：safe/high → when 谓词不中断（自动放行）+ 审计一行。"""
+    model = FakeModel(SAFE_JSON)
+    io, state = _make_state(
+        env, model, file_tools=True,
+        trusted_roots={"write_file": ["project_root"]})
+    args = {"file_path": str(env.tmp / "new.md"), "content": "x"}
+    assert io["write_file"]["when"](_req("write_file", args)) is False
+    assert model.calls == 1
+    last = pr.review_last_record(state, "write_file")
+    assert last["outcome"] == "allow"
+    assert last["verdict"] == "safe"
+    assert len(_audit_lines(env.audit)) == 1
+
+
+def test_gate_file_vault_floor_stays_interrupt(env):
+    """AC#3（gate 侧）：vault 地板命中 → when 谓词保持中断（零模型回落人工审批）。"""
+    vault = (env.tmp / "vault").resolve()
+    vault.mkdir()
+    model = FakeModel(SAFE_JSON)
+    io, state = _make_state(
+        env, model, file_tools=True,
+        trusted_roots={"write_file": ["project_root"]},
+        vault_root=vault)
+    args = {"file_path": str(vault / "note.md"), "content": "x"}
+    assert io["write_file"]["when"](_req("write_file", args)) is True
+    assert model.calls == 0
+    last = pr.review_last_record(state, "write_file")
+    assert last["outcome"] == "ask"
+    assert "vault:write" in last["floor_hits"]
+
 

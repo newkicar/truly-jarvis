@@ -5,12 +5,15 @@ Seam: build_permission_interrupts / resolve_tool_action / apply_permission_overr
 的运行时可变引用 + 持久化。
 """
 import json
+import os
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 from src.permissions import (
     GATED_TOOLS,
     PROXY_REVIEW_KEY,
     PROXY_REVIEW_MODEL_KEY,
+    PROXY_VAULT_ROOT_KEY,
     _action_for_args,
     _current_turn_tid,
     apply_permission_override,
@@ -18,6 +21,7 @@ from src.permissions import (
     build_permission_interrupts_from_state,
     dump_permissions_json,
     inject_proxy_review_deps,
+    inject_proxy_vault_root,
     proxy_active,
     proxy_off,
     proxy_on,
@@ -1254,3 +1258,85 @@ def test_proxy_gate_t4_defense_in_depth(monkeypatch):
             "label": "danger:forced",
             "evidence": {"danger": "forced"},
         }
+
+
+# ---------- #176：文件工具判定层（permissions 层回归）----------
+
+SAFEC = '{"verdict": "safe", "reasoning": "x", "confidence": "high", "risk_class": ""}'
+
+
+class _MiniModel:
+    def __init__(self, content):
+        self.content = content
+        self.calls = 0
+
+    def invoke(self, prompt, **kwargs):
+        self.calls += 1
+        return SimpleNamespace(content=self.content)
+
+
+def test_inject_proxy_vault_root_shapes():
+    """inject_proxy_vault_root：None 状态 no-op；None/空串/空白 → None；~ 展开；build 缺省 None；from_state setdefault 保留。"""
+    inject_proxy_vault_root(None, "C:/vault")
+    ds = {}
+    inject_proxy_vault_root(ds, None)
+    assert ds[PROXY_VAULT_ROOT_KEY] is None
+    inject_proxy_vault_root(ds, "")
+    assert ds[PROXY_VAULT_ROOT_KEY] is None
+    inject_proxy_vault_root(ds, "   ")
+    assert ds[PROXY_VAULT_ROOT_KEY] is None
+    inject_proxy_vault_root(ds, "~/vault")
+    assert ds[PROXY_VAULT_ROOT_KEY] == os.path.expanduser("~/vault")
+    _, ds2 = build_permission_interrupts({})
+    assert ds2[PROXY_VAULT_ROOT_KEY] is None
+    ds2[PROXY_VAULT_ROOT_KEY] = "C:/myvault"
+    io3 = build_permission_interrupts_from_state(ds2)
+    assert ds2[PROXY_VAULT_ROOT_KEY] == "C:/myvault"
+    assert "write_file" in io3
+
+
+def test_file_tools_off_stays_ask_no_model():
+    """AC#1 回归：file_tools=False（缺省）→ write_file 维持 ask，零模型零审计。"""
+    model = _MiniModel(SAFEC)
+    io, state = build_permission_interrupts({})
+    inject_proxy_review_deps(
+        state, {"enabled": True, "file_tools": False, "retries": 1}, model)
+    state["thread_id"] = "t176"
+    proxy_on(state, "t176")
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "write_file", {"file_path": "notes.md", "content": "x"}
+        ) == "ask"
+    assert model.calls == 0
+
+
+def test_file_tools_on_safe_allows():
+    """AC#2（permissions 层）：file_tools=True + safe/high → 自动放行，1 次模型调用。"""
+    model = _MiniModel(SAFEC)
+    io, state = build_permission_interrupts({})
+    inject_proxy_review_deps(
+        state, {"enabled": True, "file_tools": True, "retries": 1}, model)
+    state["thread_id"] = "t177"
+    proxy_on(state, "t177")
+    with _thread_local_tid(None):
+        assert _action_for_args(
+            state, "write_file", {"file_path": "notes.md", "content": "x"}
+        ) == "allow"
+    assert model.calls == 1
+
+
+def test_execute_semantics_unchanged_by_file_tools():
+    """非目标证明：file_tools=True 不改变 execute 语义（S 档静默放行，零模型调用）。"""
+    model = _MiniModel(SAFEC)
+    io, state = build_permission_interrupts({})
+    inject_proxy_review_deps(
+        state, {"enabled": True, "file_tools": True, "retries": 1}, model)
+    state["thread_id"] = "t178"
+    proxy_on(state, "t178")
+    with _thread_local_tid(None):
+        calls_before = model.calls
+        assert _action_for_args(
+            state, "execute", {"command": "git status"}
+        ) == "allow"
+        assert model.calls == calls_before
+
