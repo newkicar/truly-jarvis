@@ -25,11 +25,17 @@ from src.config import resolve_proxy_review
 from src.permissions import (
     PROXY_NEUTRAL_AS_KEY,
     PROXY_REVIEW_BREAKERS_KEY,
+    PROXY_S_EVENTS_KEY,
+    PROXY_VAULT_ROOT_KEY,
     _action_for_args,
+    build_permission_deny_middleware,
     build_permission_interrupts,
+    proxy_ledger_entries,
     proxy_on,
 )
 from src.proxy_reviewer import proxy_neutral_pipeline, proxy_review_note
+from src.proxy_policy import TIER_S
+from src.tool_call import ToolCallView
 
 SAFE_JSON = '{"verdict": "safe", "reasoning": "只读操作", "confidence": "high", "risk_class": ""}'
 RISKY_JSON = '{"verdict": "risky", "reasoning": "风险操作", "confidence": "high", "risk_class": "破坏性"}'
@@ -81,7 +87,8 @@ class FakeModel:
 
 def _make_state(env, model, *, enabled=True, retries=3, neutral_as=None,
                 tid="t1", proxy_thread=True, permissions=None,
-                audit="audit.jsonl"):
+                audit="audit.jsonl", file_tools=None, trusted_roots=None,
+                vault_root=None):
     cfg = resolve_proxy_review({})
     cfg["enabled"] = enabled
     cfg["audit_log"] = str(Path(env.tmp) / audit)
@@ -97,6 +104,12 @@ def _make_state(env, model, *, enabled=True, retries=3, neutral_as=None,
         state[PROXY_NEUTRAL_AS_KEY] = neutral_as
     if proxy_thread:
         proxy_on(state, tid)
+    if file_tools is not None:
+        cfg["file_tools"] = file_tools
+    if trusted_roots is not None:
+        cfg["file_trusted_roots"] = trusted_roots
+    if vault_root is not None:
+        state[PROXY_VAULT_ROOT_KEY] = str(vault_root)
     return io, state
 
 
@@ -359,3 +372,142 @@ def test_audit_line_g3_key_contract(env):
     assert line["cache_hit"] is False
     assert line["tool"] == "execute"
     assert len(line["fingerprint"]) == 12
+
+
+# ---------- #176：文件工具接入 LLM 判定层（地板零模型 + fail-closed ask + 代批落账）----------
+
+
+def test_file_write_proxy_allow_and_s_ledger(env):
+    """AC#2：区内新文件 write_file safe/high → 自动放行 + S 事件(rule=file) + 台账已放行 + 审计。"""
+    model = FakeModel(SAFE_JSON)
+    io, state = _make_state(env, model, file_tools=True)
+    args = {"file_path": str(env.tmp / "new-note.md"), "content": "x"}
+    assert _action_for_args(state, "write_file", args) == "allow"
+    assert model.calls == 1
+    view = ToolCallView(name="write_file", id="tc1", args=args)
+    assert build_permission_deny_middleware(state).block(view) is None
+    assert model.calls == 1
+    assert state[PROXY_S_EVENTS_KEY]["t1"][-1]["rule"] == "file"
+    e = proxy_ledger_entries(state, "t1")[-1]
+    assert e["tier"] == TIER_S
+    assert e["rule"] == "file"
+    assert e["outcome"] == "已放行"
+    lines = _audit_lines(Path(env.tmp) / "audit.jsonl")
+    assert lines[-1]["tool"] == "write_file"
+    assert lines[-1]["outcome"] == "allow"
+
+
+def test_file_floors_zero_model_ask(env):
+    """AC#3：四地板（vault 写 / 区外 / 删目录 / 超大 edit）→ ask，零模型。"""
+    model = FakeModel(SAFE_JSON)
+    vault = (env.tmp / "vault").resolve()
+    vault.mkdir()
+    io, state = _make_state(env, model, file_tools=True, vault_root=vault)
+    args = {"file_path": str(vault / "note.md"), "content": "x"}
+    res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+    assert res["outcome"] == "ask"
+    assert "vault:write" in res["floor_hits"]
+    assert res["ai_used"] is False
+    assert model.calls == 0
+
+    model = FakeModel(SAFE_JSON)
+    io, state = _make_state(
+        env, model, file_tools=True,
+        trusted_roots={"write_file": ["project_root"]})
+    args = {"file_path": "../outside.md", "content": "x"}
+    res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+    assert res["outcome"] == "ask"
+    assert "file:outside-zone" in res["floor_hits"]
+    assert model.calls == 0
+
+    model = FakeModel(SAFE_JSON)
+    io, state = _make_state(
+        env, model, file_tools=True,
+        trusted_roots={"delete": ["project_root"]})
+    subdir = (env.tmp / "subdir").resolve()
+    subdir.mkdir()
+    args = {"path": str(subdir)}
+    res = pr.proxy_neutral_pipeline(state, args, tool="delete")
+    assert res["outcome"] == "ask"
+    assert "file:delete-dir" in res["floor_hits"]
+    assert model.calls == 0
+
+    model = FakeModel(SAFE_JSON)
+    io, state = _make_state(
+        env, model, file_tools=True,
+        trusted_roots={"edit_file": ["project_root"]})
+    args = {
+        "file_path": str(env.tmp / "big.md"),
+        "old_str": "a" * 2500,
+        "new_str": "b" * 1600,
+    }
+    res = pr.proxy_neutral_pipeline(state, args, tool="edit_file")
+    assert res["outcome"] == "ask"
+    assert "file:oversized-edit" in res["floor_hits"]
+    assert model.calls == 0
+
+
+def test_file_llm_unavailable_fails_closed_to_ask(env):
+    """AC#4：超时重试耗尽 → fail-closed ask，零模型，注记带 裁决层不可用/TimeoutError。"""
+    model = FakeModel(content="", error=TimeoutError)
+    io, state = _make_state(env, model, retries=3, file_tools=True)
+    args = {"file_path": str(env.tmp / "n2.md"), "content": "x"}
+    res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+    assert res["outcome"] == "ask"
+    assert res["record"]["verdict"] == ""
+    assert model.calls == 3
+    note, hint = pr.proxy_review_note(state, "write_file", "t1")
+    assert hint is False
+    assert "裁决层不可用" in note
+    assert "TimeoutError" in note
+
+
+def test_file_low_confidence_falls_back_to_ask(env):
+    """AC#4：low confidence 的 safe 判定 → ask，弹窗注记携带 AI 主判 safe(low)。"""
+    model = FakeModel(LOWSAFE_JSON)
+    io, state = _make_state(env, model, file_tools=True)
+    args = {"file_path": str(env.tmp / "n3.md"), "content": "x"}
+    res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+    assert res["outcome"] == "ask"
+    assert model.calls == 1
+    note, hint = pr.proxy_review_note(state, "write_file", "t1")
+    assert "AI 主判: safe" in note
+    assert "confidence low" in note
+
+
+def test_file_breaker_same_semantics_as_execute(env):
+    """AC#5：risky 连 3 次（文件判语全 ask）→ 断路器跳闸；第 4 次零模型回落、不写审计、覆盖预算仍满。"""
+    model = FakeModel(RISKY_JSON)
+    io, state = _make_state(
+        env, model, file_tools=True,
+        trusted_roots={"write_file": ["project_root"]})
+    for n in range(3):
+        args = {"file_path": "docs/risky-" + str(n) + ".md", "content": "x"}
+        res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+        assert res["outcome"] == "ask"
+    assert model.calls == 3
+    assert pr.breaker_tripped(state, "t1") is True
+    args = {"file_path": "docs/risky-3.md", "content": "x"}
+    res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+    assert res["outcome"] == "ask"
+    assert res["ai_used"] is False
+    assert model.calls == 3
+    assert res["record"]["breaker_tripped"] is True
+    assert pr.override_budget_left(state, "t1") == 10
+
+
+def test_file_cache_signature_tool_isolation(env):
+    """AC#5（补）：裁决缓存签名含工具名——跨工具不共享缓存，同工具同参命中缓存。"""
+    model = FakeModel(SAFE_JSON)
+    io, state = _make_state(env, model, file_tools=True)
+    args = {"file_path": "same.md", "content": "x", "old_str": "a", "new_str": "b"}
+    res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+    assert res["outcome"] == "allow"
+    assert model.calls == 1
+    res = pr.proxy_neutral_pipeline(state, args, tool="edit_file")
+    assert res["outcome"] == "allow"
+    assert model.calls == 2
+    res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
+    assert res["cache_hit"] is True
+    assert model.calls == 2
+

@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import os
 import shlex
 from datetime import datetime, timezone
 from pathlib import Path
@@ -97,6 +98,11 @@ PROXY_HARD_SANDBOX_KEY = "proxy_hard_sandbox"
 # state[PROXY_NEUTRAL_AS_KEY] = "n" | "s" | "s-no-structural"（缺省 n = 现状）。
 PROXY_FLOOR_PATTERNS_KEY = "proxy_floor_patterns"
 PROXY_NEUTRAL_AS_KEY = "proxy_neutral_as"
+
+# #176: 知识库（vault/knowledge_base）真实盘路径，None = 未配置；
+# expanduser 在注入侧（inject_proxy_vault_root），normcase/abspath 归一在消费侧
+# （src.proxy_decide）。纯扩键：仅 file_tools 开启时参与文件工具地板判定。
+PROXY_VAULT_ROOT_KEY = "proxy_vault_root"
 
 # /side 侧边会话（side-chat，2026-11-16）：线程级 side 标记。
 # state["side_threads"] = 当前所有 side thread_id 集合；
@@ -492,23 +498,41 @@ def proxy_ledger_entries(state: dict, tid: str) -> list[dict]:
     return [dict(e) for e in bucket if isinstance(e, dict)]
 
 
-def _proxy_action(state: dict, tool: str, value, action: str) -> str | None:
-    """替我审批三档判定（Issue #52/#54）+ N 档判定流水线（#149 工单 02）：仅当
-    action 解析为 ask + 工具为 execute + 当前 thread proxy_active 时生效。
+def _proxy_action(
+    state: dict, tool: str, value, action: str, args: dict | None = None
+) -> str | None:
+    """替我审批三档判定（Issue #52/#54）+ N 档判定流水线（#149 工单 02）
+    + 文件工具裁决层（#176）：门控 = action 解析为 ask + 当前 thread proxy_active。
 
-    S 静默放行（⚡ S 事件与查账账本由 block 层单一 choke point 落账，#55）；
-    D 自动拦截（返回 "deny"，deny 中间件层附 ⛔ 代批拦截引导回模型换方案）；
-    N 入判定流水线 proxy_neutral_pipeline：缓存 → 地板（唯一问人 HITL）→
-    neutral_as 旋钮（N→S 静默放行，零模型）→ 断路器回落（ask）→ AI 主判
-    （safe→allow / risky·dangerous·{}→deny，覆盖预算耗尽 deny→ask）。
-    不变量：文件工具（write_file/edit_file/delete）不入流水线、零模型仍 ask；
-    deny 已在规则解析阶段定案、绝不被覆盖；yolo 短路（_action_for_args 顶）优先；
-    S/D/exec_tiers/P4b 语义不变。顶部门控三条件保证 /proxy off 时本路径
-    字节不变、流水线永不跑。
+    execute 语义不变：S 静默放行（⚡ S 事件与查账账本由 block 层单一 choke point
+    落账，#55）；D 自动拦截（返回 "deny"，deny 中间件层附 ⛔ 代批拦截引导）；
+    N 入判定流水线（缓存 → 地板 → neutral_as 旋钮 → 断路器回落 → AI 主判）。
+    #176: 文件工具（write_file/edit_file/delete，file_tools 旋钮 opt-in）跳过
+    命令 S/N/D 分级，直接进 N 流水线文件分支（零模型地板 + LLM 裁决；
+    fail-closed = ask 回落，绝不 deny）。
+    不变量：deny 已在规则解析阶段定案、绝不被覆盖；yolo 短路（_action_for_args 顶）
+    优先；门控不满足时本路径字节不变、流水线永不跑。
     """
-    if action != "ask" or tool != "execute" or not proxy_active(
-        state, _current_turn_tid(state)
+    if action != "ask" or not proxy_active(state, _current_turn_tid(state)):
+        return None
+    # #176: 文件工具分支（opt-in file_tools 旋钮 + 裁决层 enabled）
+    from src.proxy_decide import FILE_TOOLS  # 惰性 import 防循环
+
+    cfg0 = state.get(PROXY_REVIEW_KEY) or {}
+    if (
+        tool in FILE_TOOLS
+        and bool(cfg0.get("file_tools"))
+        and bool(cfg0.get("enabled", True))
     ):
+        from src.proxy_reviewer import proxy_neutral_pipeline  # 惰性 import 防循环
+
+        res = proxy_neutral_pipeline(
+            state, args if isinstance(args, dict) else {}, tool=tool
+        )
+        if res["outcome"] == "allow":
+            return "allow"
+        return None  # ask = 地板 / 断路器回落 / 模型不可用；弹窗经 LAST 记录携带 AI 注记
+    if tool != "execute":
         return None
     from src.proxy_policy import TIER_D, TIER_S, judge_command  # 惰性 import 防循环
 
@@ -637,7 +661,9 @@ def _action_for_args(state: dict, tool: str, args: dict) -> str:
     # 替我审批三档判定（Issue #52/#54）：当前 thread 命中 proxy_threads 且
     # action 解析为 ask 时，execute 走 #53 判定层（语义不变，拆出 _proxy_action
     # 以控制 _action_for_args 复杂度）。
-    override = _proxy_action(state, tool, value, action)
+    override = _proxy_action(
+        state, tool, value, action, args if isinstance(args, dict) else None
+    )
     if override is not None:
         return override
     return action
@@ -660,9 +686,10 @@ def _build_when(state: dict, tool: str, rule: object):
     #149 工单 02: N 档定案于 _proxy_action 内流水线（execute N + proxy 线程：
     地板 / neutral_as 旋钮 / AI 主判，allow/deny 直接定案）；谓词返回 True
     （ask）= 地板 HITL / 断路器回落 / 覆盖上限，弹窗经 LAST 记录携带 AI
-    注记。文件工具零模型（流水线不跑）；YOLO 短路 / 地板 / 显式 deny /
+    注记。文件工具（#176 file_tools opt-in：地板零模型、无地板走 AI 主判、
+    fail-closed = ask）；YOLO 短路 / 地板 / 显式 deny /
     只读启发式均在 ask 之前定案，!= "ask" 短路保证这些
-    路径正交（零模型调用）。
+    路径正交。
     """
     def when(request) -> bool:
         args = _extract_args_from_request(request)
@@ -742,6 +769,7 @@ def build_permission_interrupts(
         PROXY_HARD_SANDBOX_KEY: {},
         PROXY_FLOOR_PATTERNS_KEY: normalize_floor_patterns(proxy_floor_patterns),
         PROXY_NEUTRAL_AS_KEY: normalize_neutral_as(proxy_neutral_as),
+        PROXY_VAULT_ROOT_KEY: None,
         PROXY_LEDGER_KEY: {},
         PROXY_TURN_COUNT_KEY: {},
     }
@@ -772,6 +800,7 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(PROXY_TURN_COUNT_KEY, {})
     state.setdefault(PROXY_FLOOR_PATTERNS_KEY, DEFAULT_FLOOR_PATTERNS)
     state.setdefault(PROXY_NEUTRAL_AS_KEY, "n")
+    state.setdefault(PROXY_VAULT_ROOT_KEY, None)
     return _build_interrupt_on(state)
 
 
@@ -909,6 +938,19 @@ def inject_proxy_decide(
 
     state[PROXY_FLOOR_PATTERNS_KEY] = normalize_floor_patterns(floor_patterns)
     state[PROXY_NEUTRAL_AS_KEY] = normalize_neutral_as(neutral_as)
+
+
+def inject_proxy_vault_root(state: dict | None, vault_path: object = None) -> None:
+    """#176: 把知识库（vault/knowledge_base）真实盘路径注入共享 permission state。
+
+    state[PROXY_VAULT_ROOT_KEY] = expanduser 后的路径串（空/None → None）；
+    normcase/abspath 归一在消费侧（src.proxy_decide.resolve_target_path）。
+    纯扩键：仅 file_tools 开启时参与文件工具地板判定。"""
+    if state is None:
+        return
+    s = str(vault_path).strip() if vault_path not in (None, "") else ""
+    s = os.path.expanduser(s).strip() if s else ""
+    state[PROXY_VAULT_ROOT_KEY] = s or None
 
 
 def hard_sandbox_active(state: dict) -> bool:
@@ -1103,17 +1145,42 @@ class PermissionDenyMiddleware(GuardMiddleware):
     def _record_proxy_decision(self, view: ToolCallView, action: str) -> None:
         """#55: S/D 落账单一 choke point——block() 在工具执行时运行。
 
-        落账门（全部满足才记）：工具 = execute、action ∈ (allow, deny)、
-        当前 thread proxy 开启、且基础动作（配置规则+启发式，排除 yolo/hooks/
-        proxy 覆盖）解析为 ask——即本调用确实「由 proxy 代用户裁定」：
-        S 档+allow → ⚡ S 事件 + 账本「已放行」；D 档+deny → 账本「已拦截」。
+        落账门（全部满足才记）：当前 thread proxy 开启、且基础动作（配置规则+
+        启发式，排除 yolo/hooks/proxy 覆盖）解析为 ask——即本调用确实「由 proxy
+        代用户裁定」：execute S 档+allow → ⚡ S 事件 + 账本「已放行」；D 档+deny
+        → 账本「已拦截」。#176: 文件工具代批放行 → ⚡ S 样式事件（rule="file"）
+        + 账本「已放行」（门：LAST 记录 outcome=allow 且匹配本调用）。
         配置直接 allow/deny 或 proxy 未开 → 不记账（非 proxy 代批）。
         """
-        if view.name != "execute" or action not in ("allow", "deny"):
-            return
         state = self.state
         args = view.args if isinstance(view.args, dict) else {}
         tid = _current_turn_tid(state)
+        from src.proxy_decide import FILE_TOOLS  # 惰性 import 防循环
+
+        if view.name in FILE_TOOLS:
+            value = arg_value(args, "file_path", "path", "pattern", "command")
+            if action != "allow" or not proxy_active(state, tid):
+                return
+            if _base_action(state, view.name, args, value) != "ask":
+                return
+            cfg = state.get(PROXY_REVIEW_KEY) or {}
+            if not bool(cfg.get("file_tools")) or not bool(cfg.get("enabled", True)):
+                return
+            from src.proxy_policy import TIER_S  # 惰性 import 防循环
+            from src.proxy_reviewer import review_last_record  # 惰性 import 防循环
+
+            rec = review_last_record(state, view.name, tid)
+            if not (
+                rec
+                and rec.get("outcome") == "allow"
+                and str(rec.get("cmd") or "")[:80] == str(value or "")[:80]
+            ):
+                return
+            _record_proxy_s_event(state, tid, str(value or ""), "file")
+            proxy_record_event(state, tid, TIER_S, str(value or ""), "file", "已放行")
+            return
+        if view.name != "execute" or action not in ("allow", "deny"):
+            return
         if not proxy_active(state, tid):
             return
         value = command(args)

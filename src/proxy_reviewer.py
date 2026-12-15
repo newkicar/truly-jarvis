@@ -56,16 +56,22 @@ from src.permissions import (
     PROXY_REVIEW_MODEL_KEY,
     PROXY_REVIEW_OVERRIDES_KEY,
     PROXY_SAFE_RULES_KEY,
+    PROXY_VAULT_ROOT_KEY,
     _current_turn_tid,
     proxy_active,
     subagent_pending_entry,
 )
 from src.proxy_decide import (
+    FILE_TOOLS,
     ai_verdict_outcome,
+    ai_verdict_outcome_file,
     apply_neutral_as,
+    file_floor_hits,
     floor_hits,
     normalize_floor_patterns,
     normalize_neutral_as,
+    resolve_target_path,
+    resolve_trusted_roots,
     verdict_fields,
 )
 from src.proxy_policy import TIER_N, TIER_S, judge_command_full
@@ -716,6 +722,19 @@ def _pipeline_sig(
         "1" if (state.get(PROXY_REVIEW_KEY) or {}).get("enabled") else "0",
         "M" if state.get(PROXY_REVIEW_MODEL_KEY) is not None else "-",
     ]
+    if tool in FILE_TOOLS:
+        # #176: 文件工具把 file 旋钮纳入缓存键（execute 路径零变化）
+        fcfg = state.get(PROXY_REVIEW_KEY) or {}
+        fields.append("F" if bool(fcfg.get("file_tools")) else "-")
+        fr = fcfg.get("file_trusted_roots")
+        fields.append(
+            json.dumps(
+                (fr or {}).get(tool, []) if isinstance(fr, dict) else [],
+                default=str,
+                sort_keys=True,
+            )
+        )
+        fields.append(str(resolve_target_path(state.get(PROXY_VAULT_ROOT_KEY), None) or ""))
     return hashlib.sha1(("\x00".join(fields)).encode("utf-8")).hexdigest()
 
 
@@ -767,6 +786,8 @@ def _build_verdict_prompt(
         sections.append("### 额外策略（用户自定义）\n" + policy_extra)
     if script_text:
         sections.append("### 被审脚本（自动注入）\n" + script_text)
+    if tool in FILE_TOOLS:
+        sections.append(_file_context_section(cfg, tool, args, project_root))
     sections += [
         "判定口径：verdict = safe 可代用户自动放行 / risky 需人工确认 / "
         "dangerous 应拒绝；confidence = 把握程度，拿不准一律降 confidence。",
@@ -775,6 +796,44 @@ def _build_verdict_prompt(
         '"confidence": "high|medium|low", "risk_class": "40字以内风险类别"}',
     ]
     return "\n\n".join(sections)
+
+
+def _file_context_section(
+    cfg: dict, tool: str, args: dict, project_root: object
+) -> str:
+    """#176 path-aware 提示词段：原始路径 + 解析绝对路径 + 相对 project_root 显示
+    + 工具语义 + 受信路径区。文件工具无命令分级/脚本上下文，路径信息是主判依据。"""
+    d = args if isinstance(args, dict) else {}
+    raw = arg_value(args, "file_path", "path", "pattern", "command")
+    target = resolve_target_path(raw, project_root)
+    lines = ["### 文件目标（#176）", "原始值: %s" % (raw or "(空)")]
+    if target:
+        lines.append("解析绝对路径: %s" % target)
+        pr = str(project_root or "").strip()
+        prn = os.path.normcase(os.path.abspath(os.path.expanduser(pr))) if pr else ""
+        if prn and target.startswith(prn + os.sep):
+            lines.append("相对项目根: %s" % os.path.relpath(target, prn))
+    if tool == "write_file":
+        lines.append(
+            "语义: 创建/覆盖写入新文件，content 共 %d 字符。"
+            % len(str(d.get("content") or ""))
+        )
+    elif tool == "edit_file":
+        old = str(d.get("old_str", d.get("old_string", "")) or "")
+        new = str(d.get("new_str", d.get("new_string", "")) or "")
+        lines.append(
+            "语义: 文件内局部替换（旧 %d 字符 → 新 %d 字符，replace_all=%s）。"
+            % (len(old), len(new), d.get("replace_all", False))
+        )
+    else:
+        lines.append(
+            "语义: 删除目标（%s）。"
+            % ("已存在的目录，将递归删除" if target and os.path.isdir(target) else "文件/不存在目标")
+        )
+    fcfg = cfg.get("file_trusted_roots")
+    toks = (fcfg or {}).get(tool, []) if isinstance(fcfg, dict) else []
+    lines.append("受信路径区（本工具）: %s" % (" / ".join(str(t) for t in toks) or "(未定义)"))
+    return "\n".join(lines)
 
 
 def _parse_verdict_json(text: str) -> tuple[dict, str]:
@@ -862,7 +921,21 @@ def proxy_neutral_pipeline(
         }
 
     # ② 地板（D2：命中 = 唯一问人路径；AI 注记随记录携带，不改变 outcome）
-    hits = floor_hits(tool, args, state.get(PROXY_FLOOR_PATTERNS_KEY))
+    is_file = tool in FILE_TOOLS
+    if is_file:
+        # #176: 文件工具地板（vault 区 / 受信区外 / 目录删除 / 超大 patch）
+        fr = cfg.get("file_trusted_roots")
+        roots_cfg = fr.get(tool) if isinstance(fr, dict) else None
+        hits = file_floor_hits(
+            tool,
+            args,
+            state.get(PROXY_FLOOR_PATTERNS_KEY),
+            vault_root=state.get(PROXY_VAULT_ROOT_KEY),
+            trusted_roots=resolve_trusted_roots(roots_cfg, state.get("project_root")),
+            project_root=state.get("project_root"),
+        )
+    else:
+        hits = floor_hits(tool, args, state.get(PROXY_FLOOR_PATTERNS_KEY))
     if tool == "execute":
         cmd = command(args)
     else:
@@ -870,7 +943,8 @@ def proxy_neutral_pipeline(
     cmd = str(cmd or "")
 
     # ③ neutral_as 旋钮：N→S 静默放行（零模型）；仅无地板命中时参与、先于断路器
-    if not hits:
+    # （#176: 文件工具不走 neutral_as —— 无命令分级，零模型路径只有地板与断路器）
+    if not hits and not is_file:
         tier, _label, structural = judge_command_full(
             cmd,
             state.get(PROXY_SAFE_RULES_KEY),
@@ -923,13 +997,21 @@ def proxy_neutral_pipeline(
 
     # ⑤ AI 主判（live = 有模型 且 裁决层 enabled；禁用 _gate_active）
     model = state.get(PROXY_REVIEW_MODEL_KEY)
-    ai_used = model is not None and bool(cfg.get("enabled"))
+    # #176 AC#3: 文件工具地板命中 = 零模型（不注入、不调用）
+    ai_used = (
+        model is not None
+        and bool(cfg.get("enabled"))
+        and not (is_file and bool(hits))
+    )
     verdict: dict = {}
     note = ""
     if ai_used:
         user_text = _last_role_text(request, _USER_ROLES, _CONTEXT_CAP)
         requester = _pending_requester(subagent_pending_entry(state, tid))
-        _tier, script_text, _ok = _tier_context(state, tid, cfg)
+        if is_file:
+            script_text = ""  # 文件工具无脚本/分级上下文，路径上下文在 prompt 文件段
+        else:
+            _tier, script_text, _ok = _tier_context(state, tid, cfg)
         prompt = _build_verdict_prompt(
             cfg, tool, args, request, user_text, state.get("project_root"),
             task_id=task_id, task_context=task_context,
@@ -939,6 +1021,13 @@ def proxy_neutral_pipeline(
     vf = verdict_fields(verdict)
     if hits:
         outcome = "ask"  # 地板命中 = 唯一问人路径
+        if is_file and not verdict:
+            note = note or "地板命中（零模型），回落人工审批"
+    elif is_file:
+        # #176: 文件工具 fail-closed = ask（绝不 deny；最坏情形 = 现状弹窗）
+        outcome = ai_verdict_outcome_file(verdict)
+        if not verdict:
+            note = note or "LLM 裁决层不可用（超时/解析失败），回落人工审批"
     else:
         outcome = ai_verdict_outcome(verdict)  # {} → deny（D7 fail-closed）
         if not verdict:
@@ -966,7 +1055,13 @@ def proxy_neutral_pipeline(
         "ai_used": ai_used,
     }
     if verdict:
-        _record_verdict_breaker(state, tid, "ask" if hits else outcome, cfg)
+        if is_file:
+            # #176 AC#5: 非 allow 的文件裁决按 deny 计入断路器（与 execute 同 per-thread 语义）
+            _record_verdict_breaker(
+                state, tid, "allow" if outcome == "allow" else "deny", cfg
+            )
+        else:
+            _record_verdict_breaker(state, tid, "ask" if hits else outcome, cfg)
     if (
         hits
         and vf["verdict"] in ("risky", "dangerous")
