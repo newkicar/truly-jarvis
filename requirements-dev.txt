@@ -2,3 +2,5 @@ pytest
 pytest-asyncio
 pytest-qt
 pytest-timeout
+# C901 gate tool (issue #183); version matches local managed ruff
+ruff==0.17.6
