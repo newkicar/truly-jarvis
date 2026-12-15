@@ -590,7 +590,7 @@ class GuiPresenter:
             pass
 
     @staticmethod
-    def _turn_callbacks(b: "GuiBridge", tid: str) -> dict:
+    def _turn_callbacks(b: UiBridge, tid: str) -> dict:
         """共享回调工厂（工单 06 思考块 + 去重）：on_thinking 增量已上屏，
         则 on_reasoning_end 不重发全文（防网关 finalize 型推理双显）；
         仅 finalize 型推理（增量未流出）时补发全文。每个消息块结束重置。"""

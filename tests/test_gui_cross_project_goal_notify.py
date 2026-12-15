@@ -211,8 +211,11 @@ def test_cross_project_budget_terminal_notifies(bridge, qapp, monkeypatch, goal_
 # ---------- E：wire_presenter 透传两个 supplier kwarg ----------
 def test_wire_presenter_passes_suppliers(bridge, qapp):
     rt = _fake_runtime()
-    f1 = lambda: rt.config.project_root
-    f2 = lambda r: "x"
+    def f1():
+        return rt.config.project_root
+
+    def f2(r):
+        return "x"
     p = wire_presenter(rt, bridge, card_factory=lambda inv, tid: {"decision": "approve"},
                        active_root_supplier=f1, project_name_supplier=f2)
     assert p._active_root_supplier is f1

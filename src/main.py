@@ -405,7 +405,11 @@ def main(argv=None) -> int:  # noqa: C901
             """定时任务完成通知（工单 10）：TUI→notify / CLI→stderr；thread_id = sched-<id>。"""
             eff = status or ("ok" if ok else "failed")
             try:
-                from src.gui.notify_policy import NotificationPolicy, TaskDoneEvent, TaskNotifier
+                from src.gui.notify_policy import (
+                    NotificationPolicy,
+                    TaskDoneEvent,
+                    TaskNotifier,
+                )
 
                 ev = TaskDoneEvent(
                     kind="scheduled",

@@ -14,7 +14,6 @@ Seams（offscreen Qt，pytest-qt qapp）：
 """
 import json
 import os
-from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -54,7 +53,7 @@ class _StubBox:
 
 
 def _labels(panel) -> set[str]:
-    return {l.text() for l in panel.findChildren(QLabel)}
+    return {w.text() for w in panel.findChildren(QLabel)}
 
 
 def test_panel_blocked_goal_resume(qapp, monkeypatch):
