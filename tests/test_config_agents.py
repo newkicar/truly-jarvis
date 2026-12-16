@@ -11,6 +11,7 @@ from src.permissions import (
 )
 from src.resilience import ToolErrorBoundaryMiddleware
 from src.sanitize_history import SanitizeHistoryMiddleware
+from src.truncation_guard import TruncationGuardMiddleware
 from tests.conftest import make_fake_config
 from tests.test_agent import ToolCapableFake
 
@@ -35,12 +36,13 @@ def test_build_config_subagents_appends_valid_agent(deny_mw):
     assert specs[0]["name"] == "reviewer"
     assert specs[0]["description"] == "只读代码审查"
     assert "审查员" in specs[0]["system_prompt"]
-    # 契约：ToolErrorBoundary 在最外层（异常→数据），deny 在内层，sanitize 殿后（400 自愈）
+    # 契约：ToolErrorBoundary 在最外层（异常→数据），deny 在内层，sanitize 400 自愈，#193 截断护栏殿后
     mws = specs[0]["middleware"]
-    assert len(mws) == 3
+    assert len(mws) == 4
     assert isinstance(mws[0], ToolErrorBoundaryMiddleware)
     assert mws[1] is deny_mw
     assert isinstance(mws[2], SanitizeHistoryMiddleware)
+    assert isinstance(mws[3], TruncationGuardMiddleware)
 
 
 def test_build_config_subagents_skips_reserved_names(deny_mw):
