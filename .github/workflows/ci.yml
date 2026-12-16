@@ -113,4 +113,26 @@ jobs:
           path: |
             pytest-output.txt
             pytest-output-gui.txt
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
 
+    # issue #183: ruff base gate + C901 complexity incremental gate.
+    # ruff version pinned in requirements-dev.txt (kept in sync with local managed version).
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dev tools
+        run: pip install -r requirements-dev.txt
+
+      - name: Ruff base gate (E4/E7/E9/F/I)
+        run: ruff check .
+
+      - name: "C901 incremental gate (baseline: lint-baseline/c901-baseline.txt)"
+        run: python scripts/lint_gate.py

@@ -52,7 +52,7 @@ def _run_row(sched: Path, tid: str, status: str, **kw) -> None:
 
 
 def _labels(panel) -> set:
-    return {l.text() for l in panel.findChildren(QLabel)}
+    return {w.text() for w in panel.findChildren(QLabel)}
 
 
 def _tooltips(panel) -> set:

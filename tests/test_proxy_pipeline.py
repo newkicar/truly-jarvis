@@ -33,8 +33,8 @@ from src.permissions import (
     proxy_ledger_entries,
     proxy_on,
 )
-from src.proxy_reviewer import proxy_neutral_pipeline, proxy_review_note
 from src.proxy_policy import TIER_S
+from src.proxy_reviewer import proxy_neutral_pipeline, proxy_review_note
 from src.tool_call import ToolCallView
 
 SAFE_JSON = '{"verdict": "safe", "reasoning": "只读操作", "confidence": "high", "risk_class": ""}'

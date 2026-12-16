@@ -778,7 +778,7 @@ def build_permission_interrupts(
 
 def build_permission_interrupts_from_state(state: dict) -> dict:
     """从已构造的 state 重建 interrupt_on（供外部复用同一 state 引用时使用）。"""
-    from src.proxy_decide import DEFAULT_FLOOR_PATTERNS, normalize_neutral_as
+    from src.proxy_decide import DEFAULT_FLOOR_PATTERNS
     state.setdefault(YOLO_THREADS_KEY, set())
     state.setdefault(PROXY_THREADS_KEY, set())
     state.setdefault(SIDE_THREADS_KEY, set())

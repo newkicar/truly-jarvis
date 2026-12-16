@@ -1553,7 +1553,12 @@ def _select_compact_messages(messages, count, drop_tools=False):
 
 def _compact_message_tag(m) -> str:
     """#169: 行首角色标签（[用户] / [JARVIS](+调用工具) / [工具:名] / [系统] / [ClassName]）。"""
-    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+    from langchain_core.messages import (
+        AIMessage,
+        HumanMessage,
+        SystemMessage,
+        ToolMessage,
+    )
 
     if isinstance(m, HumanMessage):
         return "[用户]"

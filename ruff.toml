@@ -13,14 +13,11 @@ extend-exclude = [
 
 [lint]
 select = ["E4", "E7", "E9", "F", "I"]
-# C901（mccabe 复杂度，阈值 10 由钩子 --config 注入）：存量 36 处违规（散布 28 个文件，
-# 非集中热点，全量手工重构不现实）→ 基线豁免；债务清偿后从此处删 C901 即自动恢复复杂度门禁。
+# C901（mccabe 复杂度，阈值 10 由钩子 --config 注入）：存量违规全量豁免（2026-12-15 重扫实际
+# 10 处，见 lint-baseline/c901-baseline.txt）→ CI 走增量门禁 scripts/lint_gate.py：
+# 只拦相对基线新增的 C901 违规，存量债务可追踪、逐次清偿；清偿后 scripts/lint_gate.py --update
+# 缩减基线，全部清偿可从本行删 C901 恢复全量复杂度门禁。
 ignore = ["C901"]
 
 [lint.mccabe]
 max-complexity = 10
-
-[lint.per-file-ignores]
-# WIP（另票③ side-session）：runtime.py:475 字符串注解 "GuiBridge" 引用的类全仓无定义
-# （属未建成 WIP，不臆造 import）；另票③ 建成该类或改注解后删除本豁免
-"src/gui/runtime.py" = ["F821"]

@@ -9,20 +9,7 @@ Seams：
 纪律：全部自建目录（不用 tmp_path——本机 pytest 基 temp 目录 WinError 5 中毒，
 AGENTS.md 已知问题），目录名带 pid + 纳秒时戳避免同机并发撞名。
 """
-import json
-import os
-import shutil
-import tempfile
-import time
-from pathlib import Path
-from types import SimpleNamespace
-
-import pytest
-
-from src import permissions, proxy_reviewer, sched_autonomy, scheduler
-from tests.conftest import make_fake_config
-
-# ---------------------------------------------------------------- 自建基目录
+import jsonimport osimport shutilimport tempfileimport timefrom pathlib import Pathfrom types import SimpleNamespaceimport pytestfrom src import permissions, proxy_reviewer, sched_autonomy, schedulerfrom tests.conftest import make_fake_config# ---------------------------------------------------------------- 自建基目录
 
 _BASES: list[Path] = []
 
