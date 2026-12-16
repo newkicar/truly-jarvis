@@ -27,8 +27,10 @@ from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E4
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 
-from src import commands  # noqa: E402
-from src import streaming  # noqa: E402
+from src import (  # noqa: E402
+    commands,  # noqa: E402
+    streaming,  # noqa: E402
+)
 from src.agent import build_agent  # noqa: E402
 from tests.conftest import make_fake_config  # noqa: E402
 
@@ -206,8 +208,9 @@ def _self_dir() -> Path:
 def test_i_e2e_noninteractive_reject_resumes(monkeypatch):
     """I: 端到端 —— interrupt → main._handle_interrupts 安全拒绝 → 续跑完成，
     全程无裸异常（裸 EOFError 曾进 _stream_turn fatal 分支把 goal 误记 blocked）。"""
-    import src.main as main
     from langgraph.types import Command
+
+    import src.main as main
 
     root = _self_dir()
     try:
