@@ -311,7 +311,9 @@ def main(argv=None) -> int:  # noqa: C901
         ]
         if "--force" in args:
             init_args = ["--force", *init_args]
-        return run_init_cli(init_args or None)
+        # #201: pass the (possibly empty) list explicitly; None would make
+        # argparse re-read sys.argv and exit 2 unexpectedly
+        return run_init_cli(init_args)
 
     if "--profiles" in args:
         from src.profiles.diagnostics import profiles_cli
