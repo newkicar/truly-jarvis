@@ -63,7 +63,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[evals] --real rejected (fail-closed): {exc}", file=sys.stderr)
             return 2
         meta["mode"] = "real"
-        factory = lambda task, ctx: model
+        def factory(task, ctx):
+            return model
     else:
         meta["mode"] = "scripted"
         factory = None
