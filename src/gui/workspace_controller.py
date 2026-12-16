@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from src.config import ConfigError
 from src.gui.presenter_wiring import wire_presenter
 from src.gui.project_registry import ProjectRegistry
 from src.gui.runtime_registry import normalize_root_key
@@ -219,7 +220,13 @@ class WorkspaceController:
         # ADR-0010：切走不再取消后台（busy runtime 保留），switch_to 恒返回目标 runtime；
         # proceed_if_running kwarg 遗留（新实现忽略）。
         self._record_active_yolo()  # 跨项目重建：先快照旧活动 YOLO 台账，重建后 apply 到新活动（幂等）
-        self._manager.switch_to(root, proceed_if_running=proceed_if_running)
+        try:
+            self._manager.switch_to(root, proceed_if_running=proceed_if_running)
+        except ConfigError:
+            # #227：项目 jarvis.json 损坏（load_config 于 runtime 工厂内抛出，工厂已打诊断块）
+            # → 不切换、记失败原因并早退 None（后续 presenter/last-active 契约不触碰）
+            self._switch_failure = f"无法打开项目（jarvis.json 损坏）：{Path(str(root))}"
+            return None
         e = self._manager.runtimes.get(Path(str(root)))
         if e is not None and e.presenter is None:
             try:

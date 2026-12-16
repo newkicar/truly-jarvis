@@ -400,7 +400,19 @@ def upsert_env_file(
 
 
 class ConfigError(RuntimeError):
-    """配置加载失败（如项目 jarvis.json 损坏）——带可操作的修复指引。"""
+    """配置加载失败（如项目 jarvis.json 损坏）——带可操作的修复指引。
+
+    #227：结构化字段 file/kind/line/column 供启动诊断（src.config_report）只读结构化信息
+    渲染简明块（不回显 JSONDecodeError.doc / 文件内容片段）；str(exc) 仍为原消息措辞，
+    既有 tests/test_config.py 断言保持绿。
+    """
+
+    def __init__(self, message, *, file=None, kind=None, line=None, column=None):
+        super().__init__(message)
+        self.file = file
+        self.kind = kind
+        self.line = line
+        self.column = column
 
 
 def _load_json_file(path: Path) -> dict:
@@ -458,9 +470,23 @@ def load_config(  # noqa: C901
         try:
             data = _load_json_file(json_file)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ConfigError("项目 jarvis.json 解析失败：" + str(json_file) + " 原因：" + str(exc) + " 解决：修正该文件 JSON 语法，或删除 " + str(json_file) + " 以回落全局配置。") from exc
+            # #227：结构化字段 kind="json-parse" + 行列取自 JSONDecodeError（lineno/colno）；
+            # str(JSONDecodeError) 仅含 msg/line/col（不含 doc 全文），诊断输出安全；
+            # UnicodeDecodeError 无行列 → None。消息措辞不变。
+            raise ConfigError(
+                "项目 jarvis.json 解析失败：" + str(json_file) + " 原因：" + str(exc) + " 解决：修正该文件 JSON 语法，或删除 " + str(json_file) + " 以回落全局配置。",
+                file=json_file,
+                kind="json-parse",
+                line=getattr(exc, "lineno", None),
+                column=getattr(exc, "colno", None),
+            ) from exc
         if not isinstance(data, dict):
-            raise ConfigError("项目 jarvis.json 顶层必须为对象(dict)，当前 " + type(data).__name__ + "：" + str(json_file) + " 解决：修正为合法 JSON 对象，或删除该文件。")
+            # #227：结构化字段 kind="not-dict" + 文件路径；顶层类型名已在消息「当前 X」中（措辞不变）。
+            raise ConfigError(
+                "项目 jarvis.json 顶层必须为对象(dict)，当前 " + type(data).__name__ + "：" + str(json_file) + " 解决：修正为合法 JSON 对象，或删除该文件。",
+                file=json_file,
+                kind="not-dict",
+            )
     else:
         data = {}
         logging.warning("项目 jarvis.json 不存在，回落全局配置+内置默认: %s", json_file)

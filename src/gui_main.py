@@ -12,6 +12,7 @@ from __future__ import annotations
 # 原生崩溃（如 CPython 退出期 PySide6 析构 SIGSEGV）留栈：faulthandler 把 C 层崩溃
 # 打到 stderr（CI 同款容错：rc=139 且摘要全绿仍放行，但栈可查）。
 import faulthandler
+import os
 import sys
 
 faulthandler.enable()
@@ -59,7 +60,8 @@ def _run_wizard(app) -> "object | None":
 
 
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
-    from src.config import ensure_utf8_stdout, load_config
+    from src.config import ConfigError, ensure_utf8_stdout, load_config
+    from src.config_report import report_config_error
     from src.project_init import auto_init_project
     from src.project_paths import ensure_user_home
 
@@ -83,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     else:
         try:
             config = load_config()
+        except ConfigError as exc:
+            return report_config_error(exc, argv, os.environ)
         except (KeyError, FileNotFoundError):
             config = None
         if res.key_status == "dangling" or config is None:
@@ -105,7 +109,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 "MODEL_ID": llm.model_id,
                 "TAVILY_KEY": "",
             }
-        config = load_config(env_overrides=overrides)
+        try:
+            config = load_config(env_overrides=overrides)
+        except ConfigError as exc:
+            return report_config_error(exc, argv, os.environ)
 
     model, label = None, ""
     if llm is not None:
@@ -144,7 +151,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         from src.gui import notify_policy
         from src.gui.runtime import build_runtime
 
-        cfg = load_config(project_root=Path(root), env_overrides=overrides)
+        try:
+            cfg = load_config(project_root=Path(root), env_overrides=overrides)
+        except ConfigError as exc:
+            # #227：诊断块打 stderr 后 re-raise → WorkspaceController.switch_project 控制器级捕获（契约不变）
+            report_config_error(exc, argv, os.environ)
+            raise
         try:
             from src.project_paths import migrate_project_dotdir
 

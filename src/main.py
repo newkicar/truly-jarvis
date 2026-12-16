@@ -4,12 +4,14 @@
 `--init [目录]` 在当前或指定目录初始化 javis.json 与目录结构。
 CLI 支持 /exit、/sessions、/delete-session、/use、/skills、/history、/replay、/fork、/snapshot、/rollback 等命令。
 """
+import os
 import sys
 
 from src import checkpoint_gc, commands, scheduler, startup, streaming
 from src.agent import build_agent
 from src.checkpoint_router import RoutingCheckpointer, install_wal_checkpoint_atexit
-from src.config import ensure_utf8_stdout, load_config
+from src.config import ConfigError, ensure_utf8_stdout, load_config
+from src.config_report import report_config_error
 from src.mcps import load_mcp_tools
 from src.permissions import build_permission_interrupts
 from src.plugins import load_plugin_wiring
@@ -327,6 +329,9 @@ def main(argv=None) -> int:  # noqa: C901
 
     try:
         config = load_config()
+    except ConfigError as exc:
+        # #227：可预期配置损坏 → 简明诊断块（默认无裸 traceback；--debug/JARVIS_DEBUG 全量）
+        return report_config_error(exc, args, os.environ)
     except (KeyError, FileNotFoundError):
         # P2: 首次运行——自动生成项目配置 + skills/ + 全局目录
         # tui-ux27: 首启 .env 自动引导（TUI/CLI 侧兜底；GUI 侧为 gui-ux26 向导）
@@ -341,6 +346,8 @@ def main(argv=None) -> int:  # noqa: C901
         bootstrap_missing_env()
         try:
             config = load_config()
+        except ConfigError as exc:
+            return report_config_error(exc, args, os.environ)
         except KeyError as exc:
             target, missing = missing_env_report()
             print(f"[配置] {exc}", file=sys.stderr)
@@ -371,7 +378,7 @@ def main(argv=None) -> int:  # noqa: C901
 
         thread_id = f"session-{uuid.uuid4().hex[:8]}"
     elif args:
-        rest = [a for a in args if a not in ("--cli", "--tui", "--continue")]
+        rest = [a for a in args if a not in ("--cli", "--tui", "--continue", "--debug")]
         if rest:
             thread_id = rest[0]
 
