@@ -31,6 +31,7 @@ from src.plugins import (
 )
 from src.resilience import ToolErrorBoundaryMiddleware
 from src.sanitize_history import SanitizeHistoryMiddleware
+from src.truncation_guard import TruncationGuardMiddleware
 
 _SCRATCH_BASE = Path(os.getcwd()) / ".scratch" / "plugin-security-test-tmp"
 _PLUGINS_PY = Path(__file__).resolve().parent.parent / "src" / "plugins.py"
@@ -275,7 +276,9 @@ class TestAgentBuilderFloor:
         specs = build_config_subagents({"h": {"description": "d", "system_prompt": "s"}}, default_deny_middleware=self._DENY)
         mws = specs[0]["middleware"]
         assert isinstance(mws[0], ToolErrorBoundaryMiddleware)  # 工具异常熔断地板
-        assert isinstance(mws[-1], SanitizeHistoryMiddleware)  # 400 自愈地板
+        # #193: 截断占位符护手为栈内最内层地板（最终工具执行边界），400 自愈地板仍在栈内
+        assert isinstance(mws[-1], TruncationGuardMiddleware)
+        assert any(isinstance(m, SanitizeHistoryMiddleware) for m in mws)  # 400 自愈地板
         assert self._DENY in mws
 
     def test_reserved_names_double_floor(self, sb):

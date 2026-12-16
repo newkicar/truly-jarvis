@@ -718,6 +718,11 @@ def build_agent(  # noqa: C901
             on_block=_goal_doom_pause_watch(),
         )
     )
+    # #193: 文件执行边界截断占位符护栏（最终工具执行边界，DoomLoop/NoProgress 之后；#192 RCA）
+    from src.truncation_guard import TruncationGuardMiddleware
+
+    middleware.append(TruncationGuardMiddleware())
+
     # #08: manual-only skill（disable-model-invocation）不进模型上下文；仅主代理挂 skills 中间件
     from src.jarvis_skills import JarvisSkillsMiddleware
 

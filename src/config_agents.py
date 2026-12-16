@@ -9,6 +9,7 @@ from src.permissions import (
 )
 from src.resilience import ToolErrorBoundaryMiddleware
 from src.sanitize_history import SanitizeHistoryMiddleware
+from src.truncation_guard import TruncationGuardMiddleware
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +20,9 @@ _ERROR_BOUNDARY = ToolErrorBoundaryMiddleware()
 # to be a string." 同族），无状态中间件共享安全。
 _SANITIZE = SanitizeHistoryMiddleware()
 
+# #193: 文件执行边界截断占位符护栏（拒绝 deepagents 压缩占位符重提交；无状态可共享）
+_TRUNCATION_GUARD = TruncationGuardMiddleware()
+
 
 def _base_middleware(default_deny_middleware, media_guard=None, result_guard=None) -> list:
     """#144: 基础 middleware 堆（错误边界包拦 与 防 400 自愈）；结果护栏放错误边界内层；None 不挂。"""
@@ -27,6 +31,8 @@ def _base_middleware(default_deny_middleware, media_guard=None, result_guard=Non
         mw.insert(1, result_guard)
     if media_guard is not None:
         mw = [*mw, media_guard]
+    # #193: 文件执行边界截断占位符护栏（最终工具执行边界，最内层）
+    mw.append(_TRUNCATION_GUARD)
     return mw
 
 
@@ -46,6 +52,8 @@ def _guarded_middleware(
         _ERROR_BOUNDARY,
         build_permission_deny_middleware(agent_state),
         _SANITIZE,
+        # #193: 文件执行边界截断占位符护栏（sanitize 之后，更内层）
+        _TRUNCATION_GUARD,
     ] + extra
 
 
