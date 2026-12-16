@@ -67,9 +67,11 @@ def test_boundary_checkpoints_filters_loop_and_reverses():
 
 
 def test_list_history_shows_boundaries_with_labels():
+    # #203 回归：input 边界写于该轮用户消息生效之前（langgraph 语义），标签取自
+    # 时间上「更晚」的 checkpoint values，故人类消息放在 input 边界之后的 loop 态。
     states = [
-        FakeState("cid-0000000-aaaa", "input", -1, [_human("调研国产大模型最新动态")]),
-        FakeState("cid-0000000-bbbb", "loop", 0),
+        FakeState("cid-0000000-aaaa", "input", -1, []),
+        FakeState("cid-0000000-bbbb", "loop", 0, [_human("调研国产大模型最新动态")]),
         FakeState("cid-0000000-cccc", "fork", 1),
     ]
     agent = FakeAgent(states)
@@ -79,6 +81,39 @@ def test_list_history_shows_boundaries_with_labels():
     assert "1." in text
     assert "/replay" in text
     assert "loop" not in text
+
+
+def test_list_history_labels_no_lag_across_input_boundaries():
+    # #203 OBS1：逐轮标签不滞后——每个 input 边界标签对应当轮消息（更晚状态的 values）。
+    states = [
+        FakeState("cid-0000000-aaaa", "input", -1, []),
+        FakeState("cid-0000000-bbbb", "loop", 0, [_human("第一轮问题")]),
+        FakeState("cid-0000000-cccc", "input", 1, [_human("第一轮问题"), _human("第二轮问题")]),
+        FakeState("cid-0000000-dddd", "loop", 2, [_human("第一轮问题"), _human("第二轮问题"), _ai("好的")]),
+    ]
+    agent = FakeAgent(states)
+    text = commands.list_history(agent, "t")
+    lines = text.splitlines()
+    # checkpoint_short_id = 前 13 位（"cid-0000000-x"）
+    b1 = next(line for line in lines if "cid-0000000-a" in line)
+    b2 = next(line for line in lines if "cid-0000000-c" in line)
+    assert "user: 第一轮问题" in b1
+    assert "user: 第二轮问题" in b2
+
+
+def test_list_history_last_boundary_falls_back_to_own_values():
+    # 末边界 = 最新 checkpoint（末轮未完成）时无更新态可取，回落自身 values。
+    states = [
+        FakeState("cid-0000000-aaaa", "input", -1, []),
+        FakeState("cid-0000000-bbbb", "loop", 0, [_human("第一个问题")]),
+        FakeState("cid-0000000-cccc", "input", 1, [_human("第一个问题"), _human("第二个问题")]),
+    ]
+    agent = FakeAgent(states)
+    text = commands.list_history(agent, "t")
+    # 边界 cccc（最新）标签回落自身 values → 第二个问题；边界 aaaa 取更晚的 bbbb
+    assert "user: 第二个问题" in text
+    assert "user: 第一个问题" in text
+    assert "提问瞬间" in text
 
 
 def test_resolve_checkpoint_id_by_history_index():

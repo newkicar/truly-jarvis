@@ -411,6 +411,15 @@ def build_agent(  # noqa: C901
     主代理挂 MessageQueueJumpInMiddleware（before_model drain 当前 thread 缓存注入），
     子代理不挂（无队列概念）；CLI 传恒空 registry 时零开销安全。
     """
+    # #204 W1/OBS6-V2：启动诊断卫生（幂等、进程级一次安装）
+    from src.diagnostics_hygiene import (
+        install_beta_warning_filters,
+        install_langsmith_log_limits,
+    )
+
+    install_beta_warning_filters()
+    install_langsmith_log_limits()
+
     if profile_spec is not None:
         model = model or _make_model(config, model_id=profile_spec.model_id)
     else:

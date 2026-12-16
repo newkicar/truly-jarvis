@@ -19,6 +19,7 @@
 """
 import asyncio
 import functools
+import logging
 import math
 import os
 import re
@@ -140,6 +141,84 @@ def _with_sync_bridge(loaded: list) -> list:
     return bridged
 
 
+def _unwrap_exception_group(exc: BaseException, depth_cap: int = 10) -> BaseException:
+    """ExceptionGroup 解包到最内层（TaskGroup 外层包装；#204 OBS6）。"""
+    inner = exc
+    depth = 0
+    while isinstance(inner, BaseExceptionGroup) and depth < depth_cap:
+        if not inner.exceptions:
+            break
+        inner = inner.exceptions[0]
+        depth += 1
+    return inner
+
+
+def _is_config_error(inner: BaseException, lowered: str) -> bool:
+    """配置错判定：_parse_server_config 的 ValueError / 未知 type 文案。"""
+    return isinstance(inner, ValueError) or "unknown mcp server type" in lowered
+
+
+def _classify_remote_failure(
+    name: str, cfg: dict, inner: BaseException, lowered: str
+) -> tuple[str, str, BaseException]:
+    """remote（streamable_http）单 server 失败分类（#204 OBS6）。"""
+    url = str(cfg.get("url", ""))
+    if isinstance(inner, TimeoutError) or "timeout" in lowered:
+        return (
+            "超时",
+            f"remote server {url} 连接超时：检查 URL 可达性、网络/代理与鉴权 header",
+            inner,
+        )
+    return (
+        "连接失败",
+        f"remote server {url} 连不上：curl 验证端点，并检查 streamable_http transport 与 headers",
+        inner,
+    )
+
+
+def _classify_local_failure(
+    name: str, cfg: dict, inner: BaseException, lowered: str
+) -> tuple[str, str, BaseException]:
+    """local（stdio）单 server 失败分类（#204 OBS6）。"""
+    cmd = cfg.get("command", [])
+    if isinstance(cmd, str):
+        cmd = [cmd]
+    cmd_disp = " ".join(str(c) for c in (cmd if cmd else []))
+    if isinstance(inner, FileNotFoundError) or "winerror 2" in lowered:
+        return (
+            "命令不存在",
+            f"local server 启动命令 {cmd_disp} 找不到：确认可执行文件已安装且在 PATH 中",
+            inner,
+        )
+    return (
+        "连接失败",
+        f"local server 加载失败（{type(inner).__name__}）：手动运行启动命令 {cmd_disp} 复现并检查",
+        inner,
+    )
+
+
+def _classify_mcp_failure(
+    name: str, raw_cfg: dict, exc: BaseException
+) -> tuple[str, str, BaseException]:
+    """单 server 失败 → (类别标签, 排查建议, 最内层异常)（#204 OBS6）。
+
+    ExceptionGroup 先解包；配置错优先于传输错；type 缺省 local。
+    原始异常随返回值保留，调用方 logging.debug(exc_info=inner) 供调试。
+    """
+    inner = _unwrap_exception_group(exc)
+    cfg = raw_cfg or {}
+    lowered = str(inner).lower()
+    if _is_config_error(inner, lowered):
+        return (
+            "配置错误",
+            f"检查 jarvis.json mcps.servers[{name}]：type 须为 local/remote，command/url 字段完整",
+            inner,
+        )
+    if str(cfg.get("type", "local")) == "remote":
+        return _classify_remote_failure(name, cfg, inner, lowered)
+    return _classify_local_failure(name, cfg, inner, lowered)
+
+
 def load_mcp_tools(mcps_config: dict) -> list:
     """同步加载所有启用的 MCP server 工具。
 
@@ -147,6 +226,8 @@ def load_mcp_tools(mcps_config: dict) -> list:
     mcps_config 为 javis.json 的 mcps 段（OpenCode 风格 {"servers": {...}}）。
     async-only 工具自动补同步桥 func（_with_sync_bridge，#164）。
     无配置或全部失败时返回空列表。
+    单 server 失败按类别给排查建议（_classify_mcp_failure，#204 OBS6），
+    原始异常保留在 logging.debug；无配置保持静默。
     """
     servers = _enabled_servers(mcps_config)
     if not servers:
@@ -166,7 +247,11 @@ def load_mcp_tools(mcps_config: dict) -> list:
             )
             print(f"[MCP] 已加载 server '{name}'")
         except Exception as exc:  # noqa: BLE001
-            print(f"[MCP] 跳过 server '{name}': {exc}")
+            label, advice, inner = _classify_mcp_failure(name, raw_cfg, exc)
+            print(f"[MCP] 跳过 server '{name}'（{label}）：{advice}")
+            logging.debug(
+                "[MCP] server %s 加载失败原始异常", name, exc_info=inner
+            )
     return tools
 
 
