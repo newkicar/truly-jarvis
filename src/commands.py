@@ -61,7 +61,7 @@ _HELP_COMMANDS = """\
   /copy-session   复制当前会话 ID 到剪贴板
   /copy           复制最近 AI 回复 / 代码块 / 整段会话到剪贴板（TUI）
   /doctor         诊断配置与会话健康（模型/权限/checkpoint）
-  /history        查看当前会话时间线（带序号，可用于回退；GC 仅保留最近 50 个边界点）
+  /history        查看当前会话时间线（带序号，可用于回退；GC 仅保留最近 50 个边界点；input 边界=该轮提问瞬间，末轮未完成时标签回落上一轮）
   /replay <id>    从指定 checkpoint 重跑（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
   /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
   /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用；GC 仅保留最近 50 个边界点）
@@ -1131,6 +1131,20 @@ def list_history(agent, thread_id: str) -> str:
     checkpoints = boundary_checkpoints(agent, thread_id)
     if not checkpoints:
         return "（暂无历史）"
+    # input 边界 checkpoint 写于 __start__ 应用输入之前（langgraph 语义），其自身
+    # values 是「本轮提问前」的状态。标签取时间上下一 checkpoint（更新）的 values，
+    # 否则标签滞后一轮（末轮消息会显示在下一边界上）。边界本身已是最新 checkpoint
+    # （末轮未完成）时无更新态可取，回落自身 values。
+    next_values: dict = {}
+    try:
+        newest_first = list(agent.get_state_history(config=thread_config(thread_id)))
+        for i, s in enumerate(newest_first):
+            cid = s.config.get("configurable", {}).get("checkpoint_id")
+            # 新→旧 序：更新（时间上更晚）的状态在 i-1；i==0 时边界自身即最新，无更新态可取
+            if cid and i > 0:
+                next_values[cid] = newest_first[i - 1].values
+    except Exception:
+        next_values = {}
     lines = ["当前会话时间线（从旧到新）:"]
     for i, s in enumerate(checkpoints, 1):
         cid = s.config.get("configurable", {}).get("checkpoint_id")
@@ -1138,7 +1152,7 @@ def list_history(agent, thread_id: str) -> str:
         step = s.metadata.get("step") if s.metadata else None
         short = checkpoint_short_id(cid)
         if src == "input":
-            label = f"user: {last_human_text(s.values)}"
+            label = f"user: {last_human_text(next_values.get(cid, s.values))}"
         elif src == "fork":
             label = f"分叉点 (step {step})"
         else:  # update
@@ -1147,6 +1161,10 @@ def list_history(agent, thread_id: str) -> str:
     last = len(checkpoints)
     lines.append(f"   → /replay {last} 或 /fork {last}（也可用短 id / 完整 id）")
     lines.append(f"   注：GC 保留策略只保留最近 {checkpoint_keep()} 个边界点，更早的已自动清理")
+    lines.append(
+        "   注：input 边界=该轮提问瞬间（用户消息自其后第一个 checkpoint 起生效）；"
+        "末轮未结束时标签回落上一轮，/replay 会从该边界重跑"
+    )
     return "\n".join(lines)
 
 
