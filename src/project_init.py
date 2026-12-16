@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from collections import OrderedDict
@@ -224,14 +225,43 @@ def init_project(
     return created, skipped, messages, errors
 
 
+def _render_tree(entries: list[str], root: Path) -> list[str]:
+    """#205: 把 entries（绝对路径）渲染成嵌套目录树（相对 root、逐级两格缩进、目录尾 /）。
+
+    父目录与子目录不再连排重复列示；目录标记以实际磁盘 is_dir() 判定，
+    保证树与实际创建的目录一致。"""
+    children: dict[str, list[str]] = {}
+    for entry in entries:
+        rel = os.path.relpath(str(entry), str(root)).replace(os.sep, "/")
+        if rel == ".." or rel.startswith("../"):
+            rel = os.path.basename(str(entry))
+        segs = rel.split("/")
+        for i in range(len(segs)):
+            node = "/".join(segs[:i])
+            if segs[i] not in children.setdefault(node, []):
+                children[node].append(segs[i])
+    lines: list[str] = []
+
+    def walk(node: str, depth: int) -> None:
+        for name in sorted(children.get(node, [])):
+            child = name if not node else f"{node}/{name}"
+            is_dir = bool(children.get(child)) or (root / child).is_dir()
+            lines.append("  " * depth + name + ("/" if is_dir else ""))
+            if is_dir and children.get(child):
+                walk(child, depth + 1)
+
+    walk("", 0)
+    return lines
+
+
 def format_init_report(root: Path, created: list[str], skipped: list[str], messages: list[str]) -> str:
     lines = [f"JARVIS 项目已初始化：{root}", ""]
     if created:
-        lines.append("已创建：")
-        lines.extend(f"  + {p}" for p in created)
+        lines.append("已创建结构：")
+        lines.extend(_render_tree(created, root))
     if skipped:
-        lines.append("已跳过：")
-        lines.extend(f"  · {p}" for p in skipped)
+        lines.append("已跳过（已存在）：")
+        lines.extend(_render_tree(skipped, root))
     if messages:
         lines.append("")
         lines.extend(messages)

@@ -53,9 +53,11 @@ D_CMD = "rm -rf /tmp/javis-target"
 
 @pytest.fixture(autouse=True)
 def env():
+    """自包含 fixture：目录按本文件位置锚定到仓库根（不依赖进程 CWD），
+    防止其他模块悬空 CWD 时本模块 setup 连带炸。"""
     jq.set_current_thread_id(None)
     pr.clear_review_cache()
-    d = os.path.join(".scratch", "proxy-pipeline-test-tmp", uuid.uuid4().hex)
+    d = str(Path(__file__).resolve().parents[1] / ".scratch" / "proxy-pipeline-test-tmp" / uuid.uuid4().hex)
     os.makedirs(d)
     namespace = SimpleNamespace(tmp=Path(d), audit=Path(d) / "audit.jsonl")
     yield namespace

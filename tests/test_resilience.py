@@ -1279,10 +1279,16 @@ def test_build_agent_summarization_externalizes_to_dotdir(monkeypatch):
 
         monkeypatch.setattr(agent_mod, "create_deep_agent", spy)
         build_agent(make_fake_config(base), model=ToolCapableFake(reply="ok"))
-        sw = _c4_find_summ(captured.get("middleware", []))
-        assert sw is not None
-        assert sw._history_path_prefix == "/.jarvis/conversation_history"
-        assert sw._media_prefix == "/.jarvis/conversation_history/media"
+        # #194: 默认配置（keep_first=0 且 auto_compaction=0）不注入钉头层——
+        # 压缩由 deepagents 原生层承接（base 树内部，不在 middleware kwarg）；断言为空，防双层回潮。
+        assert _c4_find_summ(captured.get("middleware", [])) is None
+        # 原生层用同一工厂 + 同一 model/backend（build_agent 传给 create_deep_agent 的实参）；
+        # dotdir 外置契约不变。
+        from deepagents.middleware.summarization import create_summarization_middleware
+
+        nat = create_summarization_middleware(captured["model"], captured["backend"])
+        assert nat._history_path_prefix == "/.jarvis/conversation_history"
+        assert nat._media_prefix == "/.jarvis/conversation_history/media"
     finally:
         _c4_restore(base, old_home)
 
@@ -1332,8 +1338,12 @@ def test_build_agent_default_trigger_fraction_with_context_profile(monkeypatch):
         monkeypatch.setattr(agent_mod, "create_deep_agent", spy)
         cfg = replace(make_fake_config(base), context_limit=131072)
         build_agent(cfg)
-        sw = _c4_find_summ(captured.get("middleware", []))
-        assert sw is not None
-        assert sw._lc_helper.trigger == ("fraction", 0.85)
+        # #194: 默认配置不注入钉头层（断言为空，防双层回潮）；
+        # 原生层承接触发：默认模型带 context profile（max_input_tokens）→ fraction 0.85。
+        assert _c4_find_summ(captured.get("middleware", [])) is None
+        from deepagents.middleware.summarization import create_summarization_middleware
+
+        nat = create_summarization_middleware(captured["model"], captured["backend"])
+        assert nat._lc_helper.trigger == ("fraction", 0.85)
     finally:
         _c4_restore(base, old_home)

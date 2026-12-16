@@ -79,6 +79,8 @@ tests/.tmp_side_fork/
 tests/.tmp_subagent_hitl/
 tests/.tmp_checkpoint_gc/
 tests/.tmp_tool_guard/
+tests/.tmp_truncation_guard/
+tests/.tmp_issue195/
 
 
 # 侧会话残留快照目录（side-session 探针输出，不入仓库）
@@ -93,6 +95,7 @@ tests/.tmp_tool_guard/
 # 本地工作草稿（根级 scratch / 临时脚本，不入仓库）
 .scratch_*
 scratch_*
+_scratch/
 _*.ps1
 
 # 本地 git worktree 目录（防 wt5/wt6 式误提交，worktree 本体不入仓库）

@@ -10,6 +10,7 @@ from src.resilience import (
     ToolErrorBoundaryMiddleware,
 )
 from src.sanitize_history import SanitizeHistoryMiddleware
+from src.truncation_guard import TruncationGuardMiddleware
 from src.vault_guard import VaultWriteGuardMiddleware
 
 _ERROR_BOUNDARY = ToolErrorBoundaryMiddleware()
@@ -17,6 +18,9 @@ _ERROR_BOUNDARY = ToolErrorBoundaryMiddleware()
 # 网关脏 id/content part 在子代理内同样会 400，主代理的 sanitize 覆盖不到子代理
 # 子图——每实例独立、无状态，共享安全）。
 _SANITIZE = SanitizeHistoryMiddleware()
+
+# #193: 文件执行边界截断占位符护栏（拒绝 deepagents 压缩占位符重提交；无状态可共享）
+_TRUNCATION_GUARD = TruncationGuardMiddleware()
 
 RESEARCHER_PROMPT = """你是 JARVIS 的 researcher，负责「搜索互联网 + 检索本地知识库 → 过滤无用信息 → 带来源总结」。
 
@@ -72,7 +76,14 @@ def build_researcher(search_tools=(), wiki_tools=(), rag_tool=None, deny_middlew
     tools = [*search_tools, *wiki_tools]
     if rag_tool is not None:
         tools.append(rag_tool)
-    mw = [_ERROR_BOUNDARY, StagnationGuardMiddleware(), NoProgressGuardMiddleware(), _SANITIZE]
+    mw = [
+        _ERROR_BOUNDARY,
+        StagnationGuardMiddleware(),
+        NoProgressGuardMiddleware(),
+        _SANITIZE,
+        # #193: 截断占位符护栏放熔断器之后（列表更靠后 = 更内层 = 最终工具执行边界）
+        _TRUNCATION_GUARD,
+    ]
     # #144: 结果护栏放错误边界内层（先于停滞/无进展指纹器）；None 不挂
     if result_guard is not None:
         mw.insert(1, result_guard)
@@ -134,6 +145,8 @@ def build_knowledge_keeper(deny_middleware=None, project_root=None, vault_path=N
     if project_root is not None and vault_path is not None:
         middlewares.append(InboxSnapshotMiddleware(project_root, vault_path))
     middlewares.append(_SANITIZE)
+    # #193: 文件执行边界截断占位符护栏（最终工具执行边界，殿后）
+    middlewares.append(_TRUNCATION_GUARD)
     if media_guard is not None:
         middlewares.append(media_guard)
     if deny_middleware is not None:

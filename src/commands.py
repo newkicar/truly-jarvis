@@ -61,7 +61,7 @@ _HELP_COMMANDS = """\
   /copy-session   复制当前会话 ID 到剪贴板
   /copy           复制最近 AI 回复 / 代码块 / 整段会话到剪贴板（TUI）
   /doctor         诊断配置与会话健康（模型/权限/checkpoint）
-  /history        查看当前会话时间线（带序号，可用于回退；GC 仅保留最近 50 个边界点）
+  /history        查看当前会话时间线（带序号，可用于回退；GC 仅保留最近 50 个边界点；input 边界=该轮提问瞬间，末轮未完成时标签回落上一轮）
   /replay <id>    从指定 checkpoint 重跑（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
   /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
   /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用；GC 仅保留最近 50 个边界点）
@@ -1131,6 +1131,20 @@ def list_history(agent, thread_id: str) -> str:
     checkpoints = boundary_checkpoints(agent, thread_id)
     if not checkpoints:
         return "（暂无历史）"
+    # input 边界 checkpoint 写于 __start__ 应用输入之前（langgraph 语义），其自身
+    # values 是「本轮提问前」的状态。标签取时间上下一 checkpoint（更新）的 values，
+    # 否则标签滞后一轮（末轮消息会显示在下一边界上）。边界本身已是最新 checkpoint
+    # （末轮未完成）时无更新态可取，回落自身 values。
+    next_values: dict = {}
+    try:
+        newest_first = list(agent.get_state_history(config=thread_config(thread_id)))
+        for i, s in enumerate(newest_first):
+            cid = s.config.get("configurable", {}).get("checkpoint_id")
+            # 新→旧 序：更新（时间上更晚）的状态在 i-1；i==0 时边界自身即最新，无更新态可取
+            if cid and i > 0:
+                next_values[cid] = newest_first[i - 1].values
+    except Exception:
+        next_values = {}
     lines = ["当前会话时间线（从旧到新）:"]
     for i, s in enumerate(checkpoints, 1):
         cid = s.config.get("configurable", {}).get("checkpoint_id")
@@ -1138,7 +1152,7 @@ def list_history(agent, thread_id: str) -> str:
         step = s.metadata.get("step") if s.metadata else None
         short = checkpoint_short_id(cid)
         if src == "input":
-            label = f"user: {last_human_text(s.values)}"
+            label = f"user: {last_human_text(next_values.get(cid, s.values))}"
         elif src == "fork":
             label = f"分叉点 (step {step})"
         else:  # update
@@ -1147,6 +1161,10 @@ def list_history(agent, thread_id: str) -> str:
     last = len(checkpoints)
     lines.append(f"   → /replay {last} 或 /fork {last}（也可用短 id / 完整 id）")
     lines.append(f"   注：GC 保留策略只保留最近 {checkpoint_keep()} 个边界点，更早的已自动清理")
+    lines.append(
+        "   注：input 边界=该轮提问瞬间（用户消息自其后第一个 checkpoint 起生效）；"
+        "末轮未结束时标签回落上一轮，/replay 会从该边界重跑"
+    )
     return "\n".join(lines)
 
 
@@ -1749,12 +1767,65 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
     return "已压缩上下文：原 %d 条消息 → 摘要 %d 字，旧历史已覆盖（仅消息层）%s" % (len(messages), len(summary), note)
 
 
+def _git_failure_first_line(exc: time_travel.GitCommandError) -> str:
+    """原始 git stderr 首行（截 300 字），嵌入失败诊断头。"""
+    lines = (exc.stderr or "").strip().splitlines()
+    return lines[0][:300] if lines else "(无 stderr)"
+
+
+def _snapshot_git_failure_text(exc: time_travel.GitCommandError, cid: str) -> str:
+    """/snapshot git 失败可行动诊断（#200）。
+
+    git 步骤非原子：失败时工作区可能停在「已部分暂存」中间态，给出核对指引
+    与疑似被锁文件 + 原始 stderr；不自动重试破坏性命令。
+    """
+    state_hint = {
+        "add -A": "工作区未被 git 暂存（add 失败，后续未产生 commit）",
+        "commit": "工作区可能已部分暂存（add 成功、commit 失败），用 git status 核对",
+    }.get(exc.op, "用 git status 核对工作区状态")
+    lines = [
+        f"快照失败（git {exc.op} rc={exc.returncode}）: {_git_failure_first_line(exc)}",
+        f"中间状态: {state_hint}",
+    ]
+    locked = exc.locked_files
+    if locked:
+        lines.append(f"疑似被锁文件: {', '.join(locked)}（关闭占用进程后重试）")
+    lines.append(f"原始 git stderr: {(exc.stderr or '').strip()[:300]}")
+    lines.append("git 失败不会自动重试；确认工作区干净后重跑 /snapshot。")
+    return "\n".join(lines)
+
+
+def _rollback_git_failure_text(
+    exc: time_travel.GitCommandError, full_id: str, commit: str
+) -> str:
+    """/rollback git 失败可行动诊断（#200）。
+
+    reset --hard 非原子：失败时工作区可能部分变更，预警 + 核对指引；调用方
+    跳过后续 Inbox/Reports 还原（避免文件/会话 split-brain）；不自动重试。
+    """
+    lines = [
+        f"回退失败（git reset --hard rc={exc.returncode}）: {_git_failure_first_line(exc)}",
+        f"目标 commit {commit[:10]} 未对齐（checkpoint {full_id}）；工作区可能已部分变更（reset --hard 非原子），用 git status / /diff 核对",
+    ]
+    locked = exc.locked_files
+    if locked:
+        lines.append(
+            f"疑似被锁文件: {', '.join(locked)}（关闭占用进程后重试 /rollback {full_id[:13]}）"
+        )
+    lines.append(f"原始 git stderr: {(exc.stderr or '').strip()[:300]}")
+    lines.append("破坏性 reset 不会自动重试；本次跳过其余回退步骤（含 Inbox/Reports 还原）。")
+    return "\n".join(lines)
+
+
 def snapshot(agent, thread_id: str) -> str:
     state = agent.get_state(thread_config(thread_id))
     cid = state.config.get("configurable", {}).get("checkpoint_id")
     if not cid:
         return "快照失败: 无法确定当前 checkpoint"
-    commit = time_travel.snapshot(project_root(), thread_id, cid)
+    try:
+        commit = time_travel.snapshot(project_root(), thread_id, cid)
+    except time_travel.GitCommandError as exc:
+        return _snapshot_git_failure_text(exc, cid)
     if commit is None:
         return "项目文件无变更，未产生快照"
     return f"已记录文件快照: checkpoint {cid} -> {commit}"
@@ -1909,7 +1980,16 @@ def rollback(agent, thread_id: str, checkpoint_id: str, vault_path: Path | None 
     if commit is None:
         lines.append(f"未找到 checkpoint {checkpoint_id} 的项目 git 快照（跳过项目文件回退）")
     else:
-        time_travel.rollback_commit(project_root(), commit)
+        try:
+            time_travel.rollback_commit(project_root(), commit)
+        except time_travel.GitCommandError as exc:
+            # #200: git 失败 → 可行动诊断，并跳过后续 Inbox 还原（避免 split-brain）
+            return "\n".join(
+                [
+                    _rollback_git_failure_text(exc, full_id, commit),
+                    "注意：会话层可用 /replay 对齐，但项目文件层本次未回退。",
+                ]
+            )
         lines.append(f"已回退项目文件到 {commit}（checkpoint {full_id}）")
 
     if vault_path is not None:

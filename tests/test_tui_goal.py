@@ -22,10 +22,12 @@ def _turn(ok=True, outcome="complete", tools=1, termination_source=None):
 
 @pytest.fixture
 def goal_store(monkeypatch):
-    """goals.json 全局存储隔离：仓库根自建目录（tmp_path 禁用——pytest 基 temp WinError 5 中毒）。"""
-    base = os.path.join(os.getcwd(), ".scratch", "goal-tui-tmp", str(uuid.uuid4()))
-    os.makedirs(base, exist_ok=True)
+    """goals.json 全局存储隔离：仓库根自建目录（tmp_path 禁用——pytest 基 temp WinError 5 中毒）；
+    目录按本文件位置绝对锚定（不依赖进程 CWD，防止其他模块悬空 CWD 时连带炸）。"""
     from pathlib import Path
+
+    base = str(Path(__file__).resolve().parents[1] / ".scratch" / "goal-tui-tmp" / str(uuid.uuid4()))
+    os.makedirs(base, exist_ok=True)
 
     target = Path(base) / "goals.json"
     monkeypatch.setattr(goals, "goals_path", lambda: target)
