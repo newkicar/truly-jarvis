@@ -1,8 +1,8 @@
 """Issue #179 契约测试：Vault 写保护按实际目标路径校验。
 
 底层机制复用：`VaultWriteGuardMiddleware._virtualize` 用标准库
-`Path.resolve()`（跟随符号链接/junction、归一化为盘上真实大小写），
-不重复实现路径系统。本文件在隔离自建目录（os.makedirs；本机纪律：
+`os.path.realpath`（跟随符号链接/junction、相对路径绝对化、归一化为盘上
+真实大小写），不重复实现路径系统。本文件在隔离自建目录（os.makedirs；本机纪律：
 禁用 tmp_path/tempfile.mkdtemp —— 基 temp 目录 WinError 5 中毒）上覆盖：
 
 - 路径别名：小写盘符、正斜杠变体（nt）、`./` `..` 虚拟形态
@@ -42,8 +42,10 @@ class _Env:
     """隔离目录：vault/{Inbox,Reports,Notes} + outside/，随用例创建/清理。"""
 
     def __init__(self) -> None:
-        temp_root = os.environ.get("TEMP") or os.environ.get("TMP") or "."
-        self.base = Path(temp_root) / f"jarvis-179-{uuid.uuid4().hex[:8]}"
+        # #179: CI ubuntu 无 TEMP/TMP → "." 相对路径会让 vault/symlink 全变
+        # 相对形态（悬空链接 + guard is_absolute 短路），base 必须绝对化
+        temp_root = os.environ.get("TEMP") or os.environ.get("TMP") or os.getcwd()
+        self.base = Path(temp_root).resolve() / f"jarvis-179-{uuid.uuid4().hex[:8]}"
         self.vault = self.base / "MyVault"
         for d in ("Inbox", "Reports", "Notes"):
             os.makedirs(str(self.vault / d))

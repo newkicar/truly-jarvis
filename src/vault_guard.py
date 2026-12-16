@@ -8,7 +8,6 @@ D:/Obsidian/MyVault/Secrets/x.md）绕开 /vault/ 前缀——本 middleware 构
 from __future__ import annotations
 
 import os
-
 from pathlib import Path
 
 from src.guard import GuardMiddleware
@@ -104,17 +103,29 @@ class VaultWriteGuardMiddleware(GuardMiddleware):
     def __init__(self, *, actor: str = "JARVIS", vault_path=None):
         super().__init__()
         self.actor = actor
-        self._vault_real = Path(vault_path).resolve() if vault_path else None
+        # #179: vault 根同样按 realpath 归一（expanduser 保留旧 resolve() 语义；
+        # 根本身是链接或相对路径时归到盘上真实目录，与 _virtualize 同一坐标系）
+        self._vault_real = (
+            Path(os.path.realpath(Path(vault_path).expanduser()))
+            if vault_path
+            else None
+        )
 
     def _virtualize(self, path: str) -> str:
-        """落在 vault 目录内的真实盘符路径 → /vault/... 虚拟形式；其余原样返回。"""
+        """落在 vault 目录内的真实盘符路径 → /vault/... 虚拟形式；其余原样返回。
+
+        #179: 按实际落点 os.path.realpath（跟随 symlink/junction + 相对路径
+        绝对化 + 归一化）判定，替代旧 Path.resolve() + is_absolute 短路：
+        入区——可写区内链接指向禁止区 → 实际落点在禁止区 → 拦截；
+        出区——vault 外别名指向可写区 → 实际目标在可写区 → 放行。
+        虚拟形态（/vault/...）realpath 后不落在 vault 真实根下 → 原样返回，
+        block() 的第二候选（原始虚拟路径）走纯字符串判定，行为不变。
+        """
         if self._vault_real is None or not path:
             return path
-        p = Path(path)
-        if not p.is_absolute():
-            return path
         try:
-            rel = p.resolve().relative_to(self._vault_real)
+            real = Path(os.path.realpath(path))
+            rel = real.relative_to(self._vault_real)
         except (ValueError, OSError):
             return path
         return "/vault/" + rel.as_posix()
