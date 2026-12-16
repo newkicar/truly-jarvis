@@ -32,6 +32,8 @@ cd truly-jarvis
 pip install -e .
 ```
 
+> 默认安装为 headless（TUI/CLI，最小依赖）；GUI/桌面形态：`pip install -e ".[desktop]"`（GUI + Office）；语义检索另加 `pip install -e ".[rag]"`（chromadb 可选）。
+
 2. 复制并填写 `.env`（支持 `KEY:VALUE` 或 `KEY=VALUE`，键名大小写不敏感）：
 
 ```dotenv
