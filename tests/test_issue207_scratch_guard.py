@@ -43,6 +43,20 @@ from src.test_scratch_guard import (
 SCRATCH = Path(__file__).resolve().parents[1] / ".scratch" / "issue207-guard"
 
 
+@pytest.fixture(autouse=True)
+def _restore_cwd():
+    """CWD 卫生：本模块每个测试结束后无条件回到进入时的 CWD。
+
+    本模块的 ScratchGuard 会做 os.chdir；若某测试让进程继续坐在
+    .scratch/issue207-guard 内，模块 fixture teardown 的 rmtree 会删掉
+    进程坐着的树、把进程 CWD 悬空（2026-12-17 CI 事故：其后所有
+    CWD 依赖测试 setup/运行全炸；countme PR#42 tmp_path_cwd 先例纪律）。
+    """
+    start = os.getcwd()
+    yield
+    os.chdir(start)
+
+
 @pytest.fixture(scope="module")
 def tree():
     """dummy 仓库 + 全局配置 + 可丢弃测试根布局；模块结束整树清理。"""
@@ -58,6 +72,10 @@ def tree():
     global_cfg.mkdir()
     (global_cfg / "jarvis.json").write_text("{}\n", encoding="utf-8")
     yield base
+    try:
+        os.chdir(Path(__file__).resolve().parents[1])
+    except OSError:
+        pass  # fail-closed：绝不 rmtree 进程当前坐着的树
     shutil.rmtree(SCRATCH, ignore_errors=True)
 
 
@@ -115,20 +133,24 @@ def test_target_outside_disposable_root_rejected(tree):
 
 
 def test_armed_write_lands_in_scratch_only(tree, monkeypatch):
-    """切换成功 → 写命令在 scratch 内执行且只落在 scratch；sentinel 不变。"""
+    """切换成功 → 写命令在 scratch 内执行且只落在 scratch；sentinel 不变。
+
+    用上下文管理器形态：__exit__ 无条件恢复 CWD（CWD 卫生），模块 teardown
+    的 rmtree 不会悬空进程 CWD。
+    """
     root = tree / "roots" / "w-ok"
     root.mkdir(parents=True)
     sub = root / "worker-1"
     sub.mkdir()
-    guard = ScratchGuard(root)
-    guard.switch_directory(sub)
-    assert guard.armed()
-    snap = take_sentinel_snapshot(_sentinels(tree))
-    code = "open('proof.txt','w').write('armed')"
-    res = guard.run([sys.executable, "-c", code])
-    assert res.returncode == 0, res.stderr
-    assert (sub / "proof.txt").read_text(encoding="utf-8") == "armed"
-    assert check_sentinels(snap) == []  # 写只落在 scratch，未外溢
+    with ScratchGuard(root) as guard:
+        guard.switch_directory(sub)
+        assert guard.armed()
+        snap = take_sentinel_snapshot(_sentinels(tree))
+        code = "open('proof.txt','w').write('armed')"
+        res = guard.run([sys.executable, "-c", code])
+        assert res.returncode == 0, res.stderr
+        assert (sub / "proof.txt").read_text(encoding="utf-8") == "armed"
+        assert check_sentinels(snap) == []  # 写只落在 scratch，未外溢
 
 
 def test_read_allowed_even_when_broken(tree, monkeypatch):

@@ -21,6 +21,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TMP_DIR = REPO_ROOT / "tests" / "tmp_phase_a"
+# #207 (C01c) 文档化例外：src/test_scratch_guard.py by design 是 fail-closed
+# 隔离边界——对可丢弃测试根做三重校验后的 os.chdir，且作为上下文管理器在
+# __exit__ 无条件恢复 CWD（tmp_path_cwd 纪律）。src/ 与 jarvis/ 其余文件
+# 仍守「禁 os.chdir 全局切换」纪律。
+CHDIR_EXEMPTIONS = frozenset({"src/test_scratch_guard.py"})
 
 HEADLESS_PROBE = (
     "import sys; import src.agent; "
@@ -132,11 +137,16 @@ def test_factory_workspace_rooting_and_checkpointer_injection():
 
 
 def test_no_os_chdir_in_src_or_package():
-    """纪律：Jarvis 文件后端与 shell 工具显式传 workspace，禁 os.chdir 全局切换。"""
+    """纪律：Jarvis 文件后端与 shell 工具显式传 workspace，禁 os.chdir 全局切换。
+
+    文档化例外见 CHDIR_EXEMPTIONS（#207 C01c 隔离边界本体）。
+    """
 
     offenders = []
     for root in ('src', 'jarvis'):
         for path in (REPO_ROOT / root).rglob('*.py'):
+            if path.relative_to(REPO_ROOT).as_posix() in CHDIR_EXEMPTIONS:
+                continue
             for lineno, line in enumerate(
                 path.read_bytes().decode('utf-8', 'replace').splitlines(), 1
             ):
