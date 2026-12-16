@@ -63,6 +63,8 @@ jobs:
           # → 完全不碰 PySide6/Qt；崩族容忍保留（139/134 + 全绿摘要放行，保险路径）。
           python -X faulthandler -u -m pytest tests/ --ignore-glob='tests/test_gui_*.py' -q --tb=short --timeout=300 2>&1 | tee pytest-output.txt
           rc=${PIPESTATUS[0]}
+          # Issue #184: rc 落盘——容忍退出崩溃（job 继续走）时 tally/upload 步骤（if: always()）依赖它。
+          echo "$rc" > rc-nongui.txt
           set -e
           if [ "$rc" -eq 139 ] || [ "$rc" -eq 134 ]; then
             # tail -n 100：崩溃时 faulthandler 在摘要行之后追加 C 栈 trace，40 行窗口在部分平台可能刚好错过摘要行。
@@ -86,6 +88,8 @@ jobs:
           # bash glob 在 CI（ubuntu）下展开为逐文件实参，安全。
           python -X faulthandler -u -m pytest tests/test_gui_*.py -q --tb=short --timeout=300 2>&1 | tee pytest-output-gui.txt
           rc=${PIPESTATUS[0]}
+          # Issue #184: rc 落盘——容忍退出崩溃（job 继续走）时 tally/upload 步骤（if: always()）依赖它。
+          echo "$rc" > rc-gui.txt
           set -e
           if [ "$rc" -eq 139 ] || [ "$rc" -eq 134 ]; then
             # tail -n 100：摘要行之后还有 faulthandler C 栈 trace，40 行窗口可能刚好错过摘要行。
@@ -97,6 +101,19 @@ jobs:
           fi
           exit $rc
 
+      # Issue #184: 即使容忍退出崩溃（上一步 exit 0 放行），统计证据必须保留。
+      # tally 独立于上方 bash 139/134 容忍；anomaly 标记积累「以证据移除容忍」的素材。
+      # 本步骤不改变 job 结果：真实失败已由上方测试步骤 exit 非零放行。
+      - name: Tally exit-time crashes
+        if: always()
+        shell: bash
+        run: |
+          python .github/scripts/crash_tally.py \
+            --report crash-report.json \
+            --tolerate-codes 139,134 \
+            --run non-gui rc-nongui.txt pytest-output.txt \
+            --run gui rc-gui.txt pytest-output-gui.txt
+
       - name: Save pytest output on failure
         if: failure()
         run: |
@@ -106,13 +123,70 @@ jobs:
           tail -n 400 pytest-output-gui.txt || true
         shell: bash
 
+      # Issue #184: 容忍退出崩溃的 job 以 exit 0 放行但证据仍需保留（「即使容忍也上传日志」）
+      # → if: always() 保证工件必附；容忍与否看 crash-report.json，不看 job 状态。
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: always()
         with:
           name: pytest-output
           path: |
             pytest-output.txt
             pytest-output-gui.txt
+            crash-report.json
+            rc-nongui.txt
+            rc-gui.txt
+
+  # Issue #184: Windows 路径/进程测试覆盖（win32 门控子集，6 文件均不 import PySide6）。
+  # 不做 139/134 容忍：退出期原生崩溃族仅在 ubuntu offscreen runner 观察到（ADR-0014），
+  # Windows 上任何非零退出都是真实失败。全量非 GUI 套件 + macOS 为后续范围（follow-up）。
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Prepare test environment
+        shell: bash
+        run: |
+          printf 'BASE_URL=https://example.com/v1\nAPI_KEY=sk-test\nMODEL_ID=test-model\nTAVILY_KEY=tvly-test\n' > .env
+
+      - name: Run win32 path/process tests
+        shell: bash
+        run: |
+          set +e
+          # 六个路径/进程文件（win32 门控用例在 Windows 上真实执行，ubuntu 上多为 skip）；
+          # 均不 import PySide6 → 不触发退出期原生崩溃族，故不做 139/134 容忍。
+          python -X faulthandler -u -m pytest tests/test_file_guard.py tests/test_hard_sandbox.py tests/test_shell_backend.py tests/test_notify_policy.py tests/test_ime_shim.py tests/test_input_probe.py -q --tb=short --timeout=300 2>&1 | tee pytest-output.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          # Issue #184: rc 落盘，供 tally（if: always()）与工件上传使用。
+          echo "$rc" > rc-windows.txt
+          exit $rc
+
+      - name: Tally exit-time crashes
+        if: always()
+        shell: bash
+        run: python .github/scripts/crash_tally.py --report crash-report.json --tolerate-codes "" --run windows rc-windows.txt pytest-output.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pytest-output-windows
+          path: |
+            pytest-output.txt
+            rc-windows.txt
+            crash-report.json
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10

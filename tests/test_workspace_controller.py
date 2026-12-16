@@ -529,7 +529,7 @@ def test_set_last_active_suppressed_after_early_return():
         ctrl.set_last_active(b, "t2")  # #79：被抑制
         # 剪枝（registry.remove）自身合法重写文件（删 a 条目）；#79 守护的是 last-active 值不被触碰
         after = _last_active_file(d).read_text(encoding="utf-8")
-        assert "t2" not in after  # 被抑制的写未落盘
+        assert '"last_active_thread": "t2"' not in after  # 被抑制的写未落盘（精确键值，裸 t2 子串会被路径误命中）
         assert '"last_active_thread": "t1"' in after  # 成功路径的旧值原样保留
         assert reg.last_active_thread(b) == "t1"  # 旧值未改
     finally:
