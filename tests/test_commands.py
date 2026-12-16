@@ -95,8 +95,8 @@ def test_list_history_labels_no_lag_across_input_boundaries():
     text = commands.list_history(agent, "t")
     lines = text.splitlines()
     # checkpoint_short_id = 前 13 位（"cid-0000000-x"）
-    b1 = next(l for l in lines if "cid-0000000-a" in l)
-    b2 = next(l for l in lines if "cid-0000000-c" in l)
+    b1 = next(line for line in lines if "cid-0000000-a" in line)
+    b2 = next(line for line in lines if "cid-0000000-c" in line)
     assert "user: 第一轮问题" in b1
     assert "user: 第二轮问题" in b2
 

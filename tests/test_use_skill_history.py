@@ -16,19 +16,28 @@ os.environ["LANGCHAIN_TRACING_V2"] = "false"
 os.environ.pop("LANGCHAIN_API_KEY", None)
 
 from pathlib import Path
-from pydantic import Field
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import Field
 
 from src import commands
 from src.agent import build_agent
 from src.config import Config
 from src.slash_completion import SLASH_COMMANDS
 
-_TEMP_BASE = os.path.join(os.environ.get("TEMP", os.environ.get("TMP", ".")), "jarvis-203-test")
+# #225 CI ubuntu 修复：GitHub ubuntu runner 无 TEMP/TMP 环境变量（只有 TMPDIR），
+# 旧回落 "." 使 project_root 为相对路径 → discover_skill_layers 中
+# fs_path.relative_to(root) 抛 ValueError → 项目 skill 层被静默跳过 →
+# /use 报「未找到 skill」（Windows 因 TEMP 存在而通过）。统一 abspath。
+_TEMP_BASE = os.path.abspath(
+    os.path.join(
+        os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP") or ".",
+        "jarvis-203-test",
+    )
+)
 
 
 def _make_base() -> str:
