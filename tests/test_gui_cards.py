@@ -237,19 +237,17 @@ def test_cancel_parked_card_unsticks_queue(qapp):
         _wait_card(win, tid, "execute")  # worker blocked on CardSession.wait
 
         presenter.cancel(tid)  # stop: must wake the parked card (otherwise the gate stays running forever)
-        th = presenter._turns.get(tid)
-        if th is not None:
-            th.join(timeout=10.0)
-        assert not presenter.gate.is_running(tid)  # gate released (RED: current impl stays running forever)
+        # poll the real target state: the worker pops _turns before finish_full releases the gate,
+        # so a _turns.get+join+assert window is racy (flake observed in CI 49757603575)
+        assert wait_until(lambda: not presenter.gate.is_running(tid), timeout=30.0), \
+            "gate should be released after cancel wakes the parked card (RED: still running forever)"
 
         assert presenter.start_turn(tid, "next line") == "started"  # run directly, no queueing
         # second round also stops on the execute card (mock script) -> stop can still wake it (idempotency regression)
         _wait_card(win, tid, "execute")
         presenter.cancel(tid)
-        th2 = presenter._turns.get(tid)
-        if th2 is not None:
-            th2.join(timeout=10.0)
-        assert not presenter.gate.is_running(tid)
+        assert wait_until(lambda: not presenter.gate.is_running(tid), timeout=30.0), \
+            "second cancel should release the gate too (idempotency regression)"
         assert wait_until(lambda: finished["done"] >= 2, timeout=30.0)
         rt.close()
     finally:
