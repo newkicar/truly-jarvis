@@ -25,13 +25,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from langchain_openai import ChatOpenAI
-
 from deepagents.graph import _apply_custom_middleware
 from deepagents.middleware.summarization import create_summarization_middleware
+from langchain_openai import ChatOpenAI
 
 from src.agent import build_agent
-from src.context_compaction import KeepFirstCompactionMiddleware, build_compaction_middleware
+from src.context_compaction import (
+    KeepFirstCompactionMiddleware,
+    build_compaction_middleware,
+)
 from tests.conftest import make_fake_config
 
 # 钉住上游 merge 机制（#194 修复语义直接依赖它：同名 → 原地替换）。
