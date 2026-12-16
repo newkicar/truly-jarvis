@@ -564,7 +564,7 @@ class GuiPresenter:
         from src import shell_backend as _sb
 
         self.gate.request_cancel(tid)
-        _sb.kill_active()  # gui15 条目7：立即杀掉 execute 进程树（不再「等当前步骤跑完才停」）
+        _sb.kill_active(owner=tid)  # gui15 条目7 + #180：按会话定界立即杀掉本 thread 的 execute 进程树（不再「等当前步骤跑完才停」，也不再连坐其他会话）
         self.wake_parked(tid)  # #4：停在审批卡片的回合必须被唤醒放弃，否则 gate 卡死、消息永排队
         self.bridge.status.emit(tid, "已停止")
 

@@ -16,6 +16,8 @@ text=True 无 errors 参数，父进程开 UTF-8 模式时 GBK 控制台输出�
 5. 进程树跟踪（gui15 条目7）：execute 改 Popen + _ACTIVE_PROCS 注册表；
    cancel/Esc 调 kill_active() 立即停掉整个进程树（Windows taskkill /T /F、POSIX killpg），
    对应 execute 返回 <killed> 结果 exit 130（独特标记，不再「等当前步骤跑完才停」）。
+   #180：holder 记 owner（turn 所属会话 thread_id，经 jump_in_queue ContextVar）；
+   kill_active(owner=tid) 按会话定界只杀本 thread 进程树，取消 A 不再连坐 B。
 6. 软沙箱钩子（#121 P4a，src/soft_sandbox.py）：构造时可注入 SoftSandbox 实例；
    execute 执行前调 before_execute（预判越界路径片段，纯读零成本短路），执行后调
    after_execute（git porcelain 差 + 越界片段磁盘态对比），检出越界写疑似时仅往
@@ -55,11 +57,29 @@ _IS_POSIX = os.name == "posix"
 class _TrackedProc:
     """活跃 execute 进程句柄持有者（pid → holder，线程安全）。"""
 
-    __slots__ = ("proc", "killed")
+    __slots__ = ("proc", "killed", "owner")
 
-    def __init__(self, proc: subprocess.Popen) -> None:
+    def __init__(self, proc: subprocess.Popen, owner: str = "") -> None:
         self.proc = proc
         self.killed = False
+        self.owner = owner
+
+
+def _current_owner_key() -> str:
+    """当前 execute 所属会话 owner（#180：kill_active(owner=…) 定界键）。
+
+    函数内延迟导入 jump_in_queue（其顶层拖 langchain 依赖；shell_backend 是
+    底层 shell 层，不新增顶层依赖）；turn 入口（streaming/scheduler）set 的
+    ContextVar tid 经 Pregel copy_context 传进 pool 线程，execute 处读到即
+    所属会话 thread_id。无 turn 上下文（未绑定/取不到）= ""（no-scope：
+    仅全局 kill_active() 可停，不被会话 scoped kill 命中）。
+    """
+    try:
+        from src.jump_in_queue import get_current_thread_id
+
+        return get_current_thread_id() or ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 _ACTIVE_PROCS: dict[int, _TrackedProc] = {}
@@ -91,16 +111,22 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-def kill_active() -> int:
-    """立即停止所有进行中的 execute 进程树（cancel/Esc 调用；gui15 条目7）。
+def kill_active(owner: str | None = None) -> int:
+    """立即停止进行中的 execute 进程树（cancel/Esc 调用；gui15 条目7）。
 
     返回实际停止的进程数。被标记的 holder 由 holder.killed 识别，对应 execute
     返回 <killed> 结果 exit 130（独特标记，非 <no output>，NoProgressGuard/DoomLoop
     等结果级检测器不误判）。
+
+    #180 owner 定界：None（裸调）= 停所有（旧全局语义，no-scope 进程兜底）；
+    str = 只停 owner 相同的 holder（该会话 turn 注册的进程树），取消 thread A
+    不再连坐 YOLO 后台回合 / sched-* 定时回合 / 其他会话的 execute。
     """
     with _ACTIVE_LOCK:
         victims: list[subprocess.Popen] = []
         for holder in _ACTIVE_PROCS.values():
+            if owner is not None and holder.owner != owner:
+                continue
             if holder.proc.poll() is None:
                 holder.killed = True
                 victims.append(holder.proc)
@@ -279,7 +305,7 @@ class InheritedEnvShellBackend(LocalShellBackend):
                 truncated=False,
             )
 
-        holder = _TrackedProc(proc)
+        holder = _TrackedProc(proc, _current_owner_key())
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS[holder.proc.pid] = holder
         # #126 P4b：Windows Job 进程树收容（惰性 SetInformationJobObject +

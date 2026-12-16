@@ -2859,7 +2859,9 @@ class JarvisApp(App):
             self._show_cancel_banner()
             # tui-ux22：与 GUI cancel()（gui15 条目7）对齐——立即硬杀进行中的
             # execute 进程树；drain 语义仍管 LLM/graph 层（worker.cancel 不变）。
-            shell_backend.kill_active()
+            # #180：按当前会话 thread_id 定界——只杀本 thread 的进程树，
+            # 不再连坐 YOLO 后台回合 / sched-* 定时回合 / 其他会话的 execute。
+            shell_backend.kill_active(owner=self.thread_id)
             worker.cancel()
             self._turn_workers.pop(self.thread_id, None)
             # 取消完成 → 进入撤回 prime（收尾结束门释放后单 Esc 即撤回）

@@ -298,13 +298,14 @@ async def test_escape_cancel_banner_replaces_spinner():
 
 @pytest.mark.asyncio
 async def test_esc_cancel_triggers_kill_active_immediately(monkeypatch):
-    """tui-ux22: Esc#2 取消立即调 shell_backend.kill_active()（与 GUI cancel 对齐，进程树硬杀）。"""
+    """tui-ux22 + #180: Esc#2 取消立即按当前会话定界 kill_active(owner=self.thread_id)
+    （与 GUI cancel 对齐，进程树硬杀；不再连坐其他 thread 的 shell 任务）。"""
     import src.shell_backend as _sb
 
     calls = []
 
-    def _fake_kill():
-        calls.append(1)
+    def _fake_kill(owner=None):
+        calls.append(owner)
         return len(calls)
 
     monkeypatch.setattr(_sb, "kill_active", _fake_kill)
@@ -337,8 +338,10 @@ async def test_esc_cancel_triggers_kill_active_immediately(monkeypatch):
         await _wait_streaming_active(pilot, app)
         app.action_cancel()  # Esc#1 prime：不触发 kill_active
         assert len(calls) == 0
-        app.action_cancel()  # Esc#2 取消：立即 kill_active（drain 语义仍管 LLM/graph）
+        app.action_cancel()  # Esc#2 取消：立即按会话定界 kill_active（drain 语义仍管 LLM/graph）
         assert len(calls) == 1
+        # #180：定界键 = 当前会话 thread_id（本测试未传，默认 "default"）
+        assert calls[0] == app.thread_id, f"kill_active 应按会话定界，owner={calls[0]!r}"
         banner_text = str(pilot.app.query_one("#status_spinner", Static).render())
         assert "已取消" in banner_text
         assert "立即终止" in banner_text
@@ -351,8 +354,8 @@ async def test_idle_double_esc_does_not_kill_active(monkeypatch):
 
     calls = []
 
-    def _fake_kill():
-        calls.append(1)
+    def _fake_kill(owner=None):
+        calls.append(owner)
         return len(calls)
 
     monkeypatch.setattr(_sb, "kill_active", _fake_kill)
