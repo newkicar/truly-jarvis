@@ -7,6 +7,8 @@ D:/Obsidian/MyVault/Secrets/x.md）绕开 /vault/ 前缀——本 middleware 构
 """
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 
 from src.guard import GuardMiddleware
@@ -18,6 +20,19 @@ REPORTS_PREFIX = "/vault/Reports/"
 # 允许 write/edit/delete 的 vault 顶层目录（不含子路径以外的任意文件夹）
 VAULT_WRITABLE_TOP_DIRS = frozenset({"Inbox", "Reports"})
 VAULT_WRITE_TOOLS = frozenset({"write_file", "edit_file", "delete"})
+
+# #179: 大小写不敏感文件系统（Windows NTFS / macOS APFS 默认）上目录名大小写互认：
+# /vault/INBOX 在盘上就是可写 Inbox 区，须与可写区判定同判据放行，不误判为只读。
+_CASE_INSENSITIVE_FS = os.path.normcase("A") == os.path.normcase("a")
+_WRITABLE_TOP_FOLDCASE = frozenset(n.casefold() for n in VAULT_WRITABLE_TOP_DIRS)
+_INBOX_FOLDCASE = frozenset({"inbox"})
+_REPORTS_FOLDCASE = frozenset({"reports"})
+
+def _top_dir_matches(top: str, names: frozenset[str], foldcase: frozenset[str]) -> bool:
+    """顶层目录名匹配：精确优先；ci 文件系统上再做大写折叠匹配。"""
+    if top in names:
+        return True
+    return _CASE_INSENSITIVE_FS and top.casefold() in foldcase
 
 
 def normalize_vault_path(path: str) -> str:
@@ -34,7 +49,9 @@ def is_inbox_path(path: str) -> bool:
     if not is_vault_path(norm):
         return False
     rest = norm[len("/vault") :].lstrip("/")
-    return rest == "Inbox" or rest.startswith("Inbox/")
+    if not rest:
+        return False
+    return _top_dir_matches(rest.split("/")[0], frozenset({"Inbox"}), _INBOX_FOLDCASE)
 
 
 def is_reports_path(path: str) -> bool:
@@ -42,7 +59,9 @@ def is_reports_path(path: str) -> bool:
     if not is_vault_path(norm):
         return False
     rest = norm[len("/vault") :].lstrip("/")
-    return rest == "Reports" or rest.startswith("Reports/")
+    if not rest:
+        return False
+    return _top_dir_matches(rest.split("/")[0], frozenset({"Reports"}), _REPORTS_FOLDCASE)
 
 
 def is_writable_vault_path(path: str) -> bool:
@@ -54,7 +73,7 @@ def is_writable_vault_path(path: str) -> bool:
     if not rest:
         return False
     top = rest.split("/")[0]
-    return top in VAULT_WRITABLE_TOP_DIRS
+    return _top_dir_matches(top, VAULT_WRITABLE_TOP_DIRS, _WRITABLE_TOP_FOLDCASE)
 
 
 def writable_vault_prefixes() -> tuple[str, ...]:
