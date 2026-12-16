@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from collections import OrderedDict
+from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from src.project_paths import (
     CHECKPOINTS_DIR,
@@ -81,17 +84,69 @@ def write_run_launcher(project_root: Path, engine_root: Path) -> Path:
     return launcher
 
 
+def _write_javis_config(path: Path, vault_path: str | None) -> None:
+    """写 jarvis.json 模板（可选覆盖 knowledge_base）。"""
+    data = dict(JARVIS_JSON_TEMPLATE)
+    if vault_path:
+        data["knowledge_base"] = vault_path
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _backup_existing(path: Path) -> Path | None:
+    """#198：覆盖活配置前备份到 <name>.bak-<时间戳>；OSError 返回 None。"""
+    ts = datetime.now().strftime("%Y%m%dT%H%M%S")
+    candidate = path.with_name(f"{path.name}.bak-{ts}")
+    n = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.bak-{ts}-{n}")
+        n += 1
+    try:
+        shutil.copy2(path, candidate)
+    except OSError:
+        return None
+    return candidate
+
+
+def _init_live_config(
+    path: Path,
+    label: str,
+    write: Callable[[], None],
+    *,
+    force: bool,
+    created: list[str],
+    skipped: list[str],
+    messages: list[str],
+    errors: list[str],
+) -> None:
+    """#198：新建直接写；force 覆盖活配置先备份，备份失败不覆盖并记 errors。"""
+    if path.is_file() and force:
+        bak = _backup_existing(path)
+        if bak is None:
+            errors.append(f"备份失败：{label}（活配置），未覆盖")
+            skipped.append(str(path))
+            return
+        write()
+        created.append(str(path))
+        messages.append(f"已备份既有 {label} 至 {bak.name} 后覆盖")
+    else:
+        write()
+        created.append(str(path))
+
+
 def init_project(
     target: Path,
     *,
     vault_path: str | None = None,
     force: bool = False,
     engine_root: Path | None = None,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str]]:
     """在 target 创建 javis.json 与目录结构。
 
+    #198：force 覆盖活配置（jarvis.json / .env.example）前先做时间戳备份；
+    备份失败则不覆盖，并把原因记入 errors（CLI 退出码 1）。
+
     Returns:
-        (created_paths, skipped_paths, messages)
+        (created_paths, skipped_paths, messages, errors)
     """
     root = target.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -100,27 +155,38 @@ def init_project(
     created: list[str] = []
     skipped: list[str] = []
     messages: list[str] = []
+    errors: list[str] = []
 
     javis_path = root / JARVIS_JSON
     if javis_path.is_file() and not force:
         skipped.append(str(javis_path))
         messages.append(f"已存在 {JARVIS_JSON}，跳过（加 --force 覆盖）")
     else:
-        data = dict(JARVIS_JSON_TEMPLATE)
-        if vault_path:
-            data["knowledge_base"] = vault_path
-        javis_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        _init_live_config(
+            javis_path,
+            JARVIS_JSON,
+            lambda: _write_javis_config(javis_path, vault_path),
+            force=force,
+            created=created,
+            skipped=skipped,
+            messages=messages,
+            errors=errors,
         )
-        created.append(str(javis_path))
 
     env_example = root / ".env.example"
     if env_example.is_file() and not force:
         skipped.append(str(env_example))
     else:
-        env_example.write_text(ENV_EXAMPLE, encoding="utf-8")
-        created.append(str(env_example))
+        _init_live_config(
+            env_example,
+            ".env.example",
+            lambda: env_example.write_text(ENV_EXAMPLE, encoding="utf-8"),
+            force=force,
+            created=created,
+            skipped=skipped,
+            messages=messages,
+            errors=errors,
+        )
 
     env_file = root / ".env"
     if not env_file.is_file():
@@ -155,7 +221,7 @@ def init_project(
         "请勿在项目目录直接 python -m src.main（那里没有 src 包）。"
     )
 
-    return created, skipped, messages
+    return created, skipped, messages, errors
 
 
 def format_init_report(root: Path, created: list[str], skipped: list[str], messages: list[str]) -> str:
@@ -208,13 +274,17 @@ def run_init_cli(argv: list[str] | None = None) -> int:
     )
     ns = parser.parse_args(argv)
     root = Path(ns.directory)
-    created, skipped, messages = init_project(
+    created, skipped, messages, errors = init_project(
         root,
         vault_path=ns.vault_path,
         force=ns.force,
         engine_root=install_root(),
     )
     print(format_init_report(root.resolve(), created, skipped, messages))
+    if errors:
+        for line in errors:
+            print(f"错误：{line}")
+        return 1
     return 0
 
 

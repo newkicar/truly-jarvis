@@ -5,7 +5,7 @@ from src.project_init import init_project, suggest_init_if_missing
 
 
 def test_init_project_creates_layout(tmp_path: Path):
-    created, skipped, messages = init_project(tmp_path, vault_path="D:/vault")
+    created, skipped, messages, _errors = init_project(tmp_path, vault_path="D:/vault")
     assert (tmp_path / "jarvis.json").is_file()
     assert (tmp_path / ".env").is_file()
     assert not (tmp_path / "memory").exists()  # javis-global-memory: memory/ is not created in the project dir (it is global ~/.jarvis/memory/)
@@ -21,7 +21,7 @@ def test_init_project_creates_layout(tmp_path: Path):
 
 def test_init_project_skips_existing_javis_json(tmp_path: Path):
     (tmp_path / "jarvis.json").write_text("{}", encoding="utf-8")
-    created, skipped, _ = init_project(tmp_path)
+    created, skipped, _, _ = init_project(tmp_path)
     assert str(tmp_path / "jarvis.json") in skipped
     assert (tmp_path / "jarvis.json").read_text(encoding="utf-8") == "{}"
 
@@ -157,7 +157,7 @@ def test_init_project_creates_dotdir_skills_layout():
     base = os.path.join(tempfile.gettempdir(), "jarvis_init_dotdir_" + uuid.uuid4().hex[:8])
     os.makedirs(base)
     try:
-        created, _skipped, _messages = init_project(Path(base), engine_root=Path(base))
+        created, _skipped, _messages, _errors = init_project(Path(base), engine_root=Path(base))
         resolved_dot = Path(base).resolve() / ".jarvis" / "skills"
         assert resolved_dot.is_dir()
         assert any(str(resolved_dot) in c for c in created), f"created={created}"
