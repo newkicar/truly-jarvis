@@ -14,7 +14,11 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
 from src.evals import report
-from src.evals.real_model import RealModelRejected, build_real_model, real_model_from_env
+from src.evals.real_model import (
+    RealModelRejected,
+    build_real_model,
+    real_model_from_env,
+)
 from src.evals.runner import run_suite
 from src.evals.scripted_model import ScriptedEvalModel, current_step, linear_script
 from src.evals.tasks import ALL_TASKS, TASK_BY_ID

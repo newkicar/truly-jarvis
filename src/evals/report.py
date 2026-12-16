@@ -17,7 +17,11 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.evals.fixtures import REJECTED_API_KEY_PREFIXES, REJECTED_API_KEYS, SENTINEL_ENV
+from src.evals.fixtures import (
+    REJECTED_API_KEY_PREFIXES,
+    REJECTED_API_KEYS,
+    SENTINEL_ENV,
+)
 
 SCHEMA = "jarvis-eval-report/1"
 

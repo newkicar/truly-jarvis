@@ -11,7 +11,11 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from src.evals.fixtures import REJECTED_API_KEY_PREFIXES, REJECTED_API_KEYS, REJECTED_BASE_URLS
+from src.evals.fixtures import (
+    REJECTED_API_KEY_PREFIXES,
+    REJECTED_API_KEYS,
+    REJECTED_BASE_URLS,
+)
 
 
 class RealModelRejected(RuntimeError):
