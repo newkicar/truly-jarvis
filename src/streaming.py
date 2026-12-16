@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -52,8 +53,71 @@ class AutoCompactFailedError(Exception):
         self.original = original
 
 
+# #186: 供应商兼容的数字码文本兜底（词边界保护——4032/40021 等偶然数字不误发）
+_CODE401 = re.compile(r"(?<!\d)401(?!\d)")
+_CODE403 = re.compile(r"(?<!\d)403(?!\d)")
+_CODE400 = re.compile(r"(?<!\d)400(?!\d)")
+_AUTH_CLASS_MARKERS = ("Authentication", "Unauthorized", "PermissionDenied")
+
+
+def _short_msg(exc: BaseException) -> str:
+    """异常消息压成单行并截断（>400 字加省略号）。"""
+    msg = str(exc).replace("\n", " ")
+    if len(msg) > 400:
+        msg = msg[:400] + "…"
+    return msg
+
+
+def _api_status_code(exc: BaseException) -> int | None:
+    """#186: 结构化状态码（OpenAI 风格 .status_code / .response.status_code）；无则 None。"""
+    for obj in (exc, getattr(exc, "response", None)):
+        if obj is None:
+            continue
+        code = getattr(obj, "status_code", None)
+        if isinstance(code, int) and 100 <= code < 600:
+            return code
+    return None
+
+
+def _fallback_status_code(msg: str) -> int | None:
+    """#186: 无结构化码时的供应商兼容文本兜底（词边界保护）。"""
+    if _CODE401.search(msg) or _CODE403.search(msg):
+        return 401
+    if _CODE400.search(msg):
+        return 400
+    return None
+
+
+def _is_approval_error(msg: str) -> bool:
+    """#186: HITL 审批决策异常（langchain _process_decision 的 ValueError 族）。"""
+    return "Unexpected human decision" in msg or "is not allowed for tool" in msg
+
+
+def _is_gateway_sanitized_family(msg: str) -> bool:
+    """#186: 网关 400 清洗族（Expected-id / Unsupported-content-part / invalid-JSON 参数）。"""
+    return ("Expected 'id' to be a string" in msg
+            or "Unsupported content part" in msg
+            or "must be valid JSON" in msg)
+
+
+def _is_context_overflow(msg: str) -> bool:
+    """#186: 上下文超限（400 子类，模型侧硬上限）。"""
+    return "maximum context length" in msg or "input_tokens" in msg
+
+
+def _is_auth_failure(code: int | None, name: str) -> bool:
+    """#186: 鉴权失败 = 结构化 401/403 或异常类名族（Authentication/Unauthorized/PermissionDenied）。"""
+    if code in (401, 403):
+        return True
+    return any(m in name for m in _AUTH_CLASS_MARKERS)
+
+
 def format_agent_error(exc: BaseException) -> str:
-    """把 agent/API 异常转为 TUI/CLI 可读短句。"""
+    """把 agent/API 异常转为 TUI/CLI 可读短句。
+
+    #186: 异常类型 / 结构化状态码优先，文本匹配仅作供应商兼容兜底（词边界保护）；
+    展示文案与「修复是否实际发生」解耦——未验证的修复不断言（不写「已压缩/已清洗」）。
+    """
     if isinstance(exc, AutoCompactFailedError):
         guide = ""
         if "/delete-session" not in exc.compact_result:
@@ -63,34 +127,36 @@ def format_agent_error(exc: BaseException) -> str:
             )
         return f"上下文超限且自动压缩失败（历史未改动）：{exc.compact_result}{guide}"
     name = type(exc).__name__
-    msg = str(exc).replace("\n", " ")
-    if len(msg) > 400:
-        msg = msg[:400] + "…"
-    if "Expected 'id' to be a string" in msg or "Unsupported content part" in msg or "must be valid JSON" in msg:
+    msg = _short_msg(exc)
+    if _is_approval_error(msg):
         return (
-            f"API 请求失败（历史消息含网关不接受的内容块，已自动清洗）：{msg}\n"
-            "下一轮会自动重试自愈；若反复出现：开新会话（Ctrl+N）或 /delete-session 清掉当前会话。"
+            "审批决策与工具配置不匹配（该决策类型未被当前工具允许，本轮已中止）。\n"
+            "请重新执行审批；若反复出现，请检查 jarvis.json 的 permissions 配置。"
         )
-    if "maximum context length" in msg or "input_tokens" in msg:
+    if _is_gateway_sanitized_family(msg):
+        return (
+            f"API 请求失败（历史含网关不接受的内容块，本轮已中止）：{msg}\n"
+            "下一轮会自动重试并自愈（脏块随 before_model 清洗）；"
+            "若反复出现：开新会话（Ctrl+N）或 /delete-session 清掉当前会话。"
+        )
+    if _is_context_overflow(msg):
         return (
             f"上下文超限：{msg}\n"
-            "历史已自动压缩，被裁部分外置到 .jarvis/conversation_history/；"
-            "若反复出现：调低 auto_compaction 阈值，或开新会话。"
+            "若开启 auto_compaction，下一轮会自动压缩；"
+            "若反复出现：调低 auto_compaction 阈值，或开新会话（/delete-session）。"
         )
-    if "BadRequest" in name or "400" in msg:
+    code = _api_status_code(exc)
+    if code is None:
+        code = _fallback_status_code(msg)
+    if _is_auth_failure(code, name):
+        return f"鉴权失败：{msg}\n请检查 .env 的 API_KEY / BASE_URL。"
+    if code == 400 or "BadRequest" in name:
         return (
             f"API 请求失败：{msg}\n"
             "常见原因：① opencode 端点偶发 400（可重试）；"
             "② 当前会话 checkpoint 已损坏（执行 /delete-session 或 python -m src.main -n --cli 开新会话）；"
             "③ .env 的 MODEL_ID 与套餐不一致。"
         )
-    if "Unexpected human decision" in msg or "is not allowed for tool" in msg:
-        return (
-            "审批决策与工具配置不匹配（该决策类型未被当前工具允许，本轮已中止）。\n"
-            "请重新执行审批；若反复出现，请检查 jarvis.json 的 permissions 配置。"
-        )
-    if "Authentication" in name or "401" in msg or "403" in msg:
-        return f"鉴权失败：{msg}\n请检查 .env 的 API_KEY / BASE_URL。"
     return f"{name}: {msg}"
 
 _SUBAGENT_ACTIVE = frozenset({"started", "running", "start"})

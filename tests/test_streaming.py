@@ -737,10 +737,12 @@ def test_format_agent_error_id_string_branch():
         pass
 
     out = format_agent_error(Fake400("openai BadRequestError: 400 Expected 'id' to be a string."))
-    assert "已自动清洗" in out
+    assert "自动清洗" not in out  # #186: 展示层不断言「已清洗」（清洗在下一轮 before_model 才落地）
+    assert "下一轮" in out
     assert "/delete-session" in out
     out2 = format_agent_error(Fake400("Unsupported content part type: 'tool_call'"))
-    assert "已自动清洗" in out2
+    assert "自动清洗" not in out2
+    assert "下一轮" in out2
 
 
 def test_format_agent_error_context_overflow_branch():
@@ -759,7 +761,8 @@ def test_format_agent_error_context_overflow_branch():
     )
     assert "上下文超限" in out
     assert "API 请求失败" not in out
-    assert ".jarvis/conversation_history" in out
+    assert "已自动压缩" not in out  # #186: 显示层不断言压缩实际发生
+    assert "开新会话" in out
 
 
 def test_format_agent_error_generic_400_branch_unchanged():
@@ -773,6 +776,88 @@ def test_format_agent_error_generic_400_branch_unchanged():
     assert "API 请求失败" in out
     assert "常见原因" in out
     assert "上下文超限" not in out
+
+
+# ---- #186: API 错误分类结构化优先；数字偶然出现不误判；「修复是否成功」与展示文案分离 ----
+
+
+def _make_api_exc(cls_name: str, msg: str, status_code=None, response_status=None):
+    """构造伪 API 异常：可选 .status_code / .response.status_code 结构化字段（#186）。"""
+    cls = type(cls_name, (Exception,), {})
+    exc = cls(msg)
+    if status_code is not None:
+        exc.status_code = status_code
+    if response_status is not None:
+        class _Resp:
+            status_code = response_status
+
+        exc.response = _Resp()
+    return exc
+
+
+def test_format_agent_error_structured_auth_codes():
+    """#186: 结构化 401/403（.status_code / .response.status_code / 异常类名）→ 鉴权失败，不依赖文本。"""
+    from src.streaming import format_agent_error
+
+    out = format_agent_error(_make_api_exc("OpenAIError", "网关拒绝了请求", status_code=401))
+    assert "鉴权失败" in out and "API_KEY" in out
+    out2 = format_agent_error(_make_api_exc("OpenAIError", "网关拒绝了请求", response_status=403))
+    assert "鉴权失败" in out2
+    out3 = format_agent_error(_make_api_exc("AuthenticationError", "invalid api key"))
+    assert "鉴权失败" in out3
+
+
+def test_format_agent_error_structured_400():
+    """#186: 结构化 status_code=400 → 通用 400 文案，无需文本匹配。"""
+    from src.streaming import format_agent_error
+
+    out = format_agent_error(_make_api_exc("OpenAIError", "model not found", status_code=400))
+    assert "API 请求失败" in out
+    assert "上下文超限" not in out
+
+
+def test_format_agent_error_coincidental_numbers_not_misjudged():
+    """#186: 消息中偶然出现的 401/403/400（4032/4015/40021/4001）不误判为状态码。"""
+    from src.streaming import format_agent_error
+
+    out = format_agent_error(_make_api_exc("OpenAIError", "prompt 有 4032 tokens，超过上限 4015 一点"))
+    assert "鉴权失败" not in out
+    assert out == "OpenAIError: prompt 有 4032 tokens，超过上限 4015 一点"
+    out2 = format_agent_error(
+        _make_api_exc("OpenAIError", "maximum context length exceeded; 送了 40021 tokens，超 4001")
+    )
+    assert "上下文超限" in out2
+    assert "鉴权失败" not in out2
+    assert "API 请求失败" not in out2
+    assert "已自动压缩" not in out2  # #186: 不断言修复发生
+
+
+def test_format_agent_error_text_fallback_word_boundary():
+    """#186: 文本兜底（供应商兼容）词边界保护——"401 -" 命中，"4032" 不命中。"""
+    from src.streaming import format_agent_error
+
+    out = format_agent_error(_make_api_exc("OpenAIError", "Error code: 401 - invalid access token"))
+    assert "鉴权失败" in out
+
+
+def test_format_agent_error_approval_exception_isolated():
+    """#186: 审批异常（HITL ValueError）独立判定，消息含偶然数字也不落 4xx 兜底。"""
+    from src.streaming import format_agent_error
+
+    out = format_agent_error(ValueError("Decision type 'edit' is not allowed for tool execute (批次 4015)"))
+    assert "审批决策" in out
+    assert "鉴权失败" not in out
+    assert "API 请求失败" not in out
+
+
+def test_format_agent_error_sanitize_branch_no_fix_claim():
+    """#186: 网关 400 清洗族只承诺下一轮自愈，不断言「已自动清洗」。"""
+    from src.streaming import format_agent_error
+
+    out = format_agent_error(_make_api_exc("OpenAIError", "400 Expected 'id' to be a string."))
+    assert "自动清洗" not in out
+    assert "下一轮" in out
+    assert "/delete-session" in out
 
 
 def test_run_agent_turn_when_predicate_sees_thread_local_tid():
