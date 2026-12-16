@@ -393,3 +393,115 @@ def test_kill_active_kills_running_command():
     assert killed >= 1, "运行中的命令应被登记并停止"
     assert result["res"].exit_code == 130
     assert "<killed>" in result["res"].output
+# ---------------------------------------------------------------- #180: 按对话 thread 定界的进程登记（取消 A 不影响 B）
+
+def _wait_registered(owners, timeout: float = 10.0) -> None:
+    """等到 _ACTIVE_PROCS 里出现指定 owner 集合（全部出现即停）。"""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with sb._ACTIVE_LOCK:
+            have = {h.owner for h in sb._ACTIVE_PROCS.values()}
+        if owners <= have:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"owner {sorted(owners)} 未全部登记进 _ACTIVE_PROCS（超时 {timeout}s）")
+
+
+def test_kill_active_scoped_preserves_other_thread():
+    """#180: kill_active(owner=A) 只停 A 的 execute 进程树；B 的 shell 任务完整跑完。
+
+    回归面：YOLO 后台回合 / sched-* 定时回合 / 其他会话的 execute 不被
+    前台会话取消连坐（tui-ux22 已知边界「kill_active 进程级全局」的修复）。
+    """
+    import threading
+
+    import src.jump_in_queue as jq
+
+    base = _scratch_base()
+    b = sb.InheritedEnvShellBackend(root_dir=str(base), virtual_mode=False)
+    cmd = "ping -n 5 127.0.0.1" if sys.platform == "win32" else "sleep 5"
+    results: dict = {}
+
+    def run_with_tid(tid: str, key: str) -> None:
+        jq.set_current_thread_id(tid)
+        try:
+            results[key] = b.execute(cmd, timeout=30)
+        finally:
+            jq.set_current_thread_id(None)
+
+    ta = threading.Thread(target=run_with_tid, args=("t-a", "a"), daemon=True)
+    tb = threading.Thread(target=run_with_tid, args=("t-b", "b"), daemon=True)
+    ta.start()
+    tb.start()
+    _wait_registered({"t-a", "t-b"})
+
+    killed = sb.kill_active(owner="t-a")
+    assert killed == 1, f"scoped kill 应只命中 A 的 1 个进程，实际 {killed}"
+
+    ta.join(timeout=15)
+    assert not ta.is_alive(), "A 的 execute 被 kill 后应立即返回"
+    assert results["a"].exit_code == 130
+    assert "<killed>" in results["a"].output
+
+    tb.join(timeout=30)
+    assert not tb.is_alive(), "B 的进程被连停（scoped kill 泄漏到其他 thread）"
+    assert results["b"].exit_code == 0, "其他 thread 的 shell 任务不应受影响"
+    assert "<killed>" not in results["b"].output
+
+
+def test_kill_active_scoped_miss_returns_zero_then_global_legacy():
+    """#180: scoped kill 未命中 → 0（不碰别的 thread）；裸 kill_active() 保留全局旧语义。"""
+    import threading
+
+    import src.jump_in_queue as jq
+
+    base = _scratch_base()
+    b = sb.InheritedEnvShellBackend(root_dir=str(base), virtual_mode=False)
+    cmd = "ping -n 3 127.0.0.1" if sys.platform == "win32" else "sleep 2"
+    results: dict = {}
+
+    def run_a() -> None:
+        jq.set_current_thread_id("t-a")
+        try:
+            results["a"] = b.execute(cmd, timeout=30)
+        finally:
+            jq.set_current_thread_id(None)
+
+    ta = threading.Thread(target=run_a, daemon=True)
+    ta.start()
+    _wait_registered({"t-a"})
+
+    assert sb.kill_active(owner="t-other") == 0, "未命中的 scoped kill 应停 0 个进程"
+    killed = sb.kill_active()  # 全局旧语义（兼容无 owner 的调用方）
+    assert killed == 1
+    ta.join(timeout=15)
+    assert results["a"].exit_code == 130
+
+
+def test_unscoped_execute_only_killed_by_global():
+    """#180 契约：无 turn 上下文启动的 execute（owner=""）不被 scoped kill 命中，
+    仅全局 kill_active() 可停——避免把 turn 外的后台工具进程算进会话取消。"""
+    import threading
+
+    import src.jump_in_queue as jq
+
+    base = _scratch_base()
+    b = sb.InheritedEnvShellBackend(root_dir=str(base), virtual_mode=False)
+    assert jq.get_current_thread_id() is None
+    cmd = "ping -n 3 127.0.0.1" if sys.platform == "win32" else "sleep 2"
+    results: dict = {}
+
+    def run_unscoped() -> None:
+        results["u"] = b.execute(cmd, timeout=30)
+
+    tu = threading.Thread(target=run_unscoped, daemon=True)
+    tu.start()
+    _wait_registered({""})
+
+    assert sb.kill_active(owner="t-a") == 0, "no-scope 进程不应被会话 scoped kill 命中"
+    killed = sb.kill_active()
+    assert killed == 1
+    tu.join(timeout=15)
+    assert results["u"].exit_code == 130
