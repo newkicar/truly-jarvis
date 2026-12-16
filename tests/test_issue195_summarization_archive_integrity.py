@@ -26,12 +26,17 @@ import re
 import shutil
 import uuid
 
+from deepagents.middleware.summarization import SummarizationMiddleware
 from langchain.agents.middleware.types import ToolCallRequest  # noqa: F401  (保留导入面与 #192 对齐)
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, get_buffer_string
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    ToolMessage,
+    get_buffer_string,
+)
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from deepagents.middleware.summarization import SummarizationMiddleware
 from src.context_compaction import KeepFirstCompactionMiddleware
 
 # ---------------------------------------------------------------------------
