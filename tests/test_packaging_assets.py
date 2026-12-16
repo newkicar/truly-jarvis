@@ -24,9 +24,10 @@ def test_packaging_assets_present():
 
 
 def test_base_venv_excludes_rag():
-    """遗留 c：基础构建 venv 不装 RAG 可选依赖（缺 chromadb 自动降级）。"""
+    """遗留 c：基础构建 venv 不装 RAG 可选依赖（缺 chromadb 自动降级）。
+    #185 起安装行为 pip install -e ".[desktop]" (desktop = GUI | Office，仍不含 rag)。"""
     ps1 = _read("packaging/build_gui.ps1")
-    assert "pip install -e ." in ps1
+    assert 'pip install -e ".[desktop]"' in ps1
     assert "[rag]" not in ps1, "基础 venv 不应拉 [rag] 可选组"
     assert "--onefile" not in ps1, "约定 onedir 不用 onefile（启动慢）"
     assert "--standalone" in ps1
