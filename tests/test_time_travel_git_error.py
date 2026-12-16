@@ -9,8 +9,10 @@ Seams:
 
 目录纪律（本机禁用 pytest tmp_path）：%TEMP% 下自建目录，finally rmtree 清理。
 """
+import itertools
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,12 +22,36 @@ import pytest
 from src import commands, time_travel
 
 
+def _rmtree(path: Path) -> None:
+    """rmtree + Windows 只读属性清除。
+
+    git loose objects 在 Windows 上是只读文件；shutil.rmtree 不解锁直接
+    PermissionError（WinError 5），残留目录会让下次运行的 root.mkdir
+    炸掉。onerror 清 FILE_ATTRIBUTE_READONLY 后重试，全程静默兜底。
+    """
+    def _onerror(func, p, exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+        except OSError:
+            return
+        try:
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, ignore_errors=True, onerror=_onerror)
+
+_workdir_seq = itertools.count(1)
+
+
 def _workdir(name: str) -> Path:
-    """%TEMP% 下自管工作目录（不用 tmp_path）；先清上次残留。"""
+    """%TEMP% 下自管工作目录（不用 tmp_path）。
+
+    目录名带 pid + 自增序号：每次运行都是全新目录，不受上次残留（只读
+    git objects / 未释放句柄）影响；finally 里 _rmtree 是 best-effort
+    清理，失败留残留不阻塞后续运行。"""
     base = Path(os.environ.get("TEMP") or os.environ.get("TMP") or r"C:\Windows\TEMP")
-    root = base / f"jarvis-t200-{name}"
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
+    root = base / f"jarvis-t200-{name}-{os.getpid()}-{next(_workdir_seq)}"
     root.mkdir(parents=True)
     return root
 
@@ -86,7 +112,7 @@ def test_rollback_commit_real_git_failure_raises_git_command_error():
         assert err.stderr.strip()
         assert err.commit == bad
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        _rmtree(root)
 
 
 def test_rollback_commit_error_carries_locked_files(monkeypatch):
@@ -107,7 +133,7 @@ def test_rollback_commit_error_carries_locked_files(monkeypatch):
         assert "unable to unlink" in err.stderr
         assert err.locked_files == ["checkpoints/git_mapping.sqlite-wal"]
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        _rmtree(root)
 
 
 def test_snapshot_commit_failure_raises_git_command_error(monkeypatch):
@@ -125,7 +151,7 @@ def test_snapshot_commit_failure_raises_git_command_error(monkeypatch):
         assert ei.value.returncode == 128
         assert ei.value.locked_files == ["a.txt"]
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        _rmtree(root)
 
 
 # ---- 命令层 ---------------------------------------------------------------------
@@ -162,7 +188,7 @@ def test_rollback_command_git_failure_returns_actionable_text(monkeypatch):
         assert "不会自动重试" in out
         assert "已回退项目文件到" not in out  # 不谎报成功
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        _rmtree(root)
 
 
 def test_rollback_git_failure_skips_inbox_restore(monkeypatch):
@@ -187,7 +213,7 @@ def test_rollback_git_failure_skips_inbox_restore(monkeypatch):
         assert not state.get("called")
         assert "项目文件层本次未回退" in out
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        _rmtree(root)
 
 
 def test_snapshot_command_git_failure_returns_actionable_text(monkeypatch):
@@ -214,7 +240,7 @@ def test_snapshot_command_git_failure_returns_actionable_text(monkeypatch):
         assert "不会自动重试" in out
         assert "已记录文件快照" not in out
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        _rmtree(root)
 
 
 def test_rollback_commit_success_regression():
@@ -229,4 +255,4 @@ def test_rollback_commit_success_regression():
         assert time_travel.rollback_commit(root, commit) == commit
         assert (root / "file.txt").read_text(encoding="utf-8") == "v2"
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        _rmtree(root)
