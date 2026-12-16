@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -427,6 +428,45 @@ def collect_interrupt_decisions(  # noqa: C901
     return {"decisions": decisions}
 
 
+# #199: 非交互 stdin（管道任务）撞 HITL 审批 —— 统一安全拒绝，无裸 EOFError：
+# - 不消费管道文本作审批决策（不误把 "/exit"/"y" 当决策）；
+# - 审批不可用不自动放行；
+# - 裸 EOFError 曾进 _stream_turn fatal 分支把 goal 误记 blocked；
+#   安全拒绝后回合正常收尾，goal 语义保持既有可恢复状态。
+_noninteractive_hint_shown = False
+
+
+def is_noninteractive_stdin() -> bool:
+    """stdin 是否非交互通道（管道/重定向/已关闭输入）。
+
+    正常终端 isatty()=True（交互，守卫不触发）；管道任务/pytest 等非 tty
+    上下文 isatty()=False；stdin 状态异常（detached 等）isatty() 可能抛
+    ValueError/OSError，同样按非交互处理。
+    """
+    try:
+        return not sys.stdin.isatty()
+    except (ValueError, OSError):
+        return True
+
+
+def reset_noninteractive_hint() -> None:
+    """测试钩子：清除进程级一次性「审批不可用」提示标志。"""
+    global _noninteractive_hint_shown
+    _noninteractive_hint_shown = False
+
+
+def note_noninteractive_approvals() -> None:
+    """进程级一次性提示：非交互环境审批不可用，gated 操作全部安全拒绝（并给指引）。"""
+    global _noninteractive_hint_shown
+    if _noninteractive_hint_shown:
+        return
+    _noninteractive_hint_shown = True
+    print(
+        "    [非交互 stdin] 审批不可用，本次及后续 gated 操作将全部安全拒绝（不放行）。"
+        "需交互审批请在终端运行，或使用 /yolo on 免审批。"
+    )
+
+
 def cli_prompt_action(  # noqa: C901
     inv: commands.ToolInvocation,
     *,
@@ -441,6 +481,14 @@ def cli_prompt_action(  # noqa: C901
     from src.tui_format import permission_preview
 
     read = input_fn or input
+
+    def _read(prompt: str) -> str | None:
+        """#199: 读一行输入；EOF（管道结束/输入耗尽）返回 None，由调用方安全收尾审批。"""
+        try:
+            return read(prompt)
+        except EOFError:
+            return None
+
     print(f"\n  [审批] {inv.name}")
     # #20: proxy-review 回落注记（裁决 ask 时说明为何未自动放行）
     if review_note:
@@ -455,10 +503,21 @@ def cli_prompt_action(  # noqa: C901
     elif inv.args:
         for k, v in inv.args.items():
             print(f"    {k}: {str(v)[:120]}")
+    if input_fn is None and is_noninteractive_stdin():
+        # #199: 非交互 stdin —— 审批不可用。不消费任何管道文本（后续输入不误作
+        # 审批决定，"y"/"/exit" 一律不读），直接安全拒绝（不放行、不悬挂、不抛异常）。
+        note_noninteractive_approvals()
+        print("    [安全拒绝] 审批不可用（非交互 stdin），本操作未放行。")
+        return {"decision": "reject"}
     while True:
-        choice = read(
+        raw = _read(
             "    操作: [y]本次放行 [n]拒绝 [e]编辑参数 [a]always approve(q 放弃本轮) > "
-        ).strip().lower()
+        )
+        if raw is None:
+            # #199: stdin 已耗尽 —— 安全拒绝，不裸抛 EOFError 杀回合（goal 不误 blocked）。
+            print("    [安全拒绝] stdin 已结束，审批不可用，本操作未放行。")
+            return {"decision": "reject"}
+        choice = raw.strip().lower()
         if choice == "y":
             return {"decision": "approve"}
         if choice == "n":
@@ -472,9 +531,14 @@ def cli_prompt_action(  # noqa: C901
                 return {"decision": "always_approve"}
             if inv.name == "execute":
                 default = extract_command_prefix(_command(inv.args or {}))
-                p = read(
+                p = _read(
                     f"    将写回 '{default} *': allow，命令前缀（回车=默认；输入「全」= 整工具） > "
-                ).strip()
+                )
+                if p is None:
+                    # #199: 前缀读 EOF —— 不持久化前缀，安全拒绝（不放行）。
+                    print("    [安全拒绝] stdin 已结束，无法持久化前缀，本操作未放行。")
+                    return {"decision": "reject"}
+                p = p.strip()
                 if not p:
                     p = default
                 elif p == "全":
@@ -485,7 +549,12 @@ def cli_prompt_action(  # noqa: C901
             print("    编辑参数（留空使用原值）:")
             edited = dict(inv.args or {})
             for k in list(edited.keys()):
-                new_v = read(f"    {k} [原: {str(edited[k])[:60]}] > ").strip()
+                new_v = _read(f"    {k} [原: {str(edited[k])[:60]}] > ")
+                if new_v is None:
+                    # #199: 参数读 EOF —— 编辑中止，安全拒绝（原参数不执行、编辑丢弃）。
+                    print("    [安全拒绝] stdin 已结束，参数编辑中止，本操作未放行。")
+                    return {"decision": "reject"}
+                new_v = new_v.strip()
                 if new_v:
                     edited[k] = new_v
             return {"decision": "edit", "edited": edited}

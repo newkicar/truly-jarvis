@@ -71,6 +71,10 @@ def test_hitl_interrupt_triggers_and_resumes(tmp_path, monkeypatch):
 
     # 模拟审批输入：第一次 approve
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    # #199: 模拟交互终端——非交互 stdin（CI/pytest）下守卫会安全拒绝，输入模拟不生效
+    import src.streaming as streaming
+
+    monkeypatch.setattr(streaming, "is_noninteractive_stdin", lambda: False)
 
     config = {"configurable": {"thread_id": "hitl-test"}, "recursion_limit": 40}
     stream = agent.stream_events(
