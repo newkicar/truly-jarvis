@@ -7,7 +7,9 @@ Plan 模式两道闸：
 1. wrap_tool_call（GuardMiddleware.block）：写类工具（write_file/edit_file/delete）
    执行前拦截，返回 error ToolMessage 引导先完成规划。execute 不硬拦——agent 需要
    用它做只读探索（如 python -c 读取文件、查看数据）；禁止 execute 中修改状态的
-   行为由系统提示词约束。
+   行为由系统提示词约束。#178 审计：task（子代理派发）在 plan（非 side）亦硬拦——
+   knowledge_keeper 持 /vault/Inbox/ 写权限且子代理无 plan 门（D1 写洞）；
+   side 线程的 task 由 SideTaskGuardMiddleware 专属文案拦截，plan 门不 shadow。
 2. wrap_model_call：往当轮 system 尾部追加规划约束提示词（StepBudgetMiddleware
    手法），不写入持久历史。
 3. side 线程（effective_mode）：side_threads 成员即强制 plan（只读），全局
@@ -99,14 +101,27 @@ class PlanModeMiddleware(GuardMiddleware):
         return "plan-mode"
 
     def block(self, view: ToolCallView) -> str | None:
-        from src.permissions import current_turn_tid
+        from src.permissions import current_turn_tid, side_active
 
         tid = current_turn_tid(self.state)
-        if effective_mode(self.state, tid) == "plan" and view.name in PLAN_TOOLS:
+        if effective_mode(self.state, tid) != "plan":
+            return None
+        if view.name in PLAN_TOOLS:
             return (
                 f"Error: 当前处于 Plan 模式，{view.name} 已被禁用。"
                 "请完成规划分析（可用 write_todos 记录任务分解），"
                 "完成后提示用户按 Tab 切回 Act 模式再执行修改。"
+            )
+        # #178 审计（D1）：Plan/Side 只读契约——堵住 task→knowledge_keeper 写洞。
+        # task 派发子代理，knowledge_keeper 对 /vault/Inbox/ 有写权限（子代理自身
+        # 无 plan 门）；side 线程由 SideTaskGuardMiddleware 拦截（保持其专属 UX
+        # 文案），plan 门只覆盖非 side 的 plan 线程，不 shadow side 守卫。
+        if view.name == "task" and not side_active(self.state, tid):
+            return (
+                "Error: 当前为只读（Plan）模式，task（子代理）已被禁用——knowledge_keeper "
+                "会写入 /vault/Inbox/，与「不做任何修改」冲突。研究请用 read_file/grep/"
+                "glob/quick_search 或 execute 只读命令；需沉淀知识时按 Tab 切回 Act 模式"
+                "再 task(knowledge_keeper, …)。"
             )
         return None
 
