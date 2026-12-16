@@ -57,6 +57,17 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
             keep_first = 0
         self.keep_first = max(0, keep_first)
 
+    @property
+    def name(self) -> str:
+        """#194: 与原生压缩层同名，经 deepagents `_apply_custom_middleware` 原地替换。
+
+        上游子类回落 `type(self).__name__` (“KeepFirstCompactionMiddleware”)，与主代理 base 树里的
+        原生 `SummarizationMiddleware` 层名不匹配 → 被 append 而非替换，
+        双层自动压缩并存（#191 事故放大面）。显式返回原生层名
+        = 注入即替换，每个需压缩 agent 的压缩层恒为单层。
+        """
+        return "SummarizationMiddleware"
+
     # ---------------------------------------------------------------- 钩子
 
     def _create_summary(self, messages_to_summarize: list[AnyMessage]) -> str:
