@@ -37,7 +37,7 @@ if (-not (Test-Path $py)) { Fail "缺少 $py —— 请先创建 .build\venv-bas
 Write-Host '[2/8] 检查 venv 依赖' -ForegroundColor Cyan
 & $py -m nuitka --version 2>&1 | Select-Object -First 1 | Out-Host
 if ($LASTEXITCODE -ne 0) { & $py -m pip install 'nuitka==4.3.4' }
-& $py -m pip install -e . 2>&1 | Select-Object -Last 2 | Out-Host
+& $py -m pip install -e ".[desktop]" 2>&1 | Select-Object -Last 2 | Out-Host
 # 移除 Google GenAI 传递链（deepagents 惰性可选依赖，规避 MSVC C1002 崩溃；须在所有 pip install 之后）
 & $py -m pip uninstall -y langchain-google-genai google-genai 2>&1 | Select-Object -Last 2 | Out-Host
 if ($LASTEXITCODE -ne 0) { Write-Host '[WARN] uninstall 未全部成功 —— 请人工确认 venv 无 Google GenAI 残留' -ForegroundColor Yellow }

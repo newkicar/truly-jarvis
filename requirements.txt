@@ -1,6 +1,10 @@
-# JARVIS 依赖（与 pyproject.toml [project.dependencies] 对齐）
+# JARVIS 依赖（CI/开发超集 = pyproject base ∪ extras[gui,office,rag]，即 ".[desktop,rag]"）
+# 单一依赖来源 = pyproject.toml；本文件仅为 CI（.github/workflows/ci.yml）与开发机保留的扁平安装视图。
+# 同步纪律：增/升级依赖先改 pyproject.toml（base 或对应 extra），再同步本文件；
+# 超集不变量由 tests/test_dependency_manifest.py（E 断言）守护：requirements.txt ⊇ base ∪ 全部 extras。
 # Python >= 3.12
 
+# base（headless TUI/CLI 最小集，与 pyproject [project.dependencies] 对齐）
 deepagents==0.7.6
 langchain>=1.3.14,<2
 langchain-core>=1.5,<2
@@ -10,17 +14,20 @@ langchain-quickjs>=0.3.3
 langchain-mcp-adapters>=0.3.2
 langmem==0.0.30
 
+# Agent Profile: agent.yaml parsing
+pyyaml
+
 tavily-python
 httpx
 apscheduler
 textual>=0.40.0
 chromadb>=0.5.0  # 遗留 c：运行期可选（基础客户端可省略，缺失自动回落 grep/wiki）；开发机保留
 
-# GUI（桌面端；打包用 Essentials 避免捆 Addons/WebEngine）
+# GUI（桌面端；打包用 Essentials 避免捆 Addons/WebEngine）→ pyproject [gui] extra
 PySide6-Essentials>=6.5
 keyring
 
-# Office skills
+# Office skills → pyproject [office] extra
 openpyxl>=3.1
 pandas>=2.0
 python-docx>=1.1
