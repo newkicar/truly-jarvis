@@ -77,11 +77,11 @@ def _run_row(sched: Path, tid: str, status: str, **kw) -> None:
 
 
 def _labels(panel) -> set:
-    return {l.text() for l in panel.findChildren(QLabel)}
+    return {w.text() for w in panel.findChildren(QLabel)}
 
 
 def _red_labels(panel) -> list:
-    return [l for l in panel.findChildren(QLabel) if "red" in (l.styleSheet() or "")]
+    return [w for w in panel.findChildren(QLabel) if "red" in (w.styleSheet() or "")]
 
 
 def _restore_btns(panel) -> list:
@@ -212,7 +212,7 @@ def test_blocked_goal_resume_regression(qapp):
         gp = home / "goals.json"
         goals.goal_set(gp, "sched-t-goal", objective="完成季度报告", max_turns=2)
         goals.goal_block(gp, "sched-t-goal", reason="execute 熔断")
-        monkeypatch_setenv = os.environ["JARVIS_HOME"] = str(home)
+        os.environ["JARVIS_HOME"] = str(home)
 
         rt = _fake_runtime()
         rt.config.schedules_dir = sched

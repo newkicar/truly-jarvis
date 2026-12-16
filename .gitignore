@@ -97,3 +97,7 @@ _*.ps1
 
 # 本地 git worktree 目录（防 wt5/wt6 式误提交，worktree 本体不入仓库）
 .worktrees/
+
+# Eval 产物（CI / 本地基线运行输出，不入仓库）
+evals-out/
+tests/_evals_runs/

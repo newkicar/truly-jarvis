@@ -30,7 +30,14 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from src import commands, inbox_snapshots, proxy_reviewer, sched_autonomy, sched_goals, sched_idle
+from src import (
+    commands,
+    inbox_snapshots,
+    proxy_reviewer,
+    sched_autonomy,
+    sched_goals,
+    sched_idle,
+)
 from src.commands import project_root
 from src.config import Config
 from src.proxy_decide import AUTONOMY_CHOICES

@@ -965,10 +965,11 @@ def test_run_agent_turn_auto_compact_huge_history_trims_in_place(monkeypatch):
     （丢工具结果/减条数/降截断→骨架）保证 compact prompt 不超限，不再裸 400；
     自动压缩成功后回合继续。不 monkeypatch commands.compact（走真实裁剪路径），
     只压小预算逼裁剪循环生效。"""
-    import src.commands as cmd
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.messages.utils import count_tokens_approximately
     from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+    import src.commands as cmd
 
     # 200×200 字超大历史（user/JARVIS 循环，~4 万字 → compact prompt 远超 400 预算）
     huge = []
