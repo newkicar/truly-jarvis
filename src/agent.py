@@ -685,27 +685,32 @@ def build_agent(  # noqa: C901
         middleware.append(WorkspaceFileGuardMiddleware(Path(profile_spec.workspace), block_read=True))
     # dotdir: 上下文压缩改走 deepagents 自带 summarizer（被裁历史外置 .jarvis/conversation_history/ + ContextOverflowError 自愈）
     # keep-first：压缩时开头 keep_first_messages（默认 0）条消息逐字钉进 summary，
-    # 中间段走 LLM 总结（src/context_compaction.py；0 = 纯上游行为）
+    # 中间段走 LLM 总结（src/context_compaction.py；0 = 纯上游行为）。
+    # #194: 主代理 base 树已含原生 SummarizationMiddleware 层，默认配置不重复注入
     _auto_compaction = int(getattr(config, "auto_compaction", 0) or 0)
     _kf_raw = getattr(config, "keep_first_messages", 0)
     try:
         _keep_first = max(0, int(_kf_raw))
     except (TypeError, ValueError):
         _keep_first = 0
-    try:
-        from src.context_compaction import build_compaction_middleware
+    # #194: 非默认配置才注入钉头版（keep_first>0 / auto_compaction>0）。
+    # 默认配置不注入 → 复用 deepagents 原生 SummarizationMiddleware 层为唯一压缩层
+    # （净代码减法）；非默认版经 name 同名原地替换原生层，不产生双层并存。
+    if _keep_first > 0 or _auto_compaction > 0:
+        try:
+            from src.context_compaction import build_compaction_middleware
 
-        middleware.insert(
-            2,
-            build_compaction_middleware(
-                model,
-                backend,
-                keep_first=_keep_first,
-                auto_compaction=_auto_compaction,
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001 环境不可用时跳过压缩，不影响启动
-        logging.warning("上下文压缩中间件不可用，跳过: %s", exc)
+            middleware.insert(
+                2,
+                build_compaction_middleware(
+                    model,
+                    backend,
+                    keep_first=_keep_first,
+                    auto_compaction=_auto_compaction,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 环境不可用时跳过压缩，不影响启动
+            logging.warning("上下文压缩中间件不可用，跳过: %s", exc)
     middleware.append(StepBudgetMiddleware(config.execution_max_steps))
     # 停滞防御（近似成功循环：第 4 次起软引导，不拦截），放在 DoomLoop 之外（DoomLoop 仍最内层）；实例有状态，不共享。
     middleware.append(StagnationGuardMiddleware())
