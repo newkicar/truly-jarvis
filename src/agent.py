@@ -389,58 +389,19 @@ def _goal_doom_pause_watch():
     return on_block
 
 
-def build_agent(  # noqa: C901
-    config: Config,
-    model: BaseChatModel | None = None,
-    checkpointer: BaseCheckpointSaver | None = None,
-    store: BaseStore | None = None,
-    permission_state: dict | None = None,
-    mcp_tools: list | None = None,
-    jump_in_registry=None,
-    profile_spec=None,
-):
-    """组装主代理。
-
-    未传 model 时用 config 构造真实模型；checkpointer 默认 InMemorySaver
-    （生产用 SqliteSaver，由调用方在 with 块内传入）。
-    permission_state 由外部传入（如 main.py）时复用同一引用，保证
-    always approve 等运行时修改与 deny middleware / when 谓词联动。
-    mcp_tools 为 MCP server 加载出的额外工具（仅主代理），由调用方
-    （如 main.py 经 src.mcps.load_mcp_tools）在启动时一次性注入。
-    jump_in_registry 为插队消息缓存（src.jump_in_queue.JumpInRegistry）：非 None 时
-    主代理挂 MessageQueueJumpInMiddleware（before_model drain 当前 thread 缓存注入），
-    子代理不挂（无队列概念）；CLI 传恒空 registry 时零开销安全。
-    """
-    # #204 W1/OBS6-V2：启动诊断卫生（幂等、进程级一次安装）
-    from src.diagnostics_hygiene import (
-        install_beta_warning_filters,
-        install_langsmith_log_limits,
-    )
-
-    install_beta_warning_filters()
-    install_langsmith_log_limits()
-
+def _resolve_model_stores(config, model, checkpointer, store, profile_spec):
+    """解析模型/checkpointer/store 三件套（ticket 02：profile 分支用 profile 的 model_id）。"""
     if profile_spec is not None:
         model = model or _make_model(config, model_id=profile_spec.model_id)
     else:
         model = model or _make_model(config)
     checkpointer = checkpointer or InMemorySaver()
     store = store or InMemoryStore()
+    return model, checkpointer, store
 
-    search_tools = [
-        make_quick_search_tool(config.tavily_key),
-        make_search_tool(config.tavily_key),
-        make_deep_search_tool(config.tavily_key),
-    ]
-    wiki_tools = make_wiki_tools(config.vault_path) if config.vault_path is not None else []
-    rag_tool = None
-    if config.vault_path is not None:
-        rag_tool = make_semantic_search_tool(
-            config.vault_path,
-            config.memory_dir / "rag-index",
-            base_url=config.rag_ollama_base_url,
-            embed_model=config.rag_embed_model,
-        )
+
+def _resolve_permissions(config, model, permission_state, profile_spec):
+    """审批三分支裁决 + 六件依赖注入；返回 (interrupt_on, permission_state, deny_middleware)。"""
     if permission_state is not None:
         interrupt_on = build_permission_interrupts_from_state(permission_state)
     elif profile_spec is not None:
@@ -491,6 +452,11 @@ def build_agent(  # noqa: C901
     # 未配置 vault = None = 不判 vault 区，零行为变化）
     inject_proxy_vault_root(permission_state, config.vault_path)
     deny_middleware = build_permission_deny_middleware(permission_state)
+    return interrupt_on, permission_state, deny_middleware
+
+
+def _build_guard_middlewares(config):
+    """构造守卫层中间件（#181：dict 形态，键即消费名，不新增类）。"""
     deprecated_guard = DeprecatedPathMiddleware()
     from src.system_context_enforcer import SystemContextEnforcerMiddleware
 
@@ -502,9 +468,6 @@ def build_agent(  # noqa: C901
         if config.vault_path is not None
         else None
     )
-    _register_jarvis_harness(config.model_id)
-    if profile_spec is not None and profile_spec.model_id != config.model_id:
-        _register_jarvis_harness(profile_spec.model_id)
     # 媒体守卫：文本-only 模型下 deepagents 把二进制文件的 base64 媒体块塞进
     # ToolMessage，网关回传即 400「Unsupported content part」（整轮死亡）。
     # auto/off 自动降级为占位文本继续运行；model_image_input="on"（真多模态）不挂载。
@@ -520,24 +483,140 @@ def build_agent(  # noqa: C901
         path_roots=[str(root)],
         virtual_roots=_result_guard_vroots,
     )
+    return {
+        "deprecated_guard": deprecated_guard,
+        "system_context_enforcer": system_context_enforcer,
+        "vault_guard": vault_guard,
+        "inbox_snapshot": inbox_snapshot,
+        "media_guard": media_guard,
+        "result_guard": result_guard,
+    }
+
+
+def _sandbox_record_fields(record):
+    """取沙箱事件账本字段（tier / cmd / evidence；evidence 空串归 None）。"""
+    return (
+        str(record.get("tier") or "N"),
+        str(record.get("cmd") or ""),
+        str(record.get("evidence") or "") or None,
+    )
+
+
+def _make_sandbox_sinks(permission_state):
+    """构造软/硬沙箱两个写账 sink；返回 (_soft_sandbox_sink, _hard_sandbox_sink)。
+
+    # #121 P4a 软沙箱：execute 前后「标记而非拦截」越界写；事件进 proxy
+    # ledger（rule=soft-sandbox）。sink 在工具调用线程内写账：tid 用
+    # current_turn_tid（ContextVar 优先、共享键回落，#89 同读法）。
+    """
+    from src.permissions import current_turn_tid, proxy_record_event
+
+    def _emit(rule, record, outcome):
+        if permission_state is None:  # 防御：该点结构上恒非 None（参数签名 dict | None）
+            return
+        tier, cmd, evidence = _sandbox_record_fields(record)
+        proxy_record_event(
+            permission_state,
+            current_turn_tid(permission_state),
+            tier,
+            cmd,
+            rule=rule,
+            outcome=outcome,
+            evidence=evidence,
+        )
+
+    def _soft_sandbox_sink(record):
+        _emit("soft-sandbox", record, "越界标记")
+
+    def _hard_sandbox_sink(record):
+        # #126 P4b 硬沙箱：越界写 OS 层拦截（Windows Job 收容 / Linux Landlock+seccomp）；
+        # 事件进 proxy ledger（rule=hard-sandbox）；平台不支持自动降级 P4a 软语义（AC#5）。
+        _emit(
+            "hard-sandbox",
+            record,
+            "OS层处置" if record.get("active") else "降级软语义",
+        )
+
+    return _soft_sandbox_sink, _hard_sandbox_sink
+
+
+def _build_sandboxes(config, permission_state):
+    """构造软/硬沙箱实例 + 硬 caps 注入共享 state；返回 (soft_sandbox, hard_sandbox)。"""
+    from src.hard_sandbox import HardSandbox
+    from src.soft_sandbox import SoftSandbox
+
+    soft_sink, hard_sink = _make_sandbox_sinks(permission_state)
+    soft_sandbox = SoftSandbox(
+        config.project_root,
+        tiers=config.proxy_tiers,
+        ledger_sink=soft_sink,
+    )
+    sandbox_cfg = config.sandbox if isinstance(getattr(config, "sandbox", None), dict) else {}
+    hard_sandbox = None
+    if bool(sandbox_cfg.get("hard", True)):
+        hard_sandbox = HardSandbox(
+            config.project_root,
+            write_roots=tuple(sandbox_cfg.get("write_roots") or ("project", "temp")),
+            network_default_off=bool(sandbox_cfg.get("network_default_off", True)),
+            network_whitelist=tuple(sandbox_cfg.get("network_whitelist") or ()),
+            ledger_sink=hard_sink,
+        )
+    inject_hard_sandbox_state(
+        permission_state,
+        hard_sandbox.caps if hard_sandbox is not None else None,
+    )
+    return soft_sandbox, hard_sandbox
+
+
+def _register_harness(config, profile_spec):
+    """注册主模型（及 ticket 02：profile 模型若不同则追加）的 harness profile。"""
+    _register_jarvis_harness(config.model_id)
+    if profile_spec is not None and profile_spec.model_id != config.model_id:
+        _register_jarvis_harness(profile_spec.model_id)
+
+
+def _build_subagent_specs(config, guards, deny_middleware):
+    """构造子代理 spec 三件套：researcher / knowledge_keeper / jarvis.json 自定义。"""
+    search_tools = [
+        make_quick_search_tool(config.tavily_key),
+        make_search_tool(config.tavily_key),
+        make_deep_search_tool(config.tavily_key),
+    ]
+    wiki_tools = make_wiki_tools(config.vault_path) if config.vault_path is not None else []
+    rag_tool = None
+    if config.vault_path is not None:
+        rag_tool = make_semantic_search_tool(
+            config.vault_path,
+            config.memory_dir / "rag-index",
+            base_url=config.rag_ollama_base_url,
+            embed_model=config.rag_embed_model,
+        )
     researcher = build_researcher(
-        search_tools=search_tools, wiki_tools=wiki_tools, rag_tool=rag_tool,
-        deny_middleware=deny_middleware, media_guard=media_guard, result_guard=result_guard,
+        search_tools=search_tools,
+        wiki_tools=wiki_tools,
+        rag_tool=rag_tool,
+        deny_middleware=deny_middleware,
+        media_guard=guards["media_guard"],
+        result_guard=guards["result_guard"],
     )
     knowledge_keeper = build_knowledge_keeper(
         deny_middleware=deny_middleware,
-        project_root=root,
+        project_root=config.project_root,
         vault_path=config.vault_path,
-        media_guard=media_guard,
-        result_guard=result_guard,
+        media_guard=guards["media_guard"],
+        result_guard=guards["result_guard"],
     )
     config_subagents = build_config_subagents(
         load_plugin_wiring(config).agents,
         default_deny_middleware=deny_middleware,
-        media_guard=media_guard,
-        result_guard=result_guard,
+        media_guard=guards["media_guard"],
+        result_guard=guards["result_guard"],
     )
+    return researcher, knowledge_keeper, config_subagents
 
+
+def _collect_memory_files(config, profile_spec):
+    """收集 memory 文件清单（顶层 *.md 除 readme + 梦境知识 + ticket 02 profile 记忆目录）。"""
     memory_files = [
         str(f).replace("\\", "/")
         for f in sorted(config.memory_dir.glob("*.md"))
@@ -559,67 +638,15 @@ def build_agent(  # noqa: C901
                     for f in sorted(_mem_path.glob("*.md"))
                     if f.name.lower() != "readme.md"
                 )
-    memory = memory_files
+    return memory_files
 
-    # #08 Plan/Act 模式闸门（与 deny_middleware 共享同一 permission_state 引用）+
-    # #121 P4a 软沙箱：execute 前后「标记而非拦截」越界写；事件进 proxy ledger（rule=soft-sandbox）。
-    # sink 在工具调用线程内写账：tid 用 current_turn_tid（ContextVar 优先、共享键回落，#89 同读法）。
-    from src.permissions import current_turn_tid, proxy_record_event
-    from src.plan_mode import PlanModeMiddleware
-    from src.soft_sandbox import SoftSandbox
 
-    def _soft_sandbox_sink(record: dict) -> None:
-        if permission_state is None:  # 防御：该点结构上恒非 None（参数签名 dict | None）
-            return
-        proxy_record_event(
-            permission_state,
-            current_turn_tid(permission_state),
-            str(record.get("tier") or "N"),
-            str(record.get("cmd") or ""),
-            rule="soft-sandbox",
-            outcome="越界标记",
-            evidence=(str(record.get("evidence") or "") or None),
-        )
-
-    # #126 P4b 硬沙箱：越界写 OS 层拦截（Windows Job 收容 / Linux Landlock+seccomp）；
-    # 事件进 proxy ledger（rule=hard-sandbox）；平台不支持自动降级 P4a 软语义（AC#5）。
-    from src.hard_sandbox import HardSandbox
-
-    def _hard_sandbox_sink(record: dict) -> None:
-        if permission_state is None:
-            return
-        proxy_record_event(
-            permission_state,
-            current_turn_tid(permission_state),
-            str(record.get("tier") or "N"),
-            str(record.get("cmd") or ""),
-            rule="hard-sandbox",
-            outcome=("OS层处置" if record.get("active") else "降级软语义"),
-            evidence=(str(record.get("evidence") or "") or None),
-        )
-
-    sandbox_cfg = config.sandbox if isinstance(getattr(config, "sandbox", None), dict) else {}
-    hard_sandbox = None
-    if bool(sandbox_cfg.get("hard", True)):
-        hard_sandbox = HardSandbox(
-            config.project_root,
-            write_roots=tuple(sandbox_cfg.get("write_roots") or ("project", "temp")),
-            network_default_off=bool(sandbox_cfg.get("network_default_off", True)),
-            network_whitelist=tuple(sandbox_cfg.get("network_whitelist") or ()),
-            ledger_sink=_hard_sandbox_sink,
-        )
-    inject_hard_sandbox_state(
-        permission_state,
-        hard_sandbox.caps if hard_sandbox is not None else None,
-    )
+def _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox):
+    """构造 CompositeBackend + skills 源清单（#08：一次构造共享）。"""
     backend = _make_backend(
         config,
         extra_skill_routes=profile_spec.skill_routes if profile_spec is not None else None,
-        soft_sandbox=SoftSandbox(
-            config.project_root,
-            tiers=config.proxy_tiers,
-            ledger_sink=_soft_sandbox_sink,
-        ),
+        soft_sandbox=soft_sandbox,
         hard_sandbox=hard_sandbox,
     )  # #08: 构造一次，模型 backend 与 skills middleware 共享
     skills = list(
@@ -628,12 +655,18 @@ def build_agent(  # noqa: C901
             + (list(profile_spec.skill_vpaths) if profile_spec is not None else [])
         )
     )
+    return backend, skills
+
+
+def _build_main_tools(config, mcp_tools, permission_state, profile_spec):
+    """构造主代理工具清单（快搜 + MCP + /goal；ticket 02 allow/deny 过滤）。"""
     main_tools: list = [make_quick_search_tool(config.tavily_key)]
     if mcp_tools:
         main_tools.extend(mcp_tools)
     # /goal model-side tools x4 (create_goal/complete_goal/get_goal/update_goal#28), same injection site as MCP (one-time at startup, main agent only);
     # thread_id read from the shared permission_state reference at call time (streaming writes it at each turn start)
     from src.goal_tools import build_goal_tools
+
     main_tools.extend(build_goal_tools(permission_state, default_max_turns=config.goals_max_turns))
     # ticket 02: profile tool allow/deny filter on the main agent's
     # extra tools; an empty allow-list means unrestricted, deny always removes.
@@ -646,43 +679,27 @@ def build_agent(  # noqa: C901
             if (not _tool_allow or getattr(t, "name", "") in _tool_allow)
             and getattr(t, "name", "") not in _tool_deny
         ]
+    return main_tools
 
-    # 执行韧性（对标 codex/opencode harness，见 .scratch/javis-execution-resilience/）
-    from src.resilience import (
-        DoomLoopMiddleware,
-        NoProgressGuardMiddleware,
-        StagnationGuardMiddleware,
-        StepBudgetMiddleware,
-        ToolErrorBoundaryMiddleware,
-    )
 
-    # 异常兜底放最外层：任何工具/内层中间件的异常都转成错误数据，不炸穿整轮。
-    # 400 自愈：每次模型调用前清洗历史里的畸形工具调用（invalid_tool_calls）及其引用
-    # ToolMessage（见 src/sanitize_history.py，拼在 core 中间件之后运行）
-    from src.sanitize_history import SanitizeHistoryMiddleware
+def _flagged_skills(config, profile_spec):
+    """manual-only skill 名集合（模型上下文过滤；ticket 03 扫 profile 层 roots）。"""
+    _flagged = manual_only_skill_names(config)
+    # ticket 03: profile tier roots (agent/project/task) may ship manual-only
+    # skills too; scan their SKILL.md frontmatter and keep them out of the
+    # model context as well (legacy user/project roots already covered above).
+    if profile_spec is not None and profile_spec.skill_routes:
+        from src.profile_skills import scan_manual_only
 
-    # #144: 结果护栏放错误边界内层（第一个看到工具结果的层，先于 NoProgress/Stagnation 指纹器）。
-    middleware: list = [ToolErrorBoundaryMiddleware(), result_guard]
-    middleware.extend(
-        [
-            SanitizeHistoryMiddleware(),
-            *([CodeInterpreterMiddleware(subagents=True)] if CodeInterpreterMiddleware is not None else []),
-            TodoListMiddleware(),
-            deny_middleware,
-            PlanModeMiddleware(permission_state),
-            SideTaskGuardMiddleware(permission_state),
-            deprecated_guard,
-            system_context_enforcer,
-            vault_guard,
-        ]
-    )
-    if media_guard is not None:
-        middleware.append(media_guard)
-    # ticket 05: profile workspace_only confines file tools to the profile workspace
-    if profile_spec is not None and profile_spec.workspace_only:
-        from src.file_guard import WorkspaceFileGuardMiddleware
+        _flagged = _flagged | scan_manual_only([fs for _vp, fs in profile_spec.skill_routes])
+    return _flagged
 
-        middleware.append(WorkspaceFileGuardMiddleware(Path(profile_spec.workspace), block_read=True))
+
+def _apply_compaction_middleware(middleware, model, backend, config):
+    """#194 上下文压缩：仅非默认配置（keep_first / auto_compaction > 0）时插入 index 2。
+
+    原地 mutate middleware 列表；环境不可用时 warning 跳过、不影响启动。
+    """
     # dotdir: 上下文压缩改走 deepagents 自带 summarizer（被裁历史外置 .jarvis/conversation_history/ + ContextOverflowError 自愈）
     # keep-first：压缩时开头 keep_first_messages（默认 0）条消息逐字钉进 summary，
     # 中间段走 LLM 总结（src/context_compaction.py；0 = 纯上游行为）。
@@ -711,6 +728,60 @@ def build_agent(  # noqa: C901
             )
         except Exception as exc:  # noqa: BLE001 环境不可用时跳过压缩，不影响启动
             logging.warning("上下文压缩中间件不可用，跳过: %s", exc)
+
+
+def _build_middleware_stack(
+    config,
+    model,
+    backend,
+    guards,
+    deny_middleware,
+    permission_state,
+    profile_spec,
+    skills,
+    jump_in_registry,
+):
+    """装配主代理中间件栈（顺序即兼容契约，见 #181 形状测试）。"""
+    # #08 Plan/Act 模式闸门（与 deny_middleware 共享同一 permission_state 引用）
+    from src.plan_mode import PlanModeMiddleware
+
+    # 执行韧性（对标 codex/opencode harness，见 .scratch/javis-execution-resilience/）
+    from src.resilience import (
+        DoomLoopMiddleware,
+        NoProgressGuardMiddleware,
+        StagnationGuardMiddleware,
+        StepBudgetMiddleware,
+        ToolErrorBoundaryMiddleware,
+    )
+
+    # 异常兜底放最外层：任何工具/内层中间件的异常都转成错误数据，不炸穿整轮。
+    # 400 自愈：每次模型调用前清洗历史里的畸形工具调用（invalid_tool_calls）及其引用
+    # ToolMessage（见 src/sanitize_history.py，拼在 core 中间件之后运行）
+    from src.sanitize_history import SanitizeHistoryMiddleware
+
+    # #144: 结果护栏放错误边界内层（第一个看到工具结果的层，先于 NoProgress/Stagnation 指纹器）。
+    middleware: list = [ToolErrorBoundaryMiddleware(), guards["result_guard"]]
+    middleware.extend(
+        [
+            SanitizeHistoryMiddleware(),
+            *([CodeInterpreterMiddleware(subagents=True)] if CodeInterpreterMiddleware is not None else []),
+            TodoListMiddleware(),
+            deny_middleware,
+            PlanModeMiddleware(permission_state),
+            SideTaskGuardMiddleware(permission_state),
+            guards["deprecated_guard"],
+            guards["system_context_enforcer"],
+            guards["vault_guard"],
+        ]
+    )
+    if guards["media_guard"] is not None:
+        middleware.append(guards["media_guard"])
+    # ticket 05: profile workspace_only confines file tools to the profile workspace
+    if profile_spec is not None and profile_spec.workspace_only:
+        from src.file_guard import WorkspaceFileGuardMiddleware
+
+        middleware.append(WorkspaceFileGuardMiddleware(Path(profile_spec.workspace), block_read=True))
+    _apply_compaction_middleware(middleware, model, backend, config)
     middleware.append(StepBudgetMiddleware(config.execution_max_steps))
     # 停滞防御（近似成功循环：第 4 次起软引导，不拦截），放在 DoomLoop 之外（DoomLoop 仍最内层）；实例有状态，不共享。
     middleware.append(StagnationGuardMiddleware())
@@ -731,14 +802,7 @@ def build_agent(  # noqa: C901
     # #08: manual-only skill（disable-model-invocation）不进模型上下文；仅主代理挂 skills 中间件
     from src.jarvis_skills import JarvisSkillsMiddleware
 
-    _flagged = manual_only_skill_names(config)
-    # ticket 03: profile tier roots (agent/project/task) may ship manual-only
-    # skills too; scan their SKILL.md frontmatter and keep them out of the
-    # model context as well (legacy user/project roots already covered above).
-    if profile_spec is not None and profile_spec.skill_routes:
-        from src.profile_skills import scan_manual_only
-
-        _flagged = _flagged | scan_manual_only([fs for _vp, fs in profile_spec.skill_routes])
+    _flagged = _flagged_skills(config, profile_spec)
     middleware.append(
         JarvisSkillsMiddleware(
             backend=backend,
@@ -746,8 +810,8 @@ def build_agent(  # noqa: C901
             flagged=_flagged,
         )
     )
-    if inbox_snapshot is not None:
-        middleware.append(inbox_snapshot)
+    if guards["inbox_snapshot"] is not None:
+        middleware.append(guards["inbox_snapshot"])
     # tui-ux14 #04: 插队消息缓存——before_model 整批注入当前 thread 的排队消息（仅主代理）
     if jump_in_registry is not None:
         from src.jump_in_queue import MessageQueueJumpInMiddleware
@@ -758,8 +822,11 @@ def build_agent(  # noqa: C901
     from src.system_head import SystemHeadMiddleware
 
     middleware.append(SystemHeadMiddleware())
+    return middleware
 
 
+def _build_system_prompt(config, profile_spec):
+    """组装主 system prompt（基础 + ticket 02 profile 后缀与冲突注记）。"""
     system_prompt = build_main_prompt(config=config)
     if profile_spec is not None:
         from src.profiles.spec import PROFILE_CONFLICT_NOTE
@@ -767,28 +834,28 @@ def build_agent(  # noqa: C901
         system_prompt = (
             system_prompt + "\n" + profile_spec.prompt_suffix + "\n" + PROFILE_CONFLICT_NOTE
         )
-    compiled = create_deep_agent(
-        model=model,
-        backend=backend,
-        subagents=wrap_subagents_with_hitl(
-            model=model,
-            specs=[researcher, knowledge_keeper, *config_subagents],
-            interrupt_on=interrupt_on,
-            checkpointer=checkpointer,
-            permission_state=permission_state,
-            default_tools=main_tools,
-            backend=backend,
-            extra_middleware=[deny_middleware],
-        ),  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
-        system_prompt=system_prompt,
-        tools=main_tools,
-        middleware=middleware,  # type: ignore[list-item]
-        memory=memory,
-        interrupt_on=interrupt_on,  # HITL 审批（javis.json permissions）
-        checkpointer=checkpointer,
-        store=store,
-        name="javis",
-    )
+    return system_prompt
+
+
+def _attach_runtime_metadata(
+    compiled,
+    config,
+    model,
+    checkpointer,
+    store,
+    permission_state,
+    mcp_tools,
+    jump_in_registry,
+    profile_spec,
+    middleware,
+):
+    """把 _jarvis_* 运行时元数据注入 compiled 对象（属性名即兼容契约）。
+
+    消费者：streaming.force_handoff（_jarvis_model）、finalize_turn stat
+    （_jarvis_checkpoint_warn_gb）、profile 快照（_jarvis_profile_snapshot）、
+    中间件检视（_jarvis_middlewares）、/model 重建回落（_jarvis_rebuild_ctx）、
+    scheduler autonomy（permission_state，getattr 读共享引用）。
+    """
     # 步数上限强制交接（streaming.force_handoff）复用同一模型实例；
     # 不进 graph 状态，不污染历史。
     setattr(compiled, "_jarvis_model", model)
@@ -810,6 +877,102 @@ def build_agent(  # noqa: C901
     # getattr(agent, "permission_state") 读共享 state（prepare_proxy_state 置
     # proxy 档 / 断路器 / runs 审计），与 yolo/proxy 同一引用零重建语义。
     setattr(compiled, "permission_state", permission_state)
+
+
+def build_agent(
+    config: Config,
+    model: BaseChatModel | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
+    store: BaseStore | None = None,
+    permission_state: dict | None = None,
+    mcp_tools: list | None = None,
+    jump_in_registry=None,
+    profile_spec=None,
+):
+    """组装主代理。
+
+    未传 model 时用 config 构造真实模型；checkpointer 默认 InMemorySaver
+    （生产用 SqliteSaver，由调用方在 with 块内传入）。
+    permission_state 由外部传入（如 main.py）时复用同一引用，保证
+    always approve 等运行时修改与 deny middleware / when 谓词联动。
+    mcp_tools 为 MCP server 加载出的额外工具（仅主代理），由调用方
+    （如 main.py 经 src.mcps.load_mcp_tools）在启动时一次性注入。
+    jump_in_registry 为插队消息缓存（src.jump_in_queue.JumpInRegistry）：非 None 时
+    主代理挂 MessageQueueJumpInMiddleware（before_model drain 当前 thread 缓存注入），
+    子代理不挂（无队列概念）；CLI 传恒空 registry 时零开销安全。
+    #181: 组装逻辑按职责拆为 16 个模块级私有 helper（零新增类）；
+    调用顺序与 _jarvis_* 元数据契约同旧版一致。
+    """
+    # #204 W1/OBS6-V2：启动诊断卫生（幂等、进程级一次安装）
+    from src.diagnostics_hygiene import (
+        install_beta_warning_filters,
+        install_langsmith_log_limits,
+    )
+
+    install_beta_warning_filters()
+    install_langsmith_log_limits()
+
+    model, checkpointer, store = _resolve_model_stores(
+        config, model, checkpointer, store, profile_spec
+    )
+    interrupt_on, permission_state, deny_middleware = _resolve_permissions(
+        config, model, permission_state, profile_spec
+    )
+    guards = _build_guard_middlewares(config)
+    _register_harness(config, profile_spec)
+    researcher, knowledge_keeper, config_subagents = _build_subagent_specs(
+        config, guards, deny_middleware
+    )
+    memory_files = _collect_memory_files(config, profile_spec)
+    soft_sandbox, hard_sandbox = _build_sandboxes(config, permission_state)
+    backend, skills = _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox)
+    main_tools = _build_main_tools(config, mcp_tools, permission_state, profile_spec)
+    middleware = _build_middleware_stack(
+        config,
+        model,
+        backend,
+        guards,
+        deny_middleware,
+        permission_state,
+        profile_spec,
+        skills,
+        jump_in_registry,
+    )
+    system_prompt = _build_system_prompt(config, profile_spec)
+    compiled = create_deep_agent(
+        model=model,
+        backend=backend,
+        subagents=wrap_subagents_with_hitl(
+            model=model,
+            specs=[researcher, knowledge_keeper, *config_subagents],
+            interrupt_on=interrupt_on,
+            checkpointer=checkpointer,
+            permission_state=permission_state,
+            default_tools=main_tools,
+            backend=backend,
+            extra_middleware=[deny_middleware],
+        ),  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
+        system_prompt=system_prompt,
+        tools=main_tools,
+        middleware=middleware,  # type: ignore[list-item]
+        memory=memory_files,
+        interrupt_on=interrupt_on,  # HITL 审批（javis.json permissions）
+        checkpointer=checkpointer,
+        store=store,
+        name="javis",
+    )
+    _attach_runtime_metadata(
+        compiled,
+        config,
+        model,
+        checkpointer,
+        store,
+        permission_state,
+        mcp_tools,
+        jump_in_registry,
+        profile_spec,
+        middleware,
+    )
     return compiled
 
 def create_jarvis(
