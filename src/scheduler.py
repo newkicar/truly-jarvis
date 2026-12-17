@@ -175,6 +175,72 @@ def validate_schedule_save_path(save_path: str) -> None:
     _reject_bad_relative(norm, raw, "save_path")
 
 
+# #242：大小写不敏感文件系统（Windows NTFS / macOS APFS）——真实目标比较用大小写不敏感
+# 等价，与 vault_guard 可写区判定互认大小写变体的口径（#179）保持一致。
+_CI_FS = os.path.normcase("A") == os.path.normcase("a")
+
+
+def _resolved_under(target: Path, root: Path) -> bool:
+    """#242：真实目标是否等于真实根或位于其内（ci 文件系统大小写不敏感比较）。"""
+    t, b = str(target), str(root)
+    if _CI_FS:
+        t, b = t.lower(), b.lower()
+    return t == b or t.startswith(b.rstrip(os.sep) + os.sep)
+
+
+def _actual_top_segment(target: Path, root: Path) -> str:
+    """#242：真实目标在真实根下的首个实际路径段；空串 = 目标即根本身。"""
+    t, b = str(target), str(root)
+    if _CI_FS:
+        tl, bl = t.lower(), b.lower()
+        if tl == bl:
+            return ""
+        base = bl.rstrip(os.sep) + os.sep
+        if not tl.startswith(base):
+            return ""
+        return tl[len(base) :].split(os.sep)[0]
+    if target == root:
+        return ""
+    try:
+        return target.relative_to(root).parts[0]
+    except ValueError:
+        return ""
+
+
+def _post_resolution_guard(
+    resolved: Path, actual_root: Path, raw: str, vault_writable: bool
+) -> None:
+    """#242：symlink/junction 解析后对真实目标复检；任务启动前 fail。
+
+    `Path.resolve()` 会跟随符号链接/junction，词法合法的目标可能真实越界：
+    - vault：真实目标须仍在真实 vault 根内，且顶层实际段落在可写区
+      Inbox/Reports（复用 vault_guard.is_writable_vault_path 判据）——同时拒
+      「vault 内 symlink 指向可写区外」与「vault 根自身为 symlink/junction」；
+    - workspace: / 裸相对：真实目标须仍在真实 project_root 内
+      （workspace: 空 rel 允许根本身）。
+
+    不存在的末级目录同被覆盖：resolve() 只跟随已存在的父链、尾段按词法追加，
+    故「父目录 symlink + 新建子目录」逃逸被同一检查捕获。失败抛
+    ScheduleConfigError：不创建目录、不写产物、不留下误导性 ok/pending 状态
+    （抛出点在 _run_task_body 第一步 / dispose 产物落盘前）。
+    """
+    if not _resolved_under(resolved, actual_root):
+        raise ScheduleConfigError(
+            f"save_path {raw!r} 经 symlink/junction 解析到 {resolved}，"
+            f"已逃逸真实根（{actual_root}），拒绝写入（#242）"
+        )
+    if not vault_writable:
+        return
+    top = _actual_top_segment(resolved, actual_root)
+    from src.vault_guard import is_writable_vault_path
+
+    if not is_writable_vault_path(f"/vault/{top}/" if top else "/vault/"):
+        raise ScheduleConfigError(
+            f"save_path {raw!r} 经 symlink/junction 解析到 {resolved}，"
+            "顶层实际段不在 vault 可写区（Inbox/Reports），拒绝写入（#242）"
+        )
+
+
 _ID_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
 
 # #218：save_path 目录契约——文件形输入检测（末段带文件扩展名且无尾斜杠 = 拒绝）
@@ -336,7 +402,7 @@ def _notify_on_done(on_done, task: dict, ok: bool, detail: str, status: str = ""
 
 
 def resolve_save_path(config: Config, save_path: str) -> Path:
-    """把 save_path 前缀解析为绝对路径（工单 10：vault 可写区 / workspace / 裸相对）。"""
+    """把 save_path 前缀解析为绝对路径（工单 10；#242：解析后真实目标复检防 symlink 逃逸）。"""
     raw = (save_path or "").strip() or "vault:Inbox"
     validate_schedule_save_path(raw)
     norm = raw.replace("\\", "/")
@@ -348,10 +414,13 @@ def resolve_save_path(config: Config, save_path: str) -> Path:
             )
         rel = norm[len("vault:") :].strip("/")
         resolved = (config.vault_path / rel).resolve()
+        _post_resolution_guard(resolved, config.vault_path.resolve(), raw, True)
     elif norm.startswith("workspace:"):
         resolved = (config.project_root / norm[len("workspace:") :]).resolve()
+        _post_resolution_guard(resolved, config.project_root.resolve(), raw, False)
     else:
         resolved = (config.project_root / norm).resolve()
+        _post_resolution_guard(resolved, config.project_root.resolve(), raw, False)
     # #218 目录契约：目标已存在时必须是目录（指向已存在文件 = 配置错误，明确报错）
     if resolved.is_file():
         raise ScheduleConfigError(
