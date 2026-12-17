@@ -365,6 +365,14 @@ def _task_tool_failure_recovery() -> TaskSpec:
 CONCURRENCY_SENTINELS: tuple[tuple[str, str], ...] = (("a", "42"), ("b", "7"))
 
 
+def _read_conc_content(ctx: TaskContext) -> str:
+    "Read this session conc.txt sentinel content; return '<missing>' when absent."
+    try:
+        return (ctx.ws / "conc.txt").read_text(encoding="utf-8")
+    except OSError:
+        return "<missing>"
+
+
 def _task_concurrency() -> TaskSpec:
     def make_resolver(ctx: TaskContext):
         sentinel = str(ctx.payload["sentinel"])
@@ -453,10 +461,7 @@ def _task_concurrency() -> TaskSpec:
                 )
             )
             fpath = ctx.ws / "conc.txt"
-            try:
-                content = fpath.read_text(encoding="utf-8")
-            except OSError:
-                content = "<missing>"
+            content = _read_conc_content(ctx)
             checks.append(
                 CheckResult(
                     f"{suffix}_sentinel_isolated",
