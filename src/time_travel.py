@@ -18,7 +18,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
 
-from src.project_paths import resolve_checkpoint_db
+from src.project_paths import (
+    ensure_gitignore,
+    resolve_checkpoint_db,
+    runtime_ignore_rules,
+)
 
 DB_NAME = "git_mapping.sqlite"
 
@@ -63,6 +67,21 @@ class GitCommandError(RuntimeError):
             if m.group(1) not in seen:
                 seen.append(m.group(1))
         return seen
+
+
+class TrackedRuntimeFilesError(RuntimeError):
+    """#216: git 已跟踪 JARVIS 运行时产物（checkpoint SQLite/WAL/SHM、记忆目录、.env）。
+
+    活库在 Windows 上有文件锁：/snapshot 的 add+commit 可能锁冲突失败；/rollback 的
+    reset --hard 可能覆盖活库。内核 raise（**不自动删文件、不重写 git 历史**），
+    命令层（commands.snapshot/rollback）输出诊断 + 手动处置指引。
+    """
+    def __init__(self, files: list[str], *, root: str = "", op: str = "") -> None:
+        self.files = list(files)
+        self.root = root
+        self.op = op
+        shown = ", ".join(files[:5])
+        super().__init__(f"git 已跟踪 {len(files)} 个 JARVIS 运行时产物: {shown}")
 
 
 def _git(root: Path, *args: str) -> str:
@@ -123,15 +142,78 @@ def _db(root: Path) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def tracked_runtime_files(root: Path) -> list[str]:
+    """#216: 列出 git 已跟踪的 JARVIS 运行时产物（git ls-files × runtime_ignore_rules）。
+
+    git 失败 / 非 git 仓库返回 []（不阻断；后续 git 步骤失败仍走 GitCommandError 兜底）。
+    目录规则（尾 /）匹配该目录下及其子树文件，其余规则全等匹配。
+    """
+    root = Path(root)
+    if not (root / ".git").exists():
+        return []
+    try:
+        out = _git(root, "ls-files")
+    except subprocess.CalledProcessError:
+        return []
+    found: list[str] = []
+    for line in out.splitlines():
+        rel = line.strip()
+        if not rel:
+            continue
+        for rule in runtime_ignore_rules(root):
+            if rule.endswith("/"):
+                base = rule.rstrip("/")
+                if rel == base or rel.startswith(base + "/"):
+                    found.append(rel)
+                    break
+            elif rel == rule:
+                found.append(rel)
+                break
+    return found
+
+
+def commits_existing(root: Path, commits: list[str]) -> Optional[set[str]]:
+    """#216: 批量判定 commit hash 是否仍在 git 历史（单次 cat-file --batch-check）。
+
+    返回存在的 hash 集合；git 失败 / 非仓库 / 无法判定返回 None（命令层不标注）。
+    """
+    if not commits:
+        return set()
+    root = Path(root).resolve()
+    if not (root / ".git").exists():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "--batch-check"],
+        input="\n".join(commits),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    found: set[str] = set()
+    wanted = set(commits)
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in wanted and parts[1] == "commit":
+            found.add(parts[0])
+    return found
+
+
 def snapshot(root: Path, thread_id: str, checkpoint_id: str) -> Optional[str]:
     """若项目目录有变更则 git 提交并记录映射，返回 commit_hash；无变更返回 None。
 
     git 命令失败（文件锁等）抛 GitCommandError（#200），op 指明失败步骤：
     add -A = 未暂存；commit = 已部分暂存。
+    #216: add 前预检——自愈缺失 .gitignore（纯文件写）；运行时产物已被跟踪
+    （活 SQLite/WAL/SHM、.env）则抛 TrackedRuntimeFilesError，不自动删文件/不改历史。
     """
     root = Path(root).resolve()
     if not (root / ".git").exists():
         return None
+    ensure_gitignore(root)
+    tracked = tracked_runtime_files(root)
+    if tracked:
+        raise TrackedRuntimeFilesError(tracked, root=str(root), op="add -A")
     if not _has_changes(root):
         return None
 
@@ -207,6 +289,33 @@ def resolve_commit(root: Path, raw: str) -> Optional[str]:
         return None
 
 
+def snapshot_checkpoint_match(root: Path, raw: str) -> tuple[str, Optional[str]]:
+    """#202: 把用户输入对照文件快照映射表，返回 (status, commit)。
+
+    status in {"exact","unique","ambiguous","none"}：exact = 完整
+    checkpoint_id；unique = 前缀单中；ambiguous = 前缀多中（不可执行）；none = 无记录。
+    映射表不存在时全部返回 ("none", None)。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return ("none", None)
+    with _db(root) as conn:
+        exact = conn.execute(
+            "SELECT commit_hash FROM snapshots WHERE checkpoint_id = ?", (raw,)
+        ).fetchone()
+        if exact:
+            return ("exact", exact[0])
+        rows = conn.execute(
+            "SELECT commit_hash FROM snapshots WHERE checkpoint_id LIKE ?",
+            (raw + "%",),
+        ).fetchall()
+    if len(rows) == 1:
+        return ("unique", rows[0][0])
+    if rows:
+        return ("ambiguous", None)
+    return ("none", None)
+
+
 def rollback(root: Path, checkpoint_id: str) -> Optional[str]:
     """按 checkpoint_id 回退项目文件到对应 commit，返回 commit_hash；找不到返回 None。"""
     root = Path(root).resolve()
@@ -221,7 +330,13 @@ def rollback_commit(root: Path, commit: str) -> str:
 
     git 失败抛 GitCommandError（携带 rc 与原始 stderr，#200）；由调用方
     （commands.rollback）输出可行动诊断，不自动重试破坏性 reset。
+    #216: 运行时产物已被跟踪时先抛 TrackedRuntimeFilesError（reset --hard
+    会覆盖活库 / 锁冲突），不自动删文件/不改历史。
     """
+    root = Path(root).resolve()
+    tracked = tracked_runtime_files(root)
+    if tracked:
+        raise TrackedRuntimeFilesError(tracked, root=str(root), op="reset --hard")
     try:
         _git(root, "reset", "--hard", commit)
     except subprocess.CalledProcessError as exc:

@@ -1,6 +1,7 @@
 """项目根与安装目录解析（OpenCode 式：运行目录即 workspace）。"""
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -15,6 +16,91 @@ def resolve_checkpoint_db(project_root: Path, db_name: str = "checkpoints.sqlite
     path = project_root / CHECKPOINTS_DIR / db_name
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
+
+
+# #216: 不得被 git 跟踪的 JARVIS 运行时产物（单一真源）。
+# ensure_gitignore 幂等补进项目 .gitignore；time_travel.tracked_runtime_files
+# 负责「已被跟踪」兜底。不忽略整个 .jarvis/（.jarvis/skills 可能要版本化）；
+# 规则按默认运行时布局（checkpoint_db 固定 .jarvis/checkpoints/checkpoints.sqlite
+# 不可配置；memory_dir 缺省 .jarvis/memory；legacy 项目级 memory/ 走一次性迁移）。
+JARVIS_GITIGNORE_RULES: tuple[str, ...] = (
+    ".env",
+    ".jarvis/checkpoints/",
+    ".jarvis/memory/",
+    "memory/",
+)
+JARVIS_GITIGNORE_MARKER = "# JARVIS 运行时排除（由 JARVIS 自动补充，勿删）"
+
+
+def _norm_gitignore_rule(rule: str) -> str:
+    """规则等价归一：去尾 /（git 语义：无尾 / 的 pattern 同样匹配目录）。"""
+    return rule.strip().rstrip("/")
+
+
+def runtime_ignore_rules(root: Path) -> tuple[str, ...]:
+    """#216: 本项目运行时排除规则 = 基础规则 + 自定义 memory_dir（落在项目根内时）。
+
+    memory_dir 直读 jarvis.json（与 config.py L493 同哨兵语义，不 import config
+    避免反向依赖）："memory"/""/None = 缺省 .jarvis/memory（基础规则已含，不加）；
+    相对 → 以项目根解析；绝对 → 原样（expandvars）；仅当解析后落在项目根内才
+    追加规则（根外 = 全局目录，无需忽略）；缺文件 / 解析失败 → 仅基础规则。
+    """
+    rules = list(JARVIS_GITIGNORE_RULES)
+    try:
+        data = json.loads((root / JARVIS_JSON).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return tuple(rules)
+    raw = data.get("memory_dir", "memory") if isinstance(data, dict) else "memory"
+    if raw in ("memory", "", None):
+        return tuple(rules)
+    try:
+        candidate = Path(os.path.expandvars(str(raw)))
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        rel = candidate.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return tuple(rules)
+    if rel.parts:
+        extra = rel.as_posix().rstrip("/") + "/"
+        base_norm = {_norm_gitignore_rule(r) for r in JARVIS_GITIGNORE_RULES}
+        if _norm_gitignore_rule(extra) not in base_norm:
+            rules.append(extra)
+    return tuple(rules)
+
+
+def ensure_gitignore(root: Path, rules: tuple[str, ...] | None = None) -> list[str]:
+    """#216: 幂等补充 JARVIS 运行时排除规则到项目 .gitignore。
+
+    绝不覆盖用户已有规则；重跑零写入。返回本次追加的规则行（空 = 已全部就位）。
+    已被 git 跟踪的运行时产物补 ignore 不生效（须 git rm --cached），由
+    time_travel 的 tracked 预检拦截并给出手动处置指引。
+    rules 缺省 = runtime_ignore_rules(root)（基础 + 自定义 memory_dir）。
+    """
+    if rules is None:
+        rules = runtime_ignore_rules(root)
+    gitignore = root / ".gitignore"
+    existing = (
+        gitignore.read_text(encoding="utf-8").splitlines() if gitignore.is_file() else []
+    )
+    have = {
+        _norm_gitignore_rule(line)
+        for line in existing
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    added = [r for r in rules if _norm_gitignore_rule(r) not in have]
+    if not added:
+        return []
+    if gitignore.is_file():
+        base = gitignore.read_text(encoding="utf-8")
+        prefix = base if base.endswith("\n") or not base else base + "\n"
+    else:
+        prefix = ""
+    blk: list[str] = []
+    if JARVIS_GITIGNORE_MARKER not in "\n".join(existing):
+        blk.append(JARVIS_GITIGNORE_MARKER)
+    blk.extend(added)
+    gitignore.write_text(prefix + "\n".join(blk) + "\n", encoding="utf-8")
+    return added
 
 
 ENV_PROJECT_ROOT = "JARVIS_PROJECT_ROOT"

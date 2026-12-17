@@ -7,21 +7,31 @@ rollback 按 checkpoint_id 回退文件。
 import subprocess
 from pathlib import Path
 
-from src import time_travel
+from src import project_paths, time_travel
 
 
 def _init_git_repo(root: Path):
+    """初始化 git 仓库：.gitignore 预置 + autocrlf=false，双平台行为确定。
+
+    - .gitignore 预置（ensure_gitignore）=「首建项目即带 .gitignore」的真实初始化顺序，
+      消除 snapshot() 内 ensure_gitignore 自愈引入的首快照变更分叉（无变更 → None 可真复现）；
+    - -c core.autocrlf=false 覆盖用户全局 autocrlf=true，blob 与工作区字节一致，
+      不出现 CRLF/LF 恒脏（Windows 上该测试曾靠「恒脏 → 每次都 commit」偶然变绿）。
+    """
     root = Path(root)
     if not (root / "file.txt").exists():
         (root / "file.txt").write_text("v1", encoding="utf-8")
+    project_paths.ensure_gitignore(root)
     for cmd in [
         ["git", "init", "-q"],
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"],
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+         "-c", "core.autocrlf=false", "add", "-A"],
     ]:
         r = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True)
         assert r.returncode == 0, f"{cmd} failed: {r.stderr}"
     commit = subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+         "-c", "core.autocrlf=false", "commit", "-qm", "init"],
         cwd=str(root), capture_output=True, text=True,
     )
     assert commit.returncode == 0, f"commit failed: {commit.stderr!r} {commit.stdout!r}"
@@ -63,6 +73,9 @@ def test_list_snapshots_orders_oldest_first(tmp_path):
     _init_git_repo(tmp_path)
     (tmp_path / "a.txt").write_text("x", encoding="utf-8")
     time_travel.snapshot(tmp_path, "t1", "c1")
+    # 快照间真实用户变更，保证 c2 必然产生 commit（.gitignore 已在 init commit，
+    # 不再靠 ensure_gitignore 自愈引入变更；测试意图 = 多快照按时间升序列出）
+    (tmp_path / "b.txt").write_text("y", encoding="utf-8")
     time_travel.snapshot(tmp_path, "t2", "c2")
     rows = time_travel.list_snapshots(tmp_path)
     assert [r[0] for r in rows] == ["c1", "c2"]
