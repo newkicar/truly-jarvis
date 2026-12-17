@@ -9,13 +9,14 @@ Seams:
 - commands.snapshot / commands.rollback 层可行动诊断文案（含 git rm --cached 指引）；
 - commands.list_snapshots：GC 掉 commit 的行尾 ⚠ 标注（commits_existing 判定）.
 
-目录纪律（本机禁用 pytest tmp_path）：%TEMP% 自建目录 + uuid + finally rmtree（git 只读 objects 解锁）.
+目录纪律（本机禁用 pytest tmp_path）：系统 tempdir（tempfile.gettempdir()）自建目录 + uuid + finally rmtree（git 只读 objects 解锁）.
 """
 import os
 import shutil
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from src import commands, time_travel
 
 
 def _dir(tag: str) -> Path:
-    base = Path(os.environ.get("TEMP") or os.environ.get("TMP") or r"C:\Windows\TEMP")
+    base = Path(tempfile.gettempdir())
     root = base / f"jarvis-t216-gc-{tag}-{uuid.uuid4().hex[:8]}"
     root.mkdir(parents=True)
     return root

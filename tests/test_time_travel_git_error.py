@@ -7,13 +7,14 @@ Seams:
   （中间状态 + 疑似被锁文件 + 原始 stderr + 不自动重试）；rollback 失败
   跳过 Inbox/Reports 还原（避免文件/会话 split-brain）。
 
-目录纪律（本机禁用 pytest tmp_path）：%TEMP% 下自建目录，finally rmtree 清理。
+目录纪律（本机禁用 pytest tmp_path）：系统 tempdir（tempfile.gettempdir()）下自建目录，finally rmtree 清理。
 """
 import itertools
 import os
 import shutil
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,7 +51,7 @@ def _workdir(name: str) -> Path:
     目录名带 pid + 自增序号：每次运行都是全新目录，不受上次残留（只读
     git objects / 未释放句柄）影响；finally 里 _rmtree 是 best-effort
     清理，失败留残留不阻塞后续运行。"""
-    base = Path(os.environ.get("TEMP") or os.environ.get("TMP") or r"C:\Windows\TEMP")
+    base = Path(tempfile.gettempdir())
     root = base / f"jarvis-t200-{name}-{os.getpid()}-{next(_workdir_seq)}"
     root.mkdir(parents=True)
     return root

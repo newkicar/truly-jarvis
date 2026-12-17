@@ -4,11 +4,11 @@ Seams:
 - project_paths.runtime_ignore_rules：基础规则 + jarvis.json memory_dir 自定义（只追加落在项目根内的目录）；
 - project_paths.ensure_gitignore：幂等追加、绝不覆盖用户规则、marker 单次、归一化去重。
 
-目录纪律（本机禁用 pytest tmp_path）：%TEMP% 下自建目录 + uuid，finally shutil.rmtree 清理.
+目录纪律（本机禁用 pytest tmp_path）：系统 tempdir（tempfile.gettempdir()）下自建目录 + uuid，finally shutil.rmtree 清理.
 """
 import json
-import os
 import shutil
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -16,8 +16,8 @@ from src import project_paths
 
 
 def _dir(tag: str) -> Path:
-    """%TEMP% 自建目录（不用 pytest tmp_path）."""
-    base = Path(os.environ.get("TEMP") or os.environ.get("TMP") or r"C:\Windows\TEMP")
+    """系统 tempdir 自建目录（不用 pytest tmp_path；跨平台真实绝对路径）."""
+    base = Path(tempfile.gettempdir())
     root = base / f"jarvis-t216-gi-{tag}-{uuid.uuid4().hex[:8]}"
     root.mkdir(parents=True)
     return root

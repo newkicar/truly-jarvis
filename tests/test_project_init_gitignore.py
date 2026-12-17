@@ -4,11 +4,11 @@ Seams:
 - project_init.init_project：新建项目即带幂等 .gitignore（绝不覆盖用户规则）；
 - project_init.auto_init_project：仅 jarvis.json 缺失分支补 ensure_gitignore（首建项目自动带规则）.
 
-目录纪律（本机禁用 pytest tmp_path）：%TEMP% 自建目录 + uuid + finally rmtree.
+目录纪律（本机禁用 pytest tmp_path）：系统 tempdir（tempfile.gettempdir()）自建目录 + uuid + finally rmtree.
 """
 import json
-import os
 import shutil
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -16,7 +16,7 @@ from src import project_init, project_paths
 
 
 def _dir(tag: str) -> Path:
-    base = Path(os.environ.get("TEMP") or os.environ.get("TMP") or r"C:\Windows\TEMP")
+    base = Path(tempfile.gettempdir())
     root = base / f"jarvis-t216-init-{tag}-{uuid.uuid4().hex[:8]}"
     root.mkdir(parents=True)
     return root
