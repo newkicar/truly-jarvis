@@ -1,6 +1,5 @@
 # C901 基线（存量复杂度债务；键 = 文件::函数，行号漂移无关）
 # 重新生成：python scripts/lint_gate.py --update（随清偿债务的代码改动一起提交）
-src/evals/tasks.py::_task_concurrency  # C=11
 src/gui/doctor.py::build_doctor_report  # C=11
 src/gui/runtime.py::_turn_worker  # C=11
 src/gui/scheduler_panel.py::_build_row  # C=13
@@ -8,6 +7,6 @@ src/permissions.py::_proxy_action  # C=13
 src/permissions.py::_record_proxy_decision  # C=11
 src/proxy_decide.py::floor_hits  # C=11
 src/proxy_reviewer.py::proxy_neutral_pipeline  # C=18
-src/scheduler.py::_run_task_body  # C=22
+src/scheduler.py::_run_task_body  # C=24
 src/scheduler.py::validate_task_data  # C=23
 tests/test_sched_panel_editor.py::_make_editor  # C=11

@@ -4,7 +4,7 @@
   热重载 = gate.reload（kernel reload_schedules）；未启用 scheduler 时面板只读提示。
 - 工单 04：任务编辑器全闭环——增 / 删 / 改 / enable，编辑器覆盖全部字段
   （含 D4：autonomy / full_autonomy / goal / goal_max_turns / catch_up / at），
-  保存走 validate_task_data（坏 cron / 坏 save_path / 坏 JSON 拦截，明确报错）
+  保存走 validate_task_data（坏 cron / 坏 save_path / 坏 JSON 拦截，明确报错）；#218：save_path 为输出目录（产物 <task_id>-<stamp>.md 写目录下）
   + atomic_write_task（临时文件 → rename，旧版留 .bak，中途异常无半截文件，可恢复）；
   写入后自动热重载（gate.reload 既有通道）+ 面板任务列表自动刷新。
 - 工单 05：行历史列（读 runs.jsonl 最近 3 条：时间/状态/AI 判定，三态可区分，
@@ -45,6 +45,7 @@ from src.scheduler import set_task_enabled  # noqa: F401  (tests/test_gui_ticket
 
 _DEFAULT_CRON = "0 8 * * *"
 _DEFAULT_SAVE_PATH = "vault:Inbox/"
+# #218: save_path 是输出目录（产物 <task_id>-<stamp>.md 写目录下），非文件路径
 _DEFAULT_GOAL_MAX_TURNS = 200  # 与 goals.DEFAULT_GOAL_MAX_TURNS 对齐
 
 
@@ -116,7 +117,7 @@ class TaskEditorDialog(QDialog):
         self.cron_edit = QLineEdit(str(self._data.get("cron", _DEFAULT_CRON)))
         self.cron_edit.setPlaceholderText("5 段 cron，如 0 8 * * *")
         self.savepath_edit = QLineEdit(str(self._data.get("save_path", _DEFAULT_SAVE_PATH)))
-        self.savepath_edit.setPlaceholderText(_DEFAULT_SAVE_PATH)
+        self.savepath_edit.setPlaceholderText(_DEFAULT_SAVE_PATH + "（输出目录；产物写目录下 <task_id>-<stamp>.md）")
         self.enabled_cb = QCheckBox("启用")
         self.enabled_cb.setChecked(bool(self._data.get("enabled", True)))
         self.req_edit = QLineEdit(str(self._data.get("requirements", "")))

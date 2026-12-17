@@ -11,6 +11,12 @@ save_path 前缀约定（工单 10，路径放开）：
 - 缺键          → 默认 `vault:Inbox`；显式空串 `""` 拒绝（fail-fast，想改默认请删键）
 - 未配置知识库（knowledge_base 留空）→ vault: 目标不可用，改用 workspace: 路径
 
+#218 目录契约：save_path 恒为输出目录（不按扩展名推断类型）：
+- 产物 = <save_path>/<task_id>-<stamp>.md；pending 标记 <task_id>-<stamp>.pending.md 同目录
+- 结构化记录 <schedules_dir>/<task_id>.pending，处置入口 /sched-pending（#217）
+- 文件形输入（末段带扩展名且无尾斜杠）校验即拒，提示改目录形式
+- 含点目录名（out.v1/）须尾斜杠；文件输出能力 = 后续独立票，本票不实现
+
 仅进程内调度，随 CLI 启动时挂载；不常驻。
 改 schedules/*.json 后可用 CLI 的 /reload-schedules 重载（无需重启）。
 """
@@ -135,6 +141,7 @@ def validate_schedule_save_path(save_path: str) -> None:
               复用 vault_guard.is_writable_vault_path；.. 逃逸先拒）
     - workspace: / 裸相对：拒绝绝对路径、盘符、.. 逃逸
     - 空串拒绝（缺键时默认为 vault:Inbox；想改默认请删键而非写空串）
+    - 目录契约（#218）：末段带文件扩展名且无尾斜杠 → 拒绝（save_path 是输出目录）
     """
     raw = (save_path or "").strip()
     if not raw:
@@ -142,6 +149,11 @@ def validate_schedule_save_path(save_path: str) -> None:
             "save_path 不能为空（缺键时默认为 vault:Inbox；想改默认请删键而非写空串）"
         )
     norm = raw.replace("\\", "/")
+    if not norm.endswith("/") and _FILE_LIKE_RE.search(norm.rsplit("/", 1)[-1]):
+        raise ScheduleConfigError(
+            f"save_path 是输出目录（产物写 <save_path>/<task_id>-<stamp>.md），"
+            f"不接受文件路径 {raw!r}；请改为目录形式（含点目录名须尾斜杠，如 out.v1/）"
+        )
     if norm.startswith("vault:"):
         rel = norm[len("vault:") :].strip("/")
         if ".." in rel.split("/"):
@@ -164,6 +176,9 @@ def validate_schedule_save_path(save_path: str) -> None:
 
 
 _ID_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
+
+# #218：save_path 目录契约——文件形输入检测（末段带文件扩展名且无尾斜杠 = 拒绝）
+_FILE_LIKE_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
 
 def validate_task_data(
@@ -332,10 +347,18 @@ def resolve_save_path(config: Config, save_path: str) -> Path:
                 "请配置知识库或把 save_path 改为 workspace: 路径"
             )
         rel = norm[len("vault:") :].strip("/")
-        return (config.vault_path / rel).resolve()
-    if norm.startswith("workspace:"):
-        return (config.project_root / norm[len("workspace:") :]).resolve()
-    return (config.project_root / norm).resolve()
+        resolved = (config.vault_path / rel).resolve()
+    elif norm.startswith("workspace:"):
+        resolved = (config.project_root / norm[len("workspace:") :]).resolve()
+    else:
+        resolved = (config.project_root / norm).resolve()
+    # #218 目录契约：目标已存在时必须是目录（指向已存在文件 = 配置错误，明确报错）
+    if resolved.is_file():
+        raise ScheduleConfigError(
+            f"save_path 是输出目录（产物写 <save_path>/<task_id>-<stamp>.md），"
+            f"当前指向已存在的文件 {str(resolved)!r}；请改指其所在目录（或父目录）"
+        )
+    return resolved
 
 
 def _proc_lock(task_id: str) -> threading.Lock:
@@ -652,7 +675,10 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
     再 re-raise 让调度器记录。
     """
     save_path = resolve_save_path(config, str(task.get("save_path", "")))
-    save_path.mkdir(parents=True, exist_ok=True)
+    try:
+        save_path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ScheduleConfigError(f"save_path 目录不可创建（{exc}）：{save_path}") from exc
     # #168: tick 产物秒级时间戳（同日多 tick 不再互相覆盖产物；
     # .error.md / .pending.md / inbox 快照 checkpoint_id 继承同一命名）。
     stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
@@ -685,6 +711,26 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
         return
     if gplan is not None and gplan.mode.startswith("skip-"):
         # blocked/paused/终态：本 tick 静默跳过（无 runs 行、无通知）
+        return
+
+    # #217 重复触发治理：已有 pending 记录时后续 tick 合并/跳过（agent 零调用），
+    # 记 skipped 终态行 + on_done 通知，同一待审批项不无限堆积。
+    if sched_autonomy.read_pending_record(sched_dir, task_id) is not None:
+        detail = (
+            f"合并入既有 pending（thread={sched_tid}），"
+            "经 /sched-pending approve|reject|cancel 处置（#217 重复触发治理）"
+        )
+        print(f"[定时任务 {task_id}] {detail}", file=sys.stderr, flush=True)
+        gfin = sched_goals.finish_goal_run(task, gplan)
+        sched_autonomy.append_run(
+            sched_dir,
+            sched_autonomy.make_run_record(
+                task_id, "skipped", autonomy,
+                duration_s=round(time.monotonic() - t0, 3), error=detail,
+                goal_field=(gfin.field if gfin else ""),
+            ),
+        )
+        _notify_on_done(on_done, task, False, detail, "skipped")
         return
 
     # #168: run-continue / 预算收尾轮 prompt 携带上一 tick 产物指针
@@ -743,14 +789,17 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                 or []
             )
             if interrupts:
-                names = [
-                    a.get("name", "?")
-                    for i in interrupts
-                    for a in ((getattr(i, "value", None) or {}).get("action_requests") or [])
-                ]
+                names = _interrupt_names(interrupts)
                 if autonomy in ("proxy", "proxy+review") and state is not None:
                     pending_file = _write_pending_marker(
                         save_path, task_id, stamp, task, names, verdict_rec
+                    )
+                    # #217：结构化 pending 记录（重启可识别 + /sched-pending 处置数据源）；
+                    # save_path 存配置原值（dispose 时经 resolve_save_path 再解析）。
+                    sched_autonomy.write_pending_record(
+                        sched_dir, task_id, sched_tid,
+                        str(task.get("save_path") or "vault:Inbox"), autonomy,
+                        names=",".join(names),
                     )
                     gfin = sched_goals.finish_goal_run(task, gplan)
                     sched_autonomy.append_run(
@@ -969,6 +1018,200 @@ def _cleanup_thread(agent, task_id: str):
     except Exception:
         pass
 
+
+def _interrupt_names(interrupts) -> list[str]:
+    """HITL 中断值里的待审批工具名清单（去重钩子 / pending 记录共用，#217）。"""
+    return [
+        a.get("name", "?")
+        for i in interrupts
+        for a in ((getattr(i, "value", None) or {}).get("action_requests") or [])
+    ]
+
+
+def _find_task(schedules_dir, task_id: str) -> dict | None:
+    """schedules/ 里找 enabled 任务（坏配置 ScheduleConfigError 视为无任务，读宽容）。"""
+    try:
+        tasks = load_schedules(Path(schedules_dir))
+    except ScheduleConfigError:
+        return None
+    for t in tasks:
+        if str(t.get("id") or "") == task_id:
+            return t
+    return None
+
+
+def _safe_get_state(agent, tid: str):
+    """线程 checkpoint 快照（重启识别 pending：线程被清理 / 重启丢失 → None，#217）。"""
+    checkpointer = getattr(agent, "checkpointer", None)
+    if checkpointer is None:
+        return None
+    try:
+        return checkpointer.get_state(commands.thread_config(tid))
+    except Exception:
+        return None
+
+
+def _resume_decision_count(rec: dict, interrupts) -> int:
+    """resume 需的 approve 决策条数：HITL 中断 action_requests 总数；
+    无快照（重启识别路径）回落 pending 记录 names（逗号串计数），再缺 >= 1。"""
+    n = 0
+    for i in interrupts or ():
+        n += len(((getattr(i, "value", None) or {}).get("action_requests")) or [])
+    if n:
+        return n
+    names = str(rec.get("names") or "").strip()
+    if names:
+        return len(names.split(","))
+    return 1
+
+
+def pending_report(config: Config) -> str:
+    """/sched-pending 盘点（#217）：列出全部待审批定时运行（纯磁盘记录，重启可识别）。"""
+    recs = sched_autonomy.list_pending(Path(config.schedules_dir))
+    if not recs:
+        return "无待处置 pending 定时运行。"
+    lines = [f"待审批定时运行 {len(recs)} 条："]
+    for rec in recs:
+        lines.append(
+            f"  - {rec.get('task_id', '?')}: thread={rec.get('thread_id') or '(未记录)'}，"
+            f"autonomy={rec.get('autonomy') or '?'}，"
+            f"待审批工具={rec.get('names') or '(旧记录未记名，按 1 条审批)'}，"
+            f"ts={rec.get('ts') or '?'}"
+        )
+    lines.append(
+        "处置：/sched-pending approve <task_id>（断点恢复）"
+        "或 reject|cancel <task_id>（显式终结，skipped 终态行）"
+    )
+    return "\n".join(lines)
+
+
+def _dispose_terminate(schedules_dir: Path, rec: dict, action: str) -> str:
+    """reject/cancel：pending 项显式终结——skipped 终态行 + 清记录（不碰线程、不重放副作用，#217）。"""
+    task_id = str(rec.get("task_id") or "")
+    autonomy = str(rec.get("autonomy") or "strict")
+    names = str(rec.get("names") or "")
+    verdict_text = "拒绝" if action == "reject" else "取消"
+    detail = f"人工处置 /sched-pending {action}：待审批工具 [{names or '?'}] 未执行，pending 项显式终结"
+    gfin = sched_goals.finish_goal_run(_find_task(schedules_dir, task_id), None)
+    sched_autonomy.append_run(
+        schedules_dir,
+        sched_autonomy.make_run_record(
+            task_id, "skipped", autonomy, error=detail,
+            goal_field=(gfin.field if gfin else ""),
+        ),
+    )
+    sched_autonomy.clear_pending_record(schedules_dir, task_id)
+    return (
+        f"{task_id}：pending 项已{verdict_text}终结（skipped 终态行 + 记录已清），"
+        "待审批工具未执行、无副作用；重跑 = 立即运行或等下轮 cron。"
+    )
+
+
+def _dispose_approve(agent, config: Config, rec: dict, action: str) -> str:
+    """approve：尽力断点恢复（checkpoint 完整 + 中断仍挂 → Command(resume) 续跑，#217）；
+    线程已清理 / 重启无快照 → 诚实提示 + 记录保留（不自动放行）；恢复再 pending → 重写记录。"""
+    task_id = str(rec.get("task_id") or "")
+    autonomy = str(rec.get("autonomy") or "strict")
+    tid = str(rec.get("thread_id") or f"sched-{task_id}")
+    snap = _safe_get_state(agent, tid)
+    interrupts = getattr(snap, "interrupts", None) if snap is not None else None
+    if snap is None or not interrupts:
+        return (
+            f"{task_id}：线程 checkpoint 不可用（线程已清理 / 重启后无快照），"
+            "不自动放行；记录保留，请 /sched-pending cancel "
+            f"{task_id} 后重触发（立即运行或等下轮 cron）。"
+        )
+    from langgraph.types import Command
+
+    decisions_n = _resume_decision_count(rec, interrupts)
+    try:
+        result = agent.invoke(
+            Command(resume={"decisions": [{"type": "approve"} for _ in range(decisions_n)]}),
+            config={
+                **commands.thread_config(tid),
+                "recursion_limit": max(10, int(getattr(config, "execution_max_steps", 200))),
+            },
+        )
+    except Exception as exc:
+        sched_autonomy.append_run(
+            Path(config.schedules_dir),
+            sched_autonomy.make_run_record(
+                task_id, "failed", autonomy, error=f"审批恢复异常: {exc}",
+            ),
+        )
+        return f"{task_id}：审批恢复异常（{exc}），pending 记录保留，可重试或 cancel 后重触发。"
+    new_interrupts = (
+        (result.get("__interrupt__") if isinstance(result, dict) else None)
+        or getattr(result, "interrupts", None)
+        or []
+    )
+    if new_interrupts:
+        names = ",".join(_interrupt_names(new_interrupts))
+        sched_autonomy.write_pending_record(
+            Path(config.schedules_dir), task_id, tid,
+            str(rec.get("save_path") or ""), autonomy, names=names,
+        )
+        sched_autonomy.append_run(
+            Path(config.schedules_dir),
+            sched_autonomy.make_run_record(
+                task_id, "pending", autonomy,
+                error=f"审批恢复后再次 pending（待审批工具: {names}）",
+            ),
+        )
+        return f"{task_id}：恢复后仍有 HITL 中断，再次 pending（待审批工具: {names}），记录已更新。"
+    texts = [m.content for m in (result.get("messages") or []) if getattr(m, "type", "") == "ai"]
+    if not texts:
+        return f"{task_id}：审批通过但本轮无 AI 产物，pending 记录保留（重跑 = 立即运行）。"
+    sched_dir = Path(config.schedules_dir)
+    try:
+        target = resolve_save_path(config, str(rec.get("save_path") or ""))
+        target.mkdir(parents=True, exist_ok=True)
+    except (ScheduleConfigError, OSError) as exc:
+        sched_autonomy.append_run(
+            sched_dir,
+            sched_autonomy.make_run_record(
+                task_id, "failed", autonomy, error=f"审批产物落盘失败: {exc}",
+            ),
+        )
+        return f"{task_id}：审批产物落盘失败（{exc}），pending 记录保留。"
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    art = target / f"{task_id}-{stamp}.md"
+    art.write_text(
+        f"# {task_id} — {stamp}\n\n（来源：/sched-pending approve 断点恢复；"
+        f"原 pending 于 {rec.get('ts') or '?'} 落地）\n\n" + str(texts[-1]),
+        encoding="utf-8",
+    )
+    gfin = sched_goals.finish_goal_run(_find_task(sched_dir, task_id), None)
+    sched_autonomy.append_run(
+        sched_dir,
+        sched_autonomy.make_run_record(
+            task_id, "ok", autonomy, error=str(art),
+            goal_field=(gfin.field if gfin else ""),
+        ),
+    )
+    sched_autonomy.clear_pending_record(sched_dir, task_id)
+    if not sched_goals.should_retain_thread(task_id):
+        _cleanup_thread(agent, task_id)
+    return f"{task_id}：审批恢复成功，产物 {art}，pending 记录已清。"
+
+
+def dispose_pending(agent, config: Config, task_id: str, action: str) -> str:
+    """/sched-pending 处置入口（#217）：approve=断点恢复 / reject|cancel=显式终结 / 空|list=盘点。"""
+    action = (action or "list").strip().lower()
+    sched_dir = Path(config.schedules_dir)
+    if action in ("reject", "cancel"):
+        rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+        if rec is None:
+            return f"{task_id}：无 pending 记录；当前：\n{pending_report(config)}"
+        return _dispose_terminate(sched_dir, rec, action)
+    if action == "approve":
+        rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+        if rec is None:
+            return f"{task_id}：无 pending 记录可 approve；当前：\n{pending_report(config)}"
+        if agent is None:
+            return f"{task_id}：approve 需要运行中的 agent（断点恢复走 checkpointer），pending 记录保留。"
+        return _dispose_approve(agent, config, rec, action)
+    return pending_report(config) + "\n用法：/sched-pending [list|approve|reject|cancel <task_id>]"
 
 def register_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done=None) -> list[str]:
     """读取 schedules/*.json 并为每个 enabled 任务注册/替换 job，返回易读清单。

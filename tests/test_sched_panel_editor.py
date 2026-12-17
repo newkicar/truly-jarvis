@@ -133,11 +133,20 @@ def test_validate_bad_save_path_blocked(sched_home):
         except _sched_mod.ScheduleConfigError:
             pass
     # 工单 10：save_path 放开——vault 可写区外的目录仍拦，workspace: / 裸相对合法
-    for good in ("workspace:x", "out/reports.md"):
+    for good in ("workspace:x", "out/reports/"):
         _sched_mod.validate_task_data(
             {"id": "x", "task": "t", "cron": "0 8 * * *", "save_path": good},
             schedules_dir=sched_home,
         )
+    # #218 目录契约：末段带扩展名且无尾斜杠 = 文件形 → 拒绝 + 目录指引（文件输出另开独立票）
+    try:
+        _sched_mod.validate_task_data(
+            {"id": "x", "task": "t", "cron": "0 8 * * *", "save_path": "out/reports.md"},
+            schedules_dir=sched_home,
+        )
+        raise AssertionError("文件形 save_path（out/reports.md）应被目录契约拒绝")
+    except _sched_mod.ScheduleConfigError:
+        pass
 
 
 def test_validate_bad_autonomy_at_turns_blocked(sched_home):

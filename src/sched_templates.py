@@ -1,6 +1,6 @@
 """定时任务模板（工单 10）：4 个内置模板 + 安装（落 schedules/*.json）。
 
-模板 = 完整任务 JSON（id/task/cron/save_path/enabled/requirements/autonomy）。
+模板 = 完整任务 JSON（id/task/cron/save_path/enabled/requirements/autonomy；save_path = 输出目录，产物 <task_id>-<stamp>.md 写目录下，#218）。
 安装走 scheduler.validate_task_data + atomic_write_task（原子写 + .bak），
 目标文件已存在时绝不覆盖。
 """
