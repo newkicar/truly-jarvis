@@ -16,7 +16,6 @@ VALID = [
     "vault:Inbox/Sub",
     "vault:Reports",
     "workspace:out/",
-    "out/reports.md",
 ]
 
 REJECTED = [
@@ -28,6 +27,8 @@ REJECTED = [
     ("", "不能为空"),
     ("vault:", "可写区"),
     ("workspace:/abs", "绝对"),
+    # #218 目录契约：末段带扩展名且无尾斜杠 = 文件形，拒
+    ("out/reports.md", "输出目录"),
 ]
 
 
@@ -51,8 +52,11 @@ def test_resolve_save_path_matrix(tmp_path):
     assert scheduler.resolve_save_path(cfg, "workspace:out/") == (
         cfg.project_root / "out"
     ).resolve()
-    assert scheduler.resolve_save_path(cfg, "out/reports.md") == (
-        cfg.project_root / "out" / "reports.md"
+    # #218 目录契约：文件形在 validate 层即拒；目录形裸相对仍回落 project_root
+    with pytest.raises(scheduler.ScheduleConfigError):
+        scheduler.resolve_save_path(cfg, "out/reports.md")
+    assert scheduler.resolve_save_path(cfg, "out/reports") == (
+        cfg.project_root / "out" / "reports"
     ).resolve()
     # 显式空串在 resolve 层回落默认 vault:Inbox（校验在 load 层 fail-fast）
     assert scheduler.resolve_save_path(cfg, "") == (
