@@ -79,7 +79,7 @@ _HELP_COMMANDS = """\
   /snapshot       记录当前文件状态到当前 checkpoint（git 快照）
   /snapshots      列出文件快照（git）
   /diff [file]     对比工作区与最近 /snapshot 基线（无参=文件级变更清单，带文件=单文件 diff）
-  /rollback <id>  按 checkpoint 回退项目文件到对应 git 提交（序号 / 短 id；GC 仅保留最近 50 个边界点）
+  /rollback <id>  按 checkpoint 回退项目文件到对应 git 提交（序号 / 短 id / 完整 id；歧义前缀不执行回退；GC 仅保留最近 50 个边界点）
   /reload-schedules  重载 schedules/*.json 定时任务配置（无需重启）
   /schedule <自然语言>  自然语言建定时任务（预览 → /schedule-confirm 保存 / /schedule-cancel 取消）
   /schedule-confirm  确认保存 /schedule 解析出的待确认定时任务
@@ -237,6 +237,84 @@ def resolve_checkpoint_id(agent, thread_id: str, raw: str):
     if len(prefix_matches) == 1:
         return prefix_matches[0]
     return None
+
+
+def _rollback_resolve(
+    agent, thread_id: str, raw: str
+) -> tuple[str | None, str | None]:
+    """#202: /rollback 三分诊断解析，返回 (full_id, err_text)。
+
+    成功 err_text=None；否则可行动诊断（均不执行回退）：序号越界 → GC 指引；
+    live 前缀歧义 → 未执行 + 更长前缀；live 无命中 → 对照映射表（GC 后记录
+    仍可用 / 映射表歧义 / 全无）。
+    """
+    raw = raw.strip()
+    if not raw:
+        return None, (
+            "用法: /rollback <checkpoint 短 id / 序号 / 完整 id>"
+            "（裸命令不执行回退；/snapshots 查文件快照清单）"
+        )
+    if raw.isdigit():
+        checkpoints = boundary_checkpoints(agent, thread_id)
+        idx = int(raw)
+        if 1 <= idx <= len(checkpoints):
+            return (
+                checkpoints[idx - 1].config.get("configurable", {}).get("checkpoint_id"),
+                None,
+            )
+        return None, (
+            f"无效序号 {raw}：当前会话有 {len(checkpoints)} 个边界点"
+            f"（GC 策略仅保留最近 {checkpoint_keep()} 个）。该点可能已被 GC 清理；"
+            "/snapshots 查看是否仍留有文件快照记录"
+        )
+    exact, prefix_matches = _live_checkpoint_matches(agent, thread_id, raw)
+    if exact is not None:
+        return exact, None
+    if len(prefix_matches) == 1:
+        return prefix_matches[0], None
+    if len(prefix_matches) > 1:
+        return None, (
+            f"歧义: 前缀 '{raw}' 匹配 {len(prefix_matches)} 个 live checkpoint，未执行回退。"
+            "请用更长前缀或完整 id（/history 查序号清单）"
+        )
+    return _rollback_mapping_match(raw)
+
+
+def _live_checkpoint_matches(agent, thread_id: str, raw: str) -> tuple[str | None, list[str]]:
+    """#202: 扫描 live 会话历史：(精确命中 id, 前缀命中列表)。"""
+    exact: str | None = None
+    prefix_matches: list[str] = []
+    for s in agent.get_state_history(config=thread_config(thread_id)):
+        cid = s.config.get("configurable", {}).get("checkpoint_id")
+        if not cid:
+            continue
+        if cid == raw:
+            exact = cid
+        elif cid.startswith(raw):
+            prefix_matches.append(cid)
+    return exact, prefix_matches
+
+
+def _rollback_mapping_match(raw: str) -> tuple[str | None, str | None]:
+    """#202: live 历史无命中时对照文件快照映射表（GC 清理后记录仍可用）。"""
+    status, commit = time_travel.snapshot_checkpoint_match(project_root(), raw)
+    if status in ("exact", "unique") and commit is not None:
+        return None, (
+            f"checkpoint {raw} 已不在会话历史（GC 清理；策略仅保留最近 "
+            f"{checkpoint_keep()} 个边界点），未执行回退。"
+            f"文件快照记录仍在: commit {commit[:10]}（/snapshots 可查）。"
+            f"如需手动恢复项目文件: git reset --hard {commit[:10]}"
+            "（会话层不可用，checkpoint 已清理）"
+        )
+    if status == "ambiguous":
+        return None, (
+            f"歧义: 前缀 '{raw}' 匹配多条文件快照记录，未执行回退。"
+            "请用更长前缀或完整 id（/snapshots 查记录清单）"
+        )
+    return None, (
+        f"未找到 checkpoint {raw}：会话历史与文件快照记录均无匹配。"
+        "/history 查边界点序号清单，/snapshots 查文件快照"
+    )
 
 
 def last_human_text(values) -> str:
@@ -1817,6 +1895,30 @@ def _rollback_git_failure_text(
     return "\n".join(lines)
 
 
+def _tracked_runtime_text(
+    exc: "time_travel.TrackedRuntimeFilesError", tail: str = ""
+) -> str:
+    """#216: git 已跟踪 JARVIS 运行时产物 → 诊断 + 手动处置指引。
+
+    不自动删文件、不重写 git 历史；给出手动 git rm --cached 迁移步骤。
+    """
+    shown = ", ".join(exc.files[:5])
+    more = f"（共 {len(exc.files)} 个）" if len(exc.files) > 5 else ""
+    example = " ".join(exc.files[:3]) + (" ..." if len(exc.files) > 3 else "")
+    lines = [
+        f"操作中止：git 已跟踪 {len(exc.files)} 个 JARVIS 运行时产物: {shown}{more}",
+        f"继续 {exc.op} 会覆盖活动库（checkpoint/mapping SQLite，Windows 文件锁冲突）；未删文件、未改 git 历史。",
+        "手动处置（停止跟踪但保留文件）:",
+        "  1. 关闭当前 JARVIS 应用（释放 SQLite 文件锁）",
+        f"  2. git rm --cached 上述文件（可批量，如 git rm --cached {example}）",
+        "  3. git commit（新提交，不重写历史）",
+        "  4. 重跑原命令",
+    ]
+    if tail:
+        lines.append(tail)
+    return "\n".join(lines)
+
+
 def snapshot(agent, thread_id: str) -> str:
     state = agent.get_state(thread_config(thread_id))
     cid = state.config.get("configurable", {}).get("checkpoint_id")
@@ -1824,6 +1926,9 @@ def snapshot(agent, thread_id: str) -> str:
         return "快照失败: 无法确定当前 checkpoint"
     try:
         commit = time_travel.snapshot(project_root(), thread_id, cid)
+    except time_travel.TrackedRuntimeFilesError as exc:
+        # #216: 运行时产物已被跟踪 → 诊断 + 手动指引（不自动删/不改历史）
+        return _tracked_runtime_text(exc, tail="确认工作区干净后重跑 /snapshot。")
     except time_travel.GitCommandError as exc:
         return _snapshot_git_failure_text(exc, cid)
     if commit is None:
@@ -1835,12 +1940,16 @@ def list_snapshots() -> str:
     rows = time_travel.list_snapshots(project_root())
     if not rows:
         return "（暂无文件快照）"
+    existing = time_travel.commits_existing(
+        project_root(), [commit for _, _, commit, _ in rows]
+    )
     lines = ["文件快照 (从旧到新):"]
     for i, (cid, tid, commit, ts) in enumerate(rows):
         short_cid = checkpoint_short_id(cid)
-        lines.append(
-            f"  {i}. [{ts}]  commit {commit[:10]}  thread: {tid}  {short_cid}"
-        )
+        line = f"  {i}. [{ts}]  commit {commit[:10]}  thread: {tid}  {short_cid}"
+        if existing is not None and commit not in existing:
+            line += "  ⚠ 该 commit 已不在 git 历史（GC 清理，/rollback 不可用）"
+        lines.append(line)
     lines.append(
         "   → 用短 cid（前 13 位）即可 /rollback，如 /rollback "
         + checkpoint_short_id(rows[-1][0])
@@ -1971,9 +2080,9 @@ def _diff_render_lines(baseline: str, rel_path: str, old_text: str, new_text: st
 
 
 def rollback(agent, thread_id: str, checkpoint_id: str, vault_path: Path | None = None) -> str:
-    full_id = resolve_checkpoint_id(agent, thread_id, checkpoint_id)
-    if not full_id:
-        return f"回退失败: 未找到 checkpoint {checkpoint_id}（可能已被 GC 清理；GC 策略仅保留最近 {checkpoint_keep()} 个边界点）"
+    full_id, err = _rollback_resolve(agent, thread_id, checkpoint_id)
+    if err is not None:
+        return err
 
     lines: list[str] = []
     commit = time_travel.resolve_commit(project_root(), full_id)
@@ -1982,6 +2091,14 @@ def rollback(agent, thread_id: str, checkpoint_id: str, vault_path: Path | None 
     else:
         try:
             time_travel.rollback_commit(project_root(), commit)
+        except time_travel.TrackedRuntimeFilesError as exc:
+            # #216: 运行时产物已被跟踪 → reset --hard 未执行，诊断 + 手动指引
+            return "\n".join(
+                [
+                    _tracked_runtime_text(exc),
+                    "注意：会话层可用 /replay 对齐，但项目文件层本次未回退。",
+                ]
+            )
         except time_travel.GitCommandError as exc:
             # #200: git 失败 → 可行动诊断，并跳过后续 Inbox 还原（避免 split-brain）
             return "\n".join(
@@ -2758,7 +2875,9 @@ def dispatch_command(  # noqa: C901
         if err:
             return err, None, None
         return None, None, full_id
-    if cmd == "/fork" and len(parts) == 2:
+    if cmd == "/fork":
+        if len(parts) != 2:
+            return "用法: /fork <checkpoint_id>（序号 / 短 id / 完整 id；/history 查清单）", None, None
         text, new_thread = fork(agent, thread_id, parts[1])
         return text, new_thread, None
     if cmd == "/undo":
@@ -2773,7 +2892,12 @@ def dispatch_command(  # noqa: C901
         if len(parts) > 2:
             return "用法: /diff [file]", None, None
         return diff_review(parts[1] if len(parts) == 2 else None), None, None
-    if cmd == "/rollback" and len(parts) == 2:
+    if cmd == "/rollback":
+        if len(parts) != 2:
+            return (
+                "用法: /rollback <checkpoint 短 id / 序号 / 完整 id>（裸命令不执行回退；"
+                "/snapshots 查文件快照清单，/history 查会话序号清单）"
+            ), None, None
         vp = vault_path
         if vp is None:
             try:

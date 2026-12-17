@@ -205,6 +205,19 @@ def init_project(
             path.mkdir(parents=True, exist_ok=True)
             created.append(str(path))
 
+    # #216: 幂等补充 .gitignore 运行时排除规则（绝不覆盖用户规则；自定义
+    # memory_dir 由 runtime_ignore_rules 读取 jarvis.json）
+    from src.project_paths import ensure_gitignore
+
+    gi_before = (root / ".gitignore").is_file()
+    added_rules = ensure_gitignore(root)
+    if not gi_before and (root / ".gitignore").is_file():
+        created.append(str(root / ".gitignore"))
+    if added_rules:
+        messages.append(
+            f".gitignore 已补充 JARVIS 运行时排除规则: {', '.join(added_rules)}"
+        )
+
     readme = root / "vault" / "README.md"
     if not readme.is_file():
         readme.write_text(
@@ -337,7 +350,7 @@ def auto_init_project(root: Path | None = None) -> None:
 
     仅在 jarvis.json 不存在时生成，幂等安全。
     """
-    from src.project_paths import ensure_user_home
+    from src.project_paths import ensure_gitignore, ensure_user_home
 
     project_root = (root or Path.cwd()).resolve()
     jarvis_file = project_root / JARVIS_JSON
@@ -349,6 +362,8 @@ def auto_init_project(root: Path | None = None) -> None:
             encoding="utf-8",
         )
         (project_root / ".jarvis" / "skills").mkdir(parents=True, exist_ok=True)
+        # #216: 首建项目即带 .gitignore 运行时排除规则（幂等，绝不覆盖用户规则）
+        ensure_gitignore(project_root)
     ensure_user_home()
 
 

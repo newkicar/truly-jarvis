@@ -163,8 +163,14 @@ def _setup_rollback(monkeypatch, root, trigger_stderr):
     commit = time_travel.snapshot(root, "t1", "c-d00d")
     assert commit
     monkeypatch.setattr(subprocess, "run", _FakeGit(("reset", "--hard"), trigger_stderr))
+    # #202 起 rollback 走 _rollback_resolve（序号 → boundary_checkpoints）；
+    # patch 数字序号解析 seam，保留 c-d00d → commit 映射（由上面 snapshot 建立）。
     monkeypatch.setattr(
-        commands, "resolve_checkpoint_id", lambda agent, thread_id, raw: "c-d00d"
+        commands,
+        "boundary_checkpoints",
+        lambda agent, thread_id: [
+            SimpleNamespace(config={"configurable": {"checkpoint_id": "c-d00d"}})
+        ],
     )
     monkeypatch.setattr(commands, "project_root", lambda: root)
 
