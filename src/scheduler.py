@@ -818,9 +818,9 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                             sched_dir,
                             sched_autonomy.make_review_record(task_id, verdict_rec),
                         )
-                    # #168: pending 路径同门控（gfin 已先行结算；goal 非终态 → 保留线程）。
-                    if gplan is None or not sched_goals.should_retain_thread(task_id):
-                        _cleanup_thread(agent, task_id)
+                    # #217: pending = 可恢复暂停，全任务保留 checkpoint（approve 断点恢复依赖它）；
+                    # 线程生命周期清理只在 dispose 路径（approve 成功 / reject / cancel 终态，
+                    # #168 goal 门控不变）。
                     _notify_on_done(on_done, task, False, str(pending_file), "pending")
                     return
                 raise HitlInterruptError(
@@ -1085,8 +1085,8 @@ def pending_report(config: Config) -> str:
     return "\n".join(lines)
 
 
-def _dispose_terminate(schedules_dir: Path, rec: dict, action: str) -> str:
-    """reject/cancel：pending 项显式终结——skipped 终态行 + 清记录（不碰线程、不重放副作用，#217）。"""
+def _dispose_terminate(schedules_dir: Path, rec: dict, action: str, agent=None) -> str:
+    """reject/cancel：pending 项显式终结——skipped 终态行 + 清记录 + 终态线程清理（#217，不重放副作用）。"""
     task_id = str(rec.get("task_id") or "")
     autonomy = str(rec.get("autonomy") or "strict")
     names = str(rec.get("names") or "")
@@ -1101,8 +1101,13 @@ def _dispose_terminate(schedules_dir: Path, rec: dict, action: str) -> str:
         ),
     )
     sched_autonomy.clear_pending_record(schedules_dir, task_id)
+    # #217: 终态后线程清理同门控（#168 goal 非终态 → 保留；agent 缺省 None 时 _cleanup_thread 静默跳过）。
+    thread_note = ""
+    if not sched_goals.should_retain_thread(task_id):
+        _cleanup_thread(agent, task_id)
+        thread_note = " + 线程已清"
     return (
-        f"{task_id}：pending 项已{verdict_text}终结（skipped 终态行 + 记录已清），"
+        f"{task_id}：pending 项已{verdict_text}终结（skipped 终态行 + 记录已清{thread_note}），"
         "待审批工具未执行、无副作用；重跑 = 立即运行或等下轮 cron。"
     )
 
@@ -1203,7 +1208,7 @@ def dispose_pending(agent, config: Config, task_id: str, action: str) -> str:
         rec = sched_autonomy.read_pending_record(sched_dir, task_id)
         if rec is None:
             return f"{task_id}：无 pending 记录；当前：\n{pending_report(config)}"
-        return _dispose_terminate(sched_dir, rec, action)
+        return _dispose_terminate(sched_dir, rec, action, agent)
     if action == "approve":
         rec = sched_autonomy.read_pending_record(sched_dir, task_id)
         if rec is None:

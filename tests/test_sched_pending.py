@@ -49,17 +49,18 @@ def _cleanup_bases():
 
 
 class FakeCheckpointer:
-    """get_state 返回测试注入的快照（模拟 checkpoint 完整 / 重启无快照两态）。"""
+    """线程键控内存 checkpoint：delete_thread 真实删除对应 state（#217，防删后假阳性读取）。"""
 
-    def __init__(self, state=None) -> None:
-        self.state = state
+    def __init__(self, states: dict | None = None) -> None:
+        self.states: dict[str, object] = dict(states or {})
         self.deleted: list[str] = []
 
     def delete_thread(self, thread_id: str) -> None:
         self.deleted.append(thread_id)
+        self.states.pop(thread_id, None)
 
     def get_state(self, cfg):  # noqa: ANN001
-        return self.state
+        return self.states.get((cfg or {}).get("configurable", {}).get("thread_id"))
 
 
 class FakeAgent:
@@ -233,7 +234,8 @@ def test_proxy_interrupt_writes_pending_record_and_run_row():
     base = _new_base()
     cfg = make_fake_config(base)
     task = _task()  # 缺省 proxy
-    agent = FakeAgent([_interrupt_result()], checkpointer=FakeCheckpointer(), permission_state={})
+    cp = FakeCheckpointer({"sched-t1": _snap(("execute",))})
+    agent = FakeAgent([_interrupt_result()], checkpointer=cp, permission_state={})
     calls: list = []
     scheduler._run_task(agent, cfg, task, on_done=lambda *a: calls.append(a))
     assert len(agent.calls) == 1
@@ -247,6 +249,8 @@ def test_proxy_interrupt_writes_pending_record_and_run_row():
     assert rec is not None and rec["thread_id"] == "sched-t1" and rec["names"] == "execute"
     rows = sched_autonomy.read_runs(cfg.schedules_dir, "t1")
     assert [r["status"] for r in rows] == ["pending"]
+    # #217：pending = 可恢复暂停，中断不再清线程（approve 断点恢复依赖 checkpoint）
+    assert cp.deleted == [] and cp.states.get("sched-t1") is not None
 
 
 def test_proxy_review_interrupt_writes_review_row():
@@ -328,13 +332,15 @@ def test_run_task_now_dedups_pending():
 # =================== 五、处置入口（dispose_pending） ====================
 
 
-def test_dispose_reject_and_cancel_terminate():
-    """reject/cancel：skipped 终态行 + 记录清除；不调 agent、不碰线程、无副作用。"""
+def test_dispose_reject_and_cancel_terminate(monkeypatch):
+    """reject/cancel：skipped 终态行 + 记录清除 + 终态线程清理（#217）；不调 agent 重放。"""
     base = _new_base()
     cfg = make_fake_config(base)
     sdir = cfg.schedules_dir
-    cp = FakeCheckpointer()
+    cp = FakeCheckpointer({"sched-t1": _snap(("execute",))})
     agent = FakeAgent([], checkpointer=cp)
+    monkeypatch.setattr(scheduler.sched_goals, "should_retain_thread",
+                       lambda task_id, goals_path=None: False)
     sched_autonomy.write_pending_record(sdir, "t1", "sched-t1", "vault:Inbox/", "proxy",
                                        names="execute")
     msg = scheduler.dispose_pending(agent, cfg, "t1", "reject")
@@ -342,13 +348,16 @@ def test_dispose_reject_and_cancel_terminate():
     assert sched_autonomy.read_pending_record(sdir, "t1") is None
     rows = sched_autonomy.read_runs(sdir, "t1")
     assert [r["status"] for r in rows] == ["skipped"] and "reject" in rows[0]["error"]
-    assert agent.calls == [] and cp.deleted == []  # 拒绝后不继续、不重放
+    assert agent.calls == []  # 拒绝后不继续、不重放
+    assert cp.deleted == ["sched-t1"]  # #217：终态清理线程（retain 门控 → 清）
     # cancel 同族（显式取消语义）
     sched_autonomy.write_pending_record(sdir, "t1", "sched-t1", "vault:Inbox/", "proxy")
+    cp.states["sched-t1"] = _snap(("execute",))
     msg = scheduler.dispose_pending(agent, cfg, "t1", "cancel")
     assert "取消终结" in msg
     assert sched_autonomy.read_pending_record(sdir, "t1") is None
     assert [r["status"] for r in sched_autonomy.read_runs(sdir, "t1")] == ["skipped", "skipped"]
+    assert cp.deleted == ["sched-t1", "sched-t1"]  # 两次终态各清一次
     # 无记录处置 → 明确反馈（含当前盘点）
     msg = scheduler.dispose_pending(agent, cfg, "t9", "reject")
     assert "无 pending 记录" in msg
@@ -361,7 +370,7 @@ def test_dispose_approve_no_snapshot_keeps_record():
     sdir = cfg.schedules_dir
     sched_autonomy.write_pending_record(sdir, "t1", "sched-t1", "vault:Inbox/", "proxy",
                                        names="execute")
-    agent = FakeAgent([], checkpointer=FakeCheckpointer(state=None), permission_state={})
+    agent = FakeAgent([], checkpointer=FakeCheckpointer(), permission_state={})
     msg = scheduler.dispose_pending(agent, cfg, "t1", "approve")
     assert "不自动放行" in msg and "记录保留" in msg
     assert agent.calls == []  # 无快照不 resume（审批 floor 完整）
@@ -375,7 +384,7 @@ def test_dispose_approve_resumes_and_writes_artifact(monkeypatch):
     sdir = cfg.schedules_dir
     sched_autonomy.write_pending_record(sdir, "t1", "sched-t1", "vault:Inbox/", "proxy",
                                        names="execute")
-    cp = FakeCheckpointer(state=_snap(("execute",)))
+    cp = FakeCheckpointer({"sched-t1": _snap(("execute",))})
     agent = FakeAgent([_ai_result()], checkpointer=cp, permission_state={})
     monkeypatch.setattr(scheduler.sched_goals, "should_retain_thread",
                        lambda task_id, goals_path=None: False)
@@ -400,7 +409,7 @@ def test_dispose_approve_still_pending_rewrites_record():
     sdir = cfg.schedules_dir
     sched_autonomy.write_pending_record(sdir, "t1", "sched-t1", "vault:Inbox/", "proxy",
                                        names="execute")
-    cp = FakeCheckpointer(state=_snap(("execute",)))
+    cp = FakeCheckpointer({"sched-t1": _snap(("execute",))})
     agent = FakeAgent([_interrupt_result(("write_file",))], checkpointer=cp, permission_state={})
     msg = scheduler.dispose_pending(agent, cfg, "t1", "approve")
     assert "再次 pending" in msg and "write_file" in msg
@@ -408,6 +417,40 @@ def test_dispose_approve_still_pending_rewrites_record():
     assert rec is not None and rec["names"] == "write_file"
     rows = sched_autonomy.read_runs(sdir, "t1")
     assert rows[-1]["status"] == "pending"
+
+
+def test_pending_approve_full_lifecycle(monkeypatch):
+    """#217 全生命周期：中断 pending 保留线程 → approve 断点恢复 → 终态清理。
+
+    ① _run_task 中断 → pending：记录落盘、线程保留（旧代码此步清线程 → RED 回归钉）；
+    ② dispose approve：resume 决策 = 快照中断数、产物落 Inbox、pending 清除、线程终态清理。
+    """
+    base = _new_base()
+    cfg = make_fake_config(base)
+    sdir = cfg.schedules_dir
+    task = _task()
+    cp = FakeCheckpointer({"sched-t1": _snap(("execute",))})
+    agent = FakeAgent([_interrupt_result(), _ai_result()], checkpointer=cp, permission_state={})
+    calls: list = []
+    # ① 中断 → pending：线程保留（清理只在 dispose 终态路径）
+    scheduler._run_task(agent, cfg, task, on_done=lambda *a: calls.append(a))
+    assert calls[0][3] == "pending"
+    assert sched_autonomy.read_pending_record(sdir, "t1") is not None
+    assert cp.deleted == [] and cp.states.get("sched-t1") is not None
+    # ② approve 断点恢复（retain 门控 → 终态清理）
+    monkeypatch.setattr(scheduler.sched_goals, "should_retain_thread",
+                       lambda task_id, goals_path=None: False)
+    msg = scheduler.dispose_pending(agent, cfg, "t1", "approve")
+    assert "审批恢复成功" in msg
+    assert len(agent.calls) == 2
+    assert agent.calls[1].resume["decisions"] == [{"type": "approve"}]
+    assert sched_autonomy.read_pending_record(sdir, "t1") is None
+    # 产物 = t1-<stamp>.md（§① 的 .pending.md 标记不算产物）
+    arts = [a for a in (cfg.vault_path / "Inbox").glob("t1-*.md") if not a.name.endswith(".pending.md")]
+    assert len(arts) == 1 and "产物正文" in arts[0].read_text(encoding="utf-8")
+    rows = sched_autonomy.read_runs(sdir, "t1")
+    assert [r["status"] for r in rows] == ["pending", "ok"]
+    assert cp.deleted == ["sched-t1"]  # approve 成功 = 终态，线程清理
 
 
 # =================== 六、命令面（/sched-pending） ====================
