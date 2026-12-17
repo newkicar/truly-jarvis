@@ -113,6 +113,7 @@ jarvis -n
 | `/snapshots` | 列出文件快照 |
 | `/rollback <id>` | 回退项目文件 + 还原该会话写过的 Inbox |
 | `/reload-schedules` | 热重载 `schedules/*.json` |
+| `/sched-pending [list|approve|reject|cancel <task_id>]` | 处置待审批定时运行（无参列 pending；approve=断点恢复，reject/cancel=显式终结） |
 | `/profiles [id] [--validate]` | 列出三层全部身份 / 严格校验单个身份 |
 
 ---

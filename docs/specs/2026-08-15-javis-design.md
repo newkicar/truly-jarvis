@@ -196,7 +196,7 @@ schedules/<任务>.json 配置（时间/任务/保存路径/要求）
 → 结果按 save_path 写文件（vault:Inbox/ 等）
 ```
 要点：定时任务与指定检索**共用同一检索管道**，调度器只负责「何时触发 + 写哪」。
-任务配置**外置为独立 JSON**（每任务一文件，增删 = 加删文件），字段：`id/enabled/cron/task/save_path/requirements`。save_path 前缀约定 `vault:`（相对 vault）、`workspace:`（相对项目）。仅进程内调度，随 CLI 启动。
+任务配置**外置为独立 JSON**（每任务一文件，增删 = 加删文件），字段：`id/enabled/cron/task/save_path/requirements`。save_path 前缀约定 `vault:`（相对 vault）、`workspace:`（相对项目）。仅进程内调度，随 CLI 启动。save_path 恒为输出目录（#218）：产物 = <save_path>/<task_id>-<stamp>.md，pending 标记 <task_id>-<stamp>.pending.md 同目录；文件形输入（末段带扩展名且无尾斜杠）校验即拒并提示目录形式，指向已存在文件报 ScheduleConfigError。
 改 `schedules/*.json` 后可用 CLI `/reload-schedules` 重载（无需重启）；任务失败会写 `.error.md` 标记并打印 traceback（绝不静默）。
 
 ---
@@ -286,7 +286,7 @@ const r = await task({
 - 回放：`invoke(None, prior.config)` 重跑该点之后
 - 分叉：`update_state(prior.config, values, as_node=...)` 开新分支，**原历史保留**
 - 子代理：Python 侧 `CompiledSubAgent` 只有 `name/description/runnable`，无 `checkpointer` 参数；子代理内部 time travel **不保证**，一期按「子代理算单个 checkpoint」实现
-- CLI 命令：`/sessions`、`/history`、`/replay <id>`、`/fork <id>`、`/snapshot`、`/snapshots`、`/rollback <id>`、`/reload-schedules`
+- CLI 命令：`/sessions`、`/history`、`/replay <id>`、`/fork <id>`、`/snapshot`、`/snapshots`、`/rollback <id>`、`/reload-schedules`、`/sched-pending`
 - **`/history` 只显示「边界点」**：`metadata.source in (input, fork, update)`，过滤掉中间 loop 超步骤（工具调用/子代理，会刷出 90+ 条噪音）。顺序从旧到新，每行带用户消息摘要（前 50 字）+ **短 id（前 13 位）**。
 - **短 id 前缀匹配**：`/replay <id>`、`/fork <id>` 接受完整 id 或短 id（`/history` 显示的），按前缀唯一匹配；歧义返回失败。
 - **`/fork` 后切换会话**：分叉成功返回新 thread_id，CLI 交互循环自动切到新会话（原 bug：fork 后仍写回旧线程）。

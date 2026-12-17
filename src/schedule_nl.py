@@ -27,7 +27,7 @@ _SYSTEM_PROMPT = """你是定时任务系统的调度助手。把用户的自然
 - task: 必填，一句话任务描述
 - cron: 必填，5 段 cron 表达式（分 时 日 月 周）；用户未给时间时给合理默认
 - requirements: 执行要求（字符串，可为空串）
-- save_path: 可选，输出保存路径；缺省 "vault:Inbox"（也可 "workspace:<相对路径>"）
+- save_path: 可选，输出目录（产物写 <save_path>/<task_id>-<stamp>.md；文件形路径拒绝，目录即目录）；缺省 "vault:Inbox"（也可 "workspace:<相对路径>"）
 - enabled: 可选，布尔，缺省 true
 - autonomy: 可选，执行自主性，strict / proxy / proxy+review 之一，缺省 "strict"
 
@@ -80,7 +80,9 @@ def preview_text(data: dict) -> str:
     lines = [json.dumps(data, ensure_ascii=False, indent=2)]
     cron = str(data.get("cron", ""))
     lines.append(f"- 执行时间: {cron}（{describe_cron(cron)}）")
-    lines.append(f"- 保存路径: {data.get('save_path', 'vault:Inbox')}")
+    lines.append(
+        f"- 保存路径: {data.get('save_path', 'vault:Inbox')}（输出目录，产物写 <task_id>-<stamp>.md）"
+    )
     lines.append(f"- 启用状态: {'启用' if data.get('enabled', True) else '停用'}")
     if data.get("requirements"):
         lines.append(f"- 要求: {data['requirements']}")

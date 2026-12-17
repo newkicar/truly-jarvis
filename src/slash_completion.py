@@ -36,6 +36,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/schedule", "/schedule <自然语言>", "自然语言建定时任务（预览 → /schedule-confirm 保存）"),
     SlashCommand("/schedule-confirm", "/schedule-confirm", "确认保存 /schedule 解析出的待确认定时任务"),
     SlashCommand("/schedule-cancel", "/schedule-cancel", "取消 /schedule 解析出的待确认定时任务"),
+    SlashCommand("/sched-pending", "/sched-pending [list|approve|reject|cancel <task_id>]", "处置待审批定时运行（无参=列 pending；approve=断点恢复，reject/cancel=显式终结）"),
     SlashCommand("/templates", "/templates [名称]", "列出/安装内置定时任务模板"),
     SlashCommand("/use", "/use <skill> [说明]", "手动注入指定 skill（名称模糊补全）"),
     SlashCommand("/yolo", "/yolo on | off", "YOLO 模式开关（仅当前会话）"),

@@ -84,6 +84,7 @@ _HELP_COMMANDS = """\
   /schedule <自然语言>  自然语言建定时任务（预览 → /schedule-confirm 保存 / /schedule-cancel 取消）
   /schedule-confirm  确认保存 /schedule 解析出的待确认定时任务
   /schedule-cancel   取消 /schedule 解析出的待确认定时任务
+  /sched-pending [list|approve|reject|cancel <task_id>]  处置待审批定时运行（无参=列 pending；approve=断点恢复，reject/cancel=显式终结）
   /templates [名称]  列出/安装内置定时任务模板到 schedules/（热重载生效）
   /init        生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）
   /profiles [id] [--validate]  诊断 Agent Profile（列/校验/记忆/skill/权限）
@@ -2964,6 +2965,19 @@ def dispatch_command(  # noqa: C901
         if pending is None:
             return "没有待取消的待确认任务", None, None
         return f"已取消待确认任务（{pending.get('id')}），未保存任何文件", None, None
+    if cmd == "/sched-pending":
+        # #217：待审批定时运行处置入口（pending 记录在磁盘，重启可识别）
+        from src import scheduler
+        from src.config import load_config
+
+        cfg = load_config()
+        action = parts[1].lower() if len(parts) > 1 and parts[1] not in ("list",) else ""
+        if len(parts) > 2 and action in ("approve", "reject", "cancel"):
+            return scheduler.dispose_pending(agent, cfg, parts[2], action), None, None
+        text = scheduler.pending_report(cfg)
+        if not action:
+            text += "\n用法：/sched-pending approve|reject|cancel <task_id>"
+        return text, None, None
     if cmd == "/templates":
         from src import sched_templates, scheduler
         from src.config import load_config

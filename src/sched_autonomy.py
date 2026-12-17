@@ -22,8 +22,8 @@ runs.jsonl 每执行一行，固定 12 键 schema（键序 = 契约）：
 ts, task_id, status, autonomy, verdict, reasoning, confidence,
 risk_class, outcome, duration_s, error, goal（工单 07 起尾键：目标循环
 任务的 runs 行携带 goal 字段单行文本，非目标任务 = ""）。
-status ∈ ok|failed|pending|goal-budget（goal-budget = 目标回合预算终态
-过渡行：不跑 agent，仅落 budget_limited 终态 + on_done 通知）。
+status ∈ ok|failed|pending|skipped|goal-budget（skipped = 人工处置/触发跳过终态行，#217；
+goal-budget = 目标回合预算终态过渡行：不跑 agent，仅落 budget_limited 终态 + on_done 通知）。
 AI 字段（verdict/reasoning/confidence/risk_class/outcome）来自流水线裁决
 记录（proxy_reviewer.latest_thread_record），strict 档 / 无 N 档 execute
 时为 ""。
@@ -53,7 +53,7 @@ RUN_KEYS: tuple[str, ...] = (
     "goal",
 )
 # status 取值域（文档用；写入不校验，读回可按此过滤）。
-RUN_STATUSES: tuple[str, ...] = ("ok", "failed", "pending", "goal-budget")
+RUN_STATUSES: tuple[str, ...] = ("ok", "failed", "pending", "skipped", "goal-budget")
 
 # reviews.jsonl（proxy+review 档）固定 8 键（AI 5 字段 + ts/task_id/cmd；键序 = 契约）。
 REVIEW_KEYS: tuple[str, ...] = (
@@ -373,7 +373,7 @@ def make_run_record(
 ) -> dict:
     """组装一条完整 runs.jsonl 行（12 键固定 schema，ts = 当前 UTC ISO）。
 
-    status 约定取值 RUN_STATUSES（ok/failed/pending/goal-budget）；AI 字段来自
+    status 约定取值 RUN_STATUSES（ok/failed/pending/skipped/goal-budget）；AI 字段来自
     verdict_rec（latest_thread_record），缺则全 ""；goal 尾键 = 目标循环
     单行文本（sched_goals.goal_field_text），非目标任务 ""。调用方再经 append_run 落盘。
     """
@@ -400,7 +400,82 @@ def make_review_record(task_id: str, verdict_rec: dict | None) -> dict:
     }
 
 
+# ---------- {task_id}.pending（#217：pending 审批记录，重启可识别待处置运行） ----------
+#
+# 需审批（strict/proxy 地板 HITL）落地 pending 时，除 .pending.md 标记外再写一份
+# 结构化记录 <schedules_dir>/<task_id>.pending：处置入口（/sched-pending）与重启
+# 扫描的数据源。键序 = PENDING_KEYS（契约）。.pending 扩展名刻意避开
+# load_schedules 的 *.json glob 与 .example. 过滤；读宽容 + 写 best-effort。
+
+PENDING_KEYS: tuple[str, ...] = ("task_id", "thread_id", "save_path", "autonomy", "names", "ts")
+
+
+def _pending_path(schedules_dir: Path, task_id: str) -> Path:
+    return Path(schedules_dir) / f"{task_id}.pending"
+
+
+def write_pending_record(
+    schedules_dir: Path,
+    task_id: str,
+    thread_id: str,
+    save_path: str,
+    autonomy: str,
+    names: str = "",
+    ts: str = "",
+) -> None:
+    """写 pending 审批记录（best-effort，异常静默——审计不炸调度器）。
+
+    目录缺失补建；JSON 键序 = PENDING_KEYS。names = 本轮待审批工具名逗号串
+    （= resume 时决策条数，#217），旧记录缺键读端回落 1。ts 缺省自动填当前
+    UTC ISO（_now）。approve / reject / cancel 成功后由调用方 clear_pending_record；
+    「仍 pending」时调用方重写（ts/names 更新）。
+    """
+    ts = ts or _now()
+    record = {
+        k: str(v or "")
+        for k, v in zip(PENDING_KEYS, (task_id, thread_id, save_path, autonomy, names, ts))
+    }
+    try:
+        path = _pending_path(Path(schedules_dir), str(task_id))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def read_pending_record(schedules_dir: Path, task_id: str) -> dict | None:
+    """读回 pending 记录（读宽容：缺文件/坏 JSON/非 dict → None）。"""
+    path = _pending_path(Path(schedules_dir), str(task_id))
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def list_pending(schedules_dir: Path) -> list[dict]:
+    """列出全部 pending 记录（task_id 升序）；坏文件跳过（读宽容）。"""
+    sched = Path(schedules_dir)
+    out: list[dict] = []
+    for path in sorted(sched.glob("*.pending")):
+        rec = read_pending_record(sched, path.stem)
+        if rec is not None:
+            out.append(rec)
+    return out
+
+
+def clear_pending_record(schedules_dir: Path, task_id: str) -> None:
+    """清除 pending 记录（best-effort，OSError 静默）。"""
+    try:
+        _pending_path(Path(schedules_dir), str(task_id)).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 __all__ = [
+    "PENDING_KEYS",
     "RUN_KEYS",
     "RUN_STATUSES",
     "REVIEW_KEYS",
@@ -412,14 +487,18 @@ __all__ = [
     "make_run_record",
     "append_review",
     "append_run",
+    "clear_pending_record",
     "downgraded_task_ids",
     "effective_autonomy",
     "is_downgraded",
+    "list_pending",
     "prepare_proxy_state",
     "record_downgrade",
     "record_restore",
+    "read_pending_record",
     "read_reviews",
     "read_runs",
     "restore_task",
     "task_run_history",
+    "write_pending_record",
 ]
