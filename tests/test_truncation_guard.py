@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import os
 import shutil
+import time
 import uuid
 from pathlib import Path
 
@@ -609,3 +610,212 @@ def test_g3_researcher_guard_after_noprogress():
     assert guard_idx and no_idx
     # 截断/护栏类放熔断器（NoProgress/DoomLoop）之后 = 更内层 = 最终工具执行边界
     assert guard_idx[0] > no_idx[0]
+# ---------------------------------------------------------------------------
+# H 组（#193 复核 2026-12-17）：抗挪位/抗追加绕过 + 用户显式确认机制
+# 根因：旧 _is_truncated_placeholder 严格 endswith(marker) → 末尾追加 1 个
+# 换行/空格/标点即绕过；_ERROR_TEMPLATE 还教模型「追加任意字符即确认」。
+# ---------------------------------------------------------------------------
+
+
+def test_h1_trailing_single_char_still_blocked():
+    """marker 后追加 空格/换行/标点/注释/任意 1 字符，仍判疑似截断并拒绝（红测：现状放行）。"""
+    from src.truncation_guard import _is_truncated_placeholder
+
+    for suffix in ("\n", " ", "。", " # note", "x"):
+        v = PLACEHOLDER + suffix
+        assert _is_truncated_placeholder(v) is not None, f"suffix={suffix!r} 未被识别"
+    guard = TruncationGuardMiddleware()
+    for suffix in ("\n", " ", "。", " # note"):
+        called = []
+        out = guard.wrap_tool_call(
+            _req("write_file", {"file_path": "r.txt", "content": PLACEHOLDER + suffix}),
+            _passthrough_handler(called),
+        )
+        assert out.status == "error", f"suffix={suffix!r} 被放行"
+        assert "truncation-guard" in out.content
+        assert called == []
+
+
+def test_h1b_marker_variant_with_leading_space_blocked():
+    """带前导空格变体 / 尾部挪位 1 字符 的占位形态仍被识别；长前缀不误伤。"""
+    from src.truncation_guard import _is_truncated_placeholder
+
+    cases = [
+        LONG_CONTENT[:20] + " " + UPSTREAM_MARKER + "\n",  # 变体 + 尾部换行
+        LONG_CONTENT[:19] + " " + UPSTREAM_MARKER2 + "。",  # marker2 变体 + 标点
+        PLACEHOLDER + " # note",  # 注释尾随
+        PLACEHOLDER,  # 原始 endswith 形态（回归）
+    ]
+    for v in cases:
+        assert _is_truncated_placeholder(v) is not None, v[:60]
+    guard = TruncationGuardMiddleware()
+    called = []
+    out = guard.wrap_tool_call(
+        _req("write_file", {"file_path": "r.txt", "content": "B" * 30 + UPSTREAM_MARKER}),
+        _passthrough_handler(called),
+    )
+    assert out.content == "ok"  # 长前缀 30 > 24 仍不误伤
+    assert len(called) == 1
+
+
+def test_h1c_edit_field_trailing_char_blocked():
+    """edit_file old_string/new_string 各字段尾部追加 1 字符同样拒绝，文案指明字段。"""
+    guard = TruncationGuardMiddleware()
+    for field in ("old_string", "new_string"):
+        called = []
+        args = {"file_path": "r.txt", "old_string": "x", "new_string": "y"}
+        args[field] = PLACEHOLDER + "\n"
+        out = guard.wrap_tool_call(_req("edit_file", args), _passthrough_handler(called))
+        assert out.status == "error", field
+        assert field in out.content
+        assert called == []
+
+
+def test_h2_rejection_no_disk_side_effects_trailing_char():
+    """尾部追加换行被拒后：已有文件长度/SHA 不变、不产生新文件、真 handler 不可达。"""
+    c = _Case()
+    try:
+        backend = _FakeDiskBackend(c.dir)
+        backend.write_file("keep.txt", LONG_CONTENT)
+        before_files = sorted(os.listdir(c.dir))
+        guard = TruncationGuardMiddleware()
+        called = []
+        out = guard.wrap_tool_call(
+            _req("write_file", {"file_path": "keep.txt", "content": PLACEHOLDER + "\n"}),
+            _write_handler(backend, called),
+        )
+        assert out.status == "error"
+        assert called == []
+        raw = c.read("keep.txt").encode("utf-8")
+        assert len(raw) == 7168
+        assert hashlib.sha256(raw).hexdigest() == LONG_SHA
+        assert sorted(os.listdir(c.dir)) == before_files
+    finally:
+        c.teardown()
+
+
+def test_h3_user_confirmation_allows_legit_marker_write(monkeypatch):
+    """合法含 marker 内容经用户显式确认（审计记录）后放行；无记录仍拒。"""
+    c = _Case()
+    try:
+        jh = os.path.join(c.dir, "jh")
+        os.makedirs(jh, exist_ok=True)
+        monkeypatch.setenv("JARVIS_HOME", jh)
+        from src import truncation_guard as tg
+
+        backend = _FakeDiskBackend(c.dir)
+        backend.write_file("keep.txt", LONG_CONTENT)
+        legit = LONG_CONTENT[:19] + " " + UPSTREAM_MARKER + "\n"  # 有意含 marker 的夹具
+        guard = TruncationGuardMiddleware()
+        called = []
+        out1 = guard.wrap_tool_call(
+            _req("write_file", {"file_path": "keep.txt", "content": legit}),
+            _write_handler(backend, called),
+        )
+        assert out1.status == "error"  # 无审计记录 → 拒
+        assert called == []
+
+        rec = tg.confirm_truncation_write("keep.txt", legit, jarvis_home=jh)
+        assert rec["actor"] == "user"
+        out2 = guard.wrap_tool_call(
+            _req("write_file", {"file_path": "keep.txt", "content": legit}),
+            _write_handler(backend, called),
+        )
+        assert out2.content.startswith("written ")
+        assert len(called) == 1
+        assert c.read("keep.txt") == legit
+    finally:
+        c.teardown()
+
+
+def test_h3b_confirmation_hash_and_path_strict(monkeypatch):
+    """确认按 (路径 + 内容 SHA256) 精确匹配：确认 A 不释放 B，确认另一路径不命中。"""
+    c = _Case()
+    try:
+        jh = os.path.join(c.dir, "jh")
+        os.makedirs(jh, exist_ok=True)
+        monkeypatch.setenv("JARVIS_HOME", jh)
+        from src import truncation_guard as tg
+
+        guard = TruncationGuardMiddleware()
+        other = PLACEHOLDER + "。"
+        tg.confirm_truncation_write("r.txt", LONG_CONTENT, jarvis_home=jh)
+        called = []
+        out = guard.wrap_tool_call(
+            _req("write_file", {"file_path": "r.txt", "content": other}),
+            _passthrough_handler(called),
+        )
+        assert out.status == "error"  # 确认的是 LONG_CONTENT（无占位形态），不释放 other
+        assert called == []
+        tg.confirm_truncation_write("other.txt", other, jarvis_home=jh)
+        out2 = guard.wrap_tool_call(
+            _req("write_file", {"file_path": "r.txt", "content": other}),
+            _passthrough_handler(called),
+        )
+        assert out2.status == "error"  # 路径不符 → 不命中
+        assert called == []
+    finally:
+        c.teardown()
+
+
+def test_h3c_expired_confirmation_rejected(monkeypatch):
+    """审计记录超 30 分钟 TTL 即失效，仍拒。"""
+    c = _Case()
+    try:
+        jh = os.path.join(c.dir, "jh")
+        os.makedirs(jh, exist_ok=True)
+        monkeypatch.setenv("JARVIS_HOME", jh)
+        from src import truncation_guard as tg
+
+        content = PLACEHOLDER + "\n"
+        tg.confirm_truncation_write(
+            "r.txt", content, jarvis_home=jh, now=time.time() - 31 * 60
+        )
+        guard = TruncationGuardMiddleware()
+        called = []
+        out = guard.wrap_tool_call(
+            _req("write_file", {"file_path": "r.txt", "content": content}),
+            _passthrough_handler(called),
+        )
+        assert out.status == "error"
+        assert called == []
+    finally:
+        c.teardown()
+
+
+def test_h3d_edit_new_string_confirmed_allows(monkeypatch):
+    """edit_file new_string 疑似占位 + 用户确认（同路径同内容）→ 放行。"""
+    c = _Case()
+    try:
+        jh = os.path.join(c.dir, "jh")
+        os.makedirs(jh, exist_ok=True)
+        monkeypatch.setenv("JARVIS_HOME", jh)
+        from src import truncation_guard as tg
+
+        new = PLACEHOLDER + "。"
+        tg.confirm_truncation_write("r.txt", new, jarvis_home=jh)
+        guard = TruncationGuardMiddleware()
+        called = []
+        out = guard.wrap_tool_call(
+            _req("edit_file", {"file_path": "r.txt", "old_string": "x", "new_string": new}),
+            _passthrough_handler(called),
+        )
+        assert out.content == "ok"
+        assert len(called) == 1
+    finally:
+        c.teardown()
+
+
+def test_h4_rejection_message_contract():
+    """拒绝文案契约：删『追加任意字符即确认』；明示追加不构成确认 + 可行动恢复指引。"""
+    guard = TruncationGuardMiddleware()
+    called = []
+    out = guard.wrap_tool_call(
+        _req("write_file", {"file_path": "r.txt", "content": PLACEHOLDER + "\n"}),
+        _passthrough_handler(called),
+    )
+    assert out.status == "error"
+    assert "不构成确认" in out.content
+    assert "即可确认" not in out.content  # 旧措辞（追加任意字符即确认）已删除
+    assert "read_file" in out.content  # 可行动恢复指引保留
+    assert "confirm_truncation_write" in out.content  # 显式确认路径明示
