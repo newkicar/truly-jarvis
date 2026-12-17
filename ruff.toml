@@ -9,6 +9,7 @@ target-version = "py312"   # pyproject.toml: requires-python >= 3.12
 extend-exclude = [
     ".cache",
     ".build",
+    ".scratch",
 ]
 
 [lint]
