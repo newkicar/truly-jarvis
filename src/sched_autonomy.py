@@ -31,6 +31,7 @@ AI 字段（verdict/reasoning/confidence/risk_class/outcome）来自流水线裁
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -405,13 +406,38 @@ def make_review_record(task_id: str, verdict_rec: dict | None) -> dict:
 # 需审批（strict/proxy 地板 HITL）落地 pending 时，除 .pending.md 标记外再写一份
 # 结构化记录 <schedules_dir>/<task_id>.pending：处置入口（/sched-pending）与重启
 # 扫描的数据源。键序 = PENDING_KEYS（契约）。.pending 扩展名刻意避开
-# load_schedules 的 *.json glob 与 .example. 过滤；读宽容 + 写 best-effort。
+# load_schedules 的 *.json glob 与 .example. 过滤。#243：pending 记录是
+# "读宽容 + 写 best-effort" 通则的唯一例外——写走原子持久化 + 失败显式上抛
+# （PendingRecordError）；读 fail-closed（损坏/不可读上抛 PendingRecordCorrupt，
+# 原文件原样保留）；记录缺失仍 → None。
 
 PENDING_KEYS: tuple[str, ...] = ("task_id", "thread_id", "save_path", "autonomy", "names", "ts")
 
 
+class PendingRecordError(RuntimeError):
+    """pending 记录持久化失败（#243）：显式上抛，调用方不得继续宣称 pending 成功。"""
+
+
+class PendingRecordCorrupt(PendingRecordError):
+    """pending 记录文件存在但不可读（#243）：fail-closed，原文件原样保留（不删不移动）。"""
+
+
 def _pending_path(schedules_dir: Path, task_id: str) -> Path:
     return Path(schedules_dir) / f"{task_id}.pending"
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    """目录 fsync best-effort（#243：原子改名后刷目录项；Windows 目录 fsync 不支持时静默）。"""
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except (OSError, ValueError):
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def write_pending_record(
@@ -423,59 +449,91 @@ def write_pending_record(
     names: str = "",
     ts: str = "",
 ) -> None:
-    """写 pending 审批记录（best-effort，异常静默——审计不炸调度器）。
+    """写 pending 审批记录（#243 起原子持久化，失败显式上抛 PendingRecordError）。
 
     目录缺失补建；JSON 键序 = PENDING_KEYS。names = 本轮待审批工具名逗号串
     （= resume 时决策条数，#217），旧记录缺键读端回落 1。ts 缺省自动填当前
     UTC ISO（_now）。approve / reject / cancel 成功后由调用方 clear_pending_record；
     「仍 pending」时调用方重写（ts/names 更新）。
+
+    原子性（#243）：tmp 旁路文件（带 pid 防撞名）写完整 + flush + fsync 后
+    os.replace 原子改名，再 best-effort 刷目录项；任何失败清理旁路并上抛
+    PendingRecordError——不留半写记录，调用方不得继续宣称 pending 成功。
     """
     ts = ts or _now()
     record = {
         k: str(v or "")
         for k, v in zip(PENDING_KEYS, (task_id, thread_id, save_path, autonomy, names, ts))
     }
+    path = _pending_path(Path(schedules_dir), str(task_id))
     try:
-        path = _pending_path(Path(schedules_dir), str(task_id))
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        pass
+    except OSError as exc:
+        raise PendingRecordError(f"pending 记录落盘失败（{task_id}）: {exc}") from exc
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise PendingRecordError(f"pending 记录落盘失败（{task_id}）: {exc}") from exc
+    _fsync_dir_best_effort(path.parent)
 
 
 def read_pending_record(schedules_dir: Path, task_id: str) -> dict | None:
-    """读回 pending 记录（读宽容：缺文件/坏 JSON/非 dict → None）。"""
+    """读回 pending 记录（#243 读端 fail-closed：缺失 → None；损坏/不可读上抛 PendingRecordCorrupt，原文件原样保留）。"""
     path = _pending_path(Path(schedules_dir), str(task_id))
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PendingRecordCorrupt(f"pending 记录不可读（{task_id}）: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise PendingRecordCorrupt(
+            f"pending 记录非法 JSON（{task_id}）: {exc}；原始内容前 120 字节: {raw[:120]!r}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise PendingRecordCorrupt(f"pending 记录非 JSON 对象（{task_id}）: {raw[:120]!r}")
+    return data
 
 
 def list_pending(schedules_dir: Path) -> list[dict]:
-    """列出全部 pending 记录（task_id 升序）；坏文件跳过（读宽容）。"""
+    """列出全部 pending 记录（task_id 升序）；损坏项隔离为 {"task_id", "corrupt": True}（#243，不静默吞掉）。"""
     sched = Path(schedules_dir)
     out: list[dict] = []
     for path in sorted(sched.glob("*.pending")):
-        rec = read_pending_record(sched, path.stem)
+        try:
+            rec = read_pending_record(sched, path.stem)
+        except PendingRecordCorrupt:
+            out.append({"task_id": path.stem, "corrupt": True})
+            continue
         if rec is not None:
             out.append(rec)
     return out
 
 
-def clear_pending_record(schedules_dir: Path, task_id: str) -> None:
-    """清除 pending 记录（best-effort，OSError 静默）。"""
+def clear_pending_record(schedules_dir: Path, task_id: str) -> bool:
+    """清除 pending 记录（#243：返回是否成功——OSError 不再静默，调用方如实告知清除失败）。"""
     try:
         _pending_path(Path(schedules_dir), str(task_id)).unlink(missing_ok=True)
     except OSError:
-        pass
+        return False
+    return True
 
 
 __all__ = [
     "PENDING_KEYS",
+    "PendingRecordCorrupt",
+    "PendingRecordError",
     "RUN_KEYS",
     "RUN_STATUSES",
     "REVIEW_KEYS",

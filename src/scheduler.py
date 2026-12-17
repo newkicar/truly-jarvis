@@ -715,7 +715,27 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
 
     # #217 重复触发治理：已有 pending 记录时后续 tick 合并/跳过（agent 零调用），
     # 记 skipped 终态行 + on_done 通知，同一待审批项不无限堆积。
-    if sched_autonomy.read_pending_record(sched_dir, task_id) is not None:
+    # #243 fail-closed：记录损坏/不可读 → 阻止自动重跑（人工处置），不猜记录内容。
+    try:
+        pending_rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+    except sched_autonomy.PendingRecordCorrupt as exc:
+        detail = (
+            f"pending 记录损坏/不可读，阻止自动重跑（#243 fail-closed）: {exc}；"
+            "人工处置 = 检查/修复/删除记录文件后重触发"
+        )
+        print(f"[定时任务 {task_id}] {detail}", file=sys.stderr, flush=True)
+        gfin = sched_goals.finish_goal_run(task, gplan)
+        sched_autonomy.append_run(
+            sched_dir,
+            sched_autonomy.make_run_record(
+                task_id, "skipped", autonomy,
+                duration_s=round(time.monotonic() - t0, 3), error=detail,
+                goal_field=(gfin.field if gfin else ""),
+            ),
+        )
+        _notify_on_done(on_done, task, False, detail, "skipped")
+        return
+    if pending_rec is not None:
         detail = (
             f"合并入既有 pending（thread={sched_tid}），"
             "经 /sched-pending approve|reject|cancel 处置（#217 重复触发治理）"
@@ -796,11 +816,19 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                     )
                     # #217：结构化 pending 记录（重启可识别 + /sched-pending 处置数据源）；
                     # save_path 存配置原值（dispose 时经 resolve_save_path 再解析）。
-                    sched_autonomy.write_pending_record(
-                        sched_dir, task_id, sched_tid,
-                        str(task.get("save_path") or "vault:Inbox"), autonomy,
-                        names=",".join(names),
-                    )
+                    # #243：原子持久化——落盘失败必须显式上抛（不静默宣称 pending 成功，
+                    # 防「无记录却宣称可处置」误报）；HitlInterruptError 不重试（快失败）。
+                    try:
+                        sched_autonomy.write_pending_record(
+                            sched_dir, task_id, sched_tid,
+                            str(task.get("save_path") or "vault:Inbox"), autonomy,
+                            names=",".join(names),
+                        )
+                    except sched_autonomy.PendingRecordError as exc:
+                        raise HitlInterruptError(
+                            f"任务 {task['id']} 的 HITL 中断 pending 记录写入失败（{exc}）；"
+                            "本轮按失败处理（不宣称 pending 成功），人工检查磁盘/权限"
+                        ) from exc
                     gfin = sched_goals.finish_goal_run(task, gplan)
                     sched_autonomy.append_run(
                         sched_dir,
@@ -1072,6 +1100,12 @@ def pending_report(config: Config) -> str:
         return "无待处置 pending 定时运行。"
     lines = [f"待审批定时运行 {len(recs)} 条："]
     for rec in recs:
+        if rec.get("corrupt"):
+            lines.append(
+                f"  - {rec.get('task_id', '?')}：记录损坏/不可读（#243 fail-closed 已隔离："
+                "自动重跑已阻止；人工处置 = 检查/修复/删除记录文件后重触发）"
+            )
+            continue
         lines.append(
             f"  - {rec.get('task_id', '?')}: thread={rec.get('thread_id') or '(未记录)'}，"
             f"autonomy={rec.get('autonomy') or '?'}，"
@@ -1100,7 +1134,14 @@ def _dispose_terminate(schedules_dir: Path, rec: dict, action: str, agent=None) 
             goal_field=(gfin.field if gfin else ""),
         ),
     )
-    sched_autonomy.clear_pending_record(schedules_dir, task_id)
+    # #243：清除失败不再静默——skipped 终态行已写（处置本身有效），如实回报 + 提前返回
+    # （记录仍在；下轮 cron 合并入既有 pending、不会重跑；线程清理留待清除成功路径）。
+    if not sched_autonomy.clear_pending_record(schedules_dir, task_id):
+        return (
+            f"{task_id}：pending 项已{verdict_text}终结（skipped 终态行已写），"
+            "但 pending 记录清除失败（记录仍在；下轮 cron 合并入既有 pending、不会重跑）；"
+            "请人工检查磁盘/权限。"
+        )
     # #217: 终态后线程清理同门控（#168 goal 非终态 → 保留；agent 缺省 None 时 _cleanup_thread 静默跳过）。
     thread_note = ""
     if not sched_goals.should_retain_thread(task_id):
@@ -1108,7 +1149,7 @@ def _dispose_terminate(schedules_dir: Path, rec: dict, action: str, agent=None) 
         thread_note = " + 线程已清"
     return (
         f"{task_id}：pending 项已{verdict_text}终结（skipped 终态行 + 记录已清{thread_note}），"
-        "待审批工具未执行、无副作用；重跑 = 立即运行或等下轮 cron。"
+"待审批工具未执行、无副作用；重跑 = 立即运行或等下轮 cron。"
     )
 
 
@@ -1152,10 +1193,7 @@ def _dispose_approve(agent, config: Config, rec: dict, action: str) -> str:
     )
     if new_interrupts:
         names = ",".join(_interrupt_names(new_interrupts))
-        sched_autonomy.write_pending_record(
-            Path(config.schedules_dir), task_id, tid,
-            str(rec.get("save_path") or ""), autonomy, names=names,
-        )
+        # #243：终态行先落盘，记录持久化失败则提前回报（旧记录仍在 → 下轮 cron 合并、不重跑）。
         sched_autonomy.append_run(
             Path(config.schedules_dir),
             sched_autonomy.make_run_record(
@@ -1163,6 +1201,17 @@ def _dispose_approve(agent, config: Config, rec: dict, action: str) -> str:
                 error=f"审批恢复后再次 pending（待审批工具: {names}）",
             ),
         )
+        try:
+            sched_autonomy.write_pending_record(
+                Path(config.schedules_dir), task_id, tid,
+                str(rec.get("save_path") or ""), autonomy, names=names,
+            )
+        except sched_autonomy.PendingRecordError as exc:
+            return (
+                f"{task_id}：审批恢复后再次 pending（待审批工具: {names}），"
+                f"但 pending 记录写入失败（{exc}）；旧 pending 记录未清"
+                "（下轮 cron 合并入既有 pending、不会重跑）；请人工检查磁盘/权限。"
+            )
         return f"{task_id}：恢复后仍有 HITL 中断，再次 pending（待审批工具: {names}），记录已更新。"
     texts = [m.content for m in (result.get("messages") or []) if getattr(m, "type", "") == "ai"]
     if not texts:
@@ -1194,7 +1243,12 @@ def _dispose_approve(agent, config: Config, rec: dict, action: str) -> str:
             goal_field=(gfin.field if gfin else ""),
         ),
     )
-    sched_autonomy.clear_pending_record(sched_dir, task_id)
+    # #243：清除失败不静默——产物与 ok 终态行已落盘（处置本身有效），如实双要素回报。
+    if not sched_autonomy.clear_pending_record(sched_dir, task_id):
+        return (
+            f"{task_id}：审批恢复成功（产物 {art}），但 pending 记录清除失败"
+            "（记录仍在；下轮 cron 合并入既有 pending、不会重跑）；请人工检查磁盘/权限。"
+        )
     if not sched_goals.should_retain_thread(task_id):
         _cleanup_thread(agent, task_id)
     return f"{task_id}：审批恢复成功，产物 {art}，pending 记录已清。"
@@ -1205,12 +1259,27 @@ def dispose_pending(agent, config: Config, task_id: str, action: str) -> str:
     action = (action or "list").strip().lower()
     sched_dir = Path(config.schedules_dir)
     if action in ("reject", "cancel"):
-        rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+        try:
+            rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+        except sched_autonomy.PendingRecordCorrupt as exc:
+            action_cn = "拒绝" if action == "reject" else "取消"
+            return (
+                f"{task_id}：pending 记录损坏/不可读（{exc}），{action} 处置被拒绝"
+                f"（#243 fail-closed：不验记录内容不{action_cn}）；"
+                f"人工处置 = 检查/修复/删除记录文件 {sched_dir / f'{task_id}.pending'}"
+            )
         if rec is None:
             return f"{task_id}：无 pending 记录；当前：\n{pending_report(config)}"
         return _dispose_terminate(sched_dir, rec, action, agent)
     if action == "approve":
-        rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+        try:
+            rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+        except sched_autonomy.PendingRecordCorrupt as exc:
+            return (
+                f"{task_id}：pending 记录损坏/不可读（{exc}），approve 处置被拒绝"
+                "（#243 fail-closed：不验记录内容不放行）；"
+                f"人工处置 = 检查/修复/删除记录文件 {sched_dir / f'{task_id}.pending'}"
+            )
         if rec is None:
             return f"{task_id}：无 pending 记录可 approve；当前：\n{pending_report(config)}"
         if agent is None:
