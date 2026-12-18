@@ -441,6 +441,48 @@ def _proc_lock(task_id: str) -> threading.Lock:
         return lock
 
 
+def _takeover_or_reject_lock_dir(
+    lock_dir, lock: threading.Lock, pid: str, stale_seconds: float
+) -> bool:
+    """目录锁已存在：判定 自己残留 / 他人 fresh / 陈旧接管（#250 RC4）。
+
+    由 acquire_job_lock 的 FileExistsError 分支原样抽出（语义逐行不变）：
+    owner == 自己 pid → 自己残留（崩在释放前），保留进程锁；他人且未陈旧
+    → 释放返回 False；陈旧 → 写自己 pid 接管 + 回读校验（败者不 rmtree），
+    成功后刷新目录 mtime（os.utime best-effort，失败仅不刷新）。
+    返回 True = 调用方保留进程锁；返回 False = 此处已释放进程锁。
+    """
+    pid_file = lock_dir / "pid"
+    try:
+        owner = pid_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        owner = ""
+    try:
+        mtime = lock_dir.stat().st_mtime
+    except OSError:
+        lock.release()
+        return False
+    if owner == pid:
+        return True  # 自己上次残留的锁（进程崩在释放前）
+    if time.time() - mtime <= stale_seconds:
+        lock.release()
+        return False
+    try:  # 陈旧锁接管：写自己 pid，回读校验（败者不 rmtree）
+        pid_file.write_text(pid, encoding="utf-8")
+        if pid_file.read_text(encoding="utf-8").strip() != pid:
+            lock.release()
+            return False
+    except OSError:
+        lock.release()
+        return False
+    # #250：接管成功后刷新目录 mtime，使后续「陈旧接管」被 fresh 判定挡掉
+    try:
+        os.utime(lock_dir)
+    except OSError:
+        pass
+    return True
+
+
 def acquire_job_lock(sched_dir, task_id: str, stale_seconds: float = JOB_LOCK_STALE_S) -> bool:
     """工单 06：per-job 跨进程/跨线程锁（schedules/.lock-<task>/pid 目录锁）。
 
@@ -460,35 +502,7 @@ def acquire_job_lock(sched_dir, task_id: str, stale_seconds: float = JOB_LOCK_ST
         try:
             lock_dir.mkdir()
         except FileExistsError:
-            pid_file = lock_dir / "pid"
-            try:
-                owner = pid_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                owner = ""
-            try:
-                mtime = lock_dir.stat().st_mtime
-            except OSError:
-                lock.release()
-                return False
-            if owner == pid:
-                return True  # 自己上次残留的锁（进程崩在释放前）
-            if time.time() - mtime <= stale_seconds:
-                lock.release()
-                return False
-            try:  # 陈旧锁接管：写自己 pid，回读校验（败者不 rmtree）
-                pid_file.write_text(pid, encoding="utf-8")
-                if pid_file.read_text(encoding="utf-8").strip() != pid:
-                    lock.release()
-                    return False
-            except OSError:
-                lock.release()
-                return False
-            # #250：接管成功后刷新目录 mtime，使后续「陈旧接管」被 fresh 判定挡掉
-            try:
-                os.utime(lock_dir)
-            except OSError:
-                pass
-            return True
+            return _takeover_or_reject_lock_dir(lock_dir, lock, pid, stale_seconds)
         (lock_dir / "pid").write_text(pid, encoding="utf-8")
         return True
     except OSError:
