@@ -558,6 +558,7 @@ def test_i252_serialized_payload_protocol_legal():
     arguments 可 json.loads、content part 在网关可接受集合内、tool 消息 tci
     非空且属于实际发送调用集。"""
     from langchain_openai.chat_models.base import _convert_message_to_dict
+
     from src.sanitize_history import _KEEP_CONTENT_TYPES
 
     ai = AIMessage.model_construct(
