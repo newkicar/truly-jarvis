@@ -305,10 +305,33 @@ def test_rvmf_relative_anchors_to_cwd():
 
 
 def test_rvmf_posix_fake_relative_reanchored():
-    """POSIX + 目标不存在：补 / 的相对写重锚到 cwd（双平台确定性）。"""
+    """POSIX + 目标不存在 + 单组件（父 = 文件系统根，/hello.txt 形态）：补 / 的相对写重锚到 cwd（双平台确定性）。"""
     base = _scratch_base()
     fn = sb.resolve_virtual_mode_false_path
     assert fn("/hello.txt", base, is_posix=True, target_exists=False) == base / "hello.txt"
+
+
+def test_rvmf_posix_newfile_existing_parent_unchanged():
+    """POSIX + 目标不存在 + 父目录已存在：新文件绝对路径原样返回（#10 契约，i252 根因）。
+
+    Windows 上 Path("/i252-newproj/...") 无盘符属 rooted 非绝对路径，走相对分支落 cwd（平台语义不同，按平台断言）；
+    POSIX 平台（CI linux 即 i252 复现面）断言原样返回。
+    """
+    import sys
+    base = _scratch_base()
+    fn = sb.resolve_virtual_mode_false_path
+    if sys.platform == "win32":
+        assert fn("/i252-newproj/does-not-exist/probe.txt", base, is_posix=True, target_exists=False, parent_exists=True) == (base / "i252-newproj" / "does-not-exist" / "probe.txt").resolve()
+    else:
+        assert fn("/i252-newproj/does-not-exist/probe.txt", base, is_posix=True, target_exists=False, parent_exists=True) == Path("/i252-newproj/does-not-exist/probe.txt")
+
+
+def test_rvmf_posix_missing_parent_reanchored():
+    """POSIX + 目标不存在 + 父目录也不存在：重锚到 cwd（罕见 miss，接受；双平台确定性）。"""
+    base = _scratch_base()
+    fn = sb.resolve_virtual_mode_false_path
+    got = fn("/i252-newproj/no-such-dir/probe.txt", base, is_posix=True, target_exists=False, parent_exists=False)
+    assert got == (base / "i252-newproj" / "no-such-dir" / "probe.txt").resolve()
 
 
 def test_rvmf_existing_absolute_unchanged():
@@ -333,15 +356,20 @@ def test_rvmf_missing_absolute_windows_semantics():
 
 
 def test_backend_resolve_path_posix_branch(monkeypatch):
-    """端到端：_resolve_path POSIX 分支——不存在的 /-前缀路径重锚到 backend 根；已存在绝对路径原样。"""
+    """端到端：_resolve_path POSIX 分支——单组件不存在目标重锚到 backend 根；已存在绝对路径原样；
+    父目录已存在的新文件路径原样（#10 契约，i252 根因）。"""
     base = _scratch_base()
     b = sb.InheritedEnvShellBackend(root_dir=str(base), virtual_mode=False)
     monkeypatch.setattr(sb, "_IS_POSIX", True)
     real = Path(__file__).resolve()
     monkeypatch.setattr(sb, "_posix_target_exists", lambda key: key == str(real))
+    monkeypatch.setattr(sb, "_posix_parent_exists", lambda key: True)
 
-    assert b._resolve_path("/hello.txt") == base / "hello.txt", "不存在的 /-前缀路径应重锚到 backend 根"
+    assert b._resolve_path("/hello.txt") == base / "hello.txt", "单组件不存在目标路径应重锚到 backend 根"
     assert b._resolve_path(str(real)) == real, "已存在绝对路径应原样返回"
+    newdir = base / "i252-e2e-newdir"
+    newdir.mkdir(exist_ok=True)
+    assert b._resolve_path(str(newdir / "probe.txt")) == newdir / "probe.txt", "父目录已存在的新文件路径应原样返回"
 
 
 def test_backend_resolve_path_windows_branch(monkeypatch):

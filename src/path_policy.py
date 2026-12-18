@@ -21,6 +21,10 @@ Windows 绝对路径。
    盘符路径的谓词会拿不到真实路径（当前项目未使用该机制）；
 3. 本模块不在 import 时自动生效——由 src/agent.py 的 _make_backend 显式
    apply_unrestricted_paths() 接线。
+4. POSIX 侧 /-前缀绝对路径的重锚定规则在 shell_backend.resolve_virtual_mode_false_path
+   （单组件 /foo、或目标与父目录均不存在 → 重锚 cwd；父目录已存在的新文件绝对路径
+   原样返回，#10「绝对路径按原样解析」契约，i252 根因修复 2026-12-19）；
+   Windows 盘符路径语义不受该项影响。
 """
 from __future__ import annotations
 
