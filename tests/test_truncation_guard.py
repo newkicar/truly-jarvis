@@ -359,8 +359,9 @@ def test_b_passes_unicode_multiline():
     assert len(called) == 1
 
 
-def test_b_passes_marker_in_middle_of_text():
-    """marker 出现在文本中间（非内容结尾）→ 放行；护栏只认结尾占位形态。"""
+def test_b_blocks_marker_in_middle_of_text():
+    """#251 契约翻转：marker 出现在文本中间（全文定位）→ 拒绝；有意含
+    marker 的合法内容经 confirm_truncation_write 独立确认放行（H 组 h3 系列覆盖）。"""
     guard = TruncationGuardMiddleware()
     called = []
     content = "line1\n" + UPSTREAM_MARKER + "\nline3\n" + UPSTREAM_MARKER2 + "end"
@@ -368,20 +369,23 @@ def test_b_passes_marker_in_middle_of_text():
         _req("write_file", {"file_path": "r.txt", "content": content}),
         _passthrough_handler(called),
     )
-    assert out.content == "ok"
-    assert len(called) == 1
+    assert out.status == "error"
+    assert "truncation-guard" in out.content
+    assert called == []
 
 
-def test_b_passes_long_prefix_before_marker():
-    """前缀 30 字符 > 24 容忍上限 → 放行（误放行权衡：合法长文本恰好同尾形态）。"""
+def test_b_blocks_long_prefix_before_marker():
+    """#251 契约翻转：前缀 30 字符（旧窗口越位形态）全文定位后必拒；
+    旧 24/16 窗口「误放行权衡」已废弃，合法长内容走显式确认途径。"""
     guard = TruncationGuardMiddleware()
     called = []
     out = guard.wrap_tool_call(
         _req("write_file", {"file_path": "r.txt", "content": "B" * 30 + UPSTREAM_MARKER}),
         _passthrough_handler(called),
     )
-    assert out.content == "ok"
-    assert len(called) == 1
+    assert out.status == "error"
+    assert "truncation-guard" in out.content
+    assert called == []
 
 
 def test_b_passes_non_str_and_missing_content():
@@ -637,7 +641,7 @@ def test_h1_trailing_single_char_still_blocked():
 
 
 def test_h1b_marker_variant_with_leading_space_blocked():
-    """带前导空格变体 / 尾部挪位 1 字符 的占位形态仍被识别；长前缀不误伤。"""
+    """带前导空格变体 / 尾部挪位 1 字符 的占位形态仍被识别；长前缀拼接 #251 全文定位后必拒。"""
     from src.truncation_guard import _is_truncated_placeholder
 
     cases = [
@@ -654,8 +658,8 @@ def test_h1b_marker_variant_with_leading_space_blocked():
         _req("write_file", {"file_path": "r.txt", "content": "B" * 30 + UPSTREAM_MARKER}),
         _passthrough_handler(called),
     )
-    assert out.content == "ok"  # 长前缀 30 > 24 仍不误伤
-    assert len(called) == 1
+    assert out.status == "error"  # #251：长前缀拼接全文定位后必拒（原「不误伤」权衡废弃）
+    assert called == []
 
 
 def test_h1c_edit_field_trailing_char_blocked():

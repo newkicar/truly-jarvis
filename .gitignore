@@ -80,6 +80,8 @@ tests/.tmp_subagent_hitl/
 tests/.tmp_checkpoint_gc/
 tests/.tmp_tool_guard/
 tests/.tmp_truncation_guard/
+# #251 截断护栏边界套件自建目录（temp 中毒纪律）
+tests/.tmp_issue251/
 tests/.tmp_issue195/
 
 
