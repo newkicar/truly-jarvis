@@ -441,6 +441,48 @@ def _proc_lock(task_id: str) -> threading.Lock:
         return lock
 
 
+def _takeover_or_reject_lock_dir(
+    lock_dir, lock: threading.Lock, pid: str, stale_seconds: float
+) -> bool:
+    """目录锁已存在：判定 自己残留 / 他人 fresh / 陈旧接管（#250 RC4）。
+
+    由 acquire_job_lock 的 FileExistsError 分支原样抽出（语义逐行不变）：
+    owner == 自己 pid → 自己残留（崩在释放前），保留进程锁；他人且未陈旧
+    → 释放返回 False；陈旧 → 写自己 pid 接管 + 回读校验（败者不 rmtree），
+    成功后刷新目录 mtime（os.utime best-effort，失败仅不刷新）。
+    返回 True = 调用方保留进程锁；返回 False = 此处已释放进程锁。
+    """
+    pid_file = lock_dir / "pid"
+    try:
+        owner = pid_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        owner = ""
+    try:
+        mtime = lock_dir.stat().st_mtime
+    except OSError:
+        lock.release()
+        return False
+    if owner == pid:
+        return True  # 自己上次残留的锁（进程崩在释放前）
+    if time.time() - mtime <= stale_seconds:
+        lock.release()
+        return False
+    try:  # 陈旧锁接管：写自己 pid，回读校验（败者不 rmtree）
+        pid_file.write_text(pid, encoding="utf-8")
+        if pid_file.read_text(encoding="utf-8").strip() != pid:
+            lock.release()
+            return False
+    except OSError:
+        lock.release()
+        return False
+    # #250：接管成功后刷新目录 mtime，使后续「陈旧接管」被 fresh 判定挡掉
+    try:
+        os.utime(lock_dir)
+    except OSError:
+        pass
+    return True
+
+
 def acquire_job_lock(sched_dir, task_id: str, stale_seconds: float = JOB_LOCK_STALE_S) -> bool:
     """工单 06：per-job 跨进程/跨线程锁（schedules/.lock-<task>/pid 目录锁）。
 
@@ -460,30 +502,7 @@ def acquire_job_lock(sched_dir, task_id: str, stale_seconds: float = JOB_LOCK_ST
         try:
             lock_dir.mkdir()
         except FileExistsError:
-            pid_file = lock_dir / "pid"
-            try:
-                owner = pid_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                owner = ""
-            try:
-                mtime = lock_dir.stat().st_mtime
-            except OSError:
-                lock.release()
-                return False
-            if owner == pid:
-                return True  # 自己上次残留的锁（进程崩在释放前）
-            if time.time() - mtime <= stale_seconds:
-                lock.release()
-                return False
-            try:  # 陈旧锁接管：写自己 pid，回读校验（败者不 rmtree）
-                pid_file.write_text(pid, encoding="utf-8")
-                if pid_file.read_text(encoding="utf-8").strip() != pid:
-                    lock.release()
-                    return False
-            except OSError:
-                lock.release()
-                return False
-            return True
+            return _takeover_or_reject_lock_dir(lock_dir, lock, pid, stale_seconds)
         (lock_dir / "pid").write_text(pid, encoding="utf-8")
         return True
     except OSError:
@@ -492,14 +511,12 @@ def acquire_job_lock(sched_dir, task_id: str, stale_seconds: float = JOB_LOCK_ST
 
 
 def release_job_lock(sched_dir, task_id: str) -> None:
-    """工单 06：释放 per-job 锁（进程内 + 目录锁；仅删 owner 为自己/空的目录）。"""
-    with _PROC_JOB_LOCKS_GUARD:
-        lock = _PROC_JOB_LOCKS.get(task_id)
-    if lock is not None:
-        try:
-            lock.release()
-        except RuntimeError:
-            pass
+    """工单 06：释放 per-job 锁（进程内 + 目录锁；仅删 owner 为自己/空的目录）。
+
+    #250：改为「先清目录，后放进程锁」——旧顺序在 release 窗口存在双持有
+    （第二个持有者可同时拿到进程锁与目录，T7 RED 复现）；清目录失败仍放
+    进程锁（只删 owner 自己的目录），不死锁。
+    """
     try:
         lock_dir = Path(sched_dir) / f".lock-{task_id}"
         pid_file = lock_dir / "pid"
@@ -513,6 +530,13 @@ def release_job_lock(sched_dir, task_id: str) -> None:
         # owner 是他人 → 不动（接管窗口里新 owner 可能已写入）
     except OSError:
         pass
+    with _PROC_JOB_LOCKS_GUARD:
+        lock = _PROC_JOB_LOCKS.get(task_id)
+    if lock is not None:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
 
 
 def idle_gate_wait(is_busy, poll_s=IDLE_POLL_S, max_wait_s=IDLE_MAX_WAIT_S, sleep=time.sleep) -> bool:
@@ -1352,36 +1376,57 @@ def _dispose_approve(agent, config: Config, rec: dict, action: str) -> str:
 
 
 def dispose_pending(agent, config: Config, task_id: str, action: str) -> str:
-    """/sched-pending 处置入口（#217）：approve=断点恢复 / reject|cancel=显式终结 / 空|list=盘点。"""
+    """/sched-pending 处置入口（#217）：approve=断点恢复 / reject|cancel=显式终结 / 空|list=盘点。
+
+    #250：approve/reject/cancel 全程持有 per-job 锁（覆盖 读/验证/处置/状态
+    提交）：同一 pending generation 的两个处置者互斥（单消费者）；busy 时
+    明确拒绝（不假成功、不排队）；不同 task 仍可并行；list 盘点不加锁。
+    """
     action = (action or "list").strip().lower()
     sched_dir = Path(config.schedules_dir)
     if action in ("reject", "cancel"):
-        try:
-            rec = sched_autonomy.read_pending_record(sched_dir, task_id)
-        except sched_autonomy.PendingRecordCorrupt as exc:
-            action_cn = "拒绝" if action == "reject" else "取消"
+        if not acquire_job_lock(sched_dir, task_id):
             return (
-                f"{task_id}：pending 记录损坏/不可读（{exc}），{action} 处置被拒绝"
-                f"（#243 fail-closed：不验记录内容不{action_cn}）；"
-                f"人工处置 = 检查/修复/删除记录文件 {sched_dir / f'{task_id}.pending'}"
+                f"{task_id}：任务正在执行（per-job 锁 busy），{action} 处置被明确拒绝"
+                "（不假成功、不排队）；请待运行结束后重试（/sched-pending list 可盘点当前 pending）。"
             )
-        if rec is None:
-            return f"{task_id}：无 pending 记录；当前：\n{pending_report(config)}"
-        return _dispose_terminate(sched_dir, rec, action, agent)
+        try:
+            try:
+                rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+            except sched_autonomy.PendingRecordCorrupt as exc:
+                action_cn = "拒绝" if action == "reject" else "取消"
+                return (
+                    f"{task_id}：pending 记录损坏/不可读（{exc}），{action} 处置被拒绝"
+                    f"（#243 fail-closed：不验记录内容不{action_cn}）；"
+                    f"人工处置 = 检查/修复/删除记录文件 {sched_dir / f'{task_id}.pending'}"
+                )
+            if rec is None:
+                return f"{task_id}：无 pending 记录；当前：\n{pending_report(config)}"
+            return _dispose_terminate(sched_dir, rec, action, agent)
+        finally:
+            release_job_lock(sched_dir, task_id)
     if action == "approve":
-        try:
-            rec = sched_autonomy.read_pending_record(sched_dir, task_id)
-        except sched_autonomy.PendingRecordCorrupt as exc:
+        if not acquire_job_lock(sched_dir, task_id):
             return (
-                f"{task_id}：pending 记录损坏/不可读（{exc}），approve 处置被拒绝"
-                "（#243 fail-closed：不验记录内容不放行）；"
-                f"人工处置 = 检查/修复/删除记录文件 {sched_dir / f'{task_id}.pending'}"
+                f"{task_id}：任务正在执行（per-job 锁 busy），{action} 处置被明确拒绝"
+                "（不假成功、不排队）；请待运行结束后重试（/sched-pending list 可盘点当前 pending）。"
             )
-        if rec is None:
-            return f"{task_id}：无 pending 记录可 approve；当前：\n{pending_report(config)}"
-        if agent is None:
-            return f"{task_id}：approve 需要运行中的 agent（断点恢复走 checkpointer），pending 记录保留。"
-        return _dispose_approve(agent, config, rec, action)
+        try:
+            try:
+                rec = sched_autonomy.read_pending_record(sched_dir, task_id)
+            except sched_autonomy.PendingRecordCorrupt as exc:
+                return (
+                    f"{task_id}：pending 记录损坏/不可读（{exc}），approve 处置被拒绝"
+                    "（#243 fail-closed：不验记录内容不放行）；"
+                    f"人工处置 = 检查/修复/删除记录文件 {sched_dir / f'{task_id}.pending'}"
+                )
+            if rec is None:
+                return f"{task_id}：无 pending 记录可 approve；当前：\n{pending_report(config)}"
+            if agent is None:
+                return f"{task_id}：approve 需要运行中的 agent（断点恢复走 checkpointer），pending 记录保留。"
+            return _dispose_approve(agent, config, rec, action)
+        finally:
+            release_job_lock(sched_dir, task_id)
     return pending_report(config) + "\n用法：/sched-pending [list|approve|reject|cancel <task_id>]"
 
 def register_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done=None) -> list[str]:

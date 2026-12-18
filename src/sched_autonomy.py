@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -459,6 +460,8 @@ def write_pending_record(
     原子性（#243）：tmp 旁路文件（带 pid 防撞名）写完整 + flush + fsync 后
     os.replace 原子改名，再 best-effort 刷目录项；任何失败清理旁路并上抛
     PendingRecordError——不留半写记录，调用方不得继续宣称 pending 成功。
+    #250：staging 文件名追加 uuid 段实现每次落盘独占（同进程多线程互不
+    踩踏）；异常清理只 unlink 本次自己的 staging。
     """
     ts = ts or _now()
     record = {
@@ -470,7 +473,7 @@ def write_pending_record(
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise PendingRecordError(f"pending 记录落盘失败（{task_id}）: {exc}") from exc
-    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
     try:
         with tmp.open("w", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False))
