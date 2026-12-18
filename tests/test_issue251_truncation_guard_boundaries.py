@@ -587,7 +587,7 @@ def test_fakemodel_trusted_recovery_succeeds():
         guard = TruncationGuardMiddleware()
         # 模拟 /replay checkpoint 恢复后重发完整参数
         model = _ResendModel(tool_call_args={"file_path": "out.txt", "content": LONG_CONTENT})
-        results = _run_model_write(model, guard, backend, called)
+        _run_model_write(model, guard, backend, called)
         assert len(called) == 1
         assert case.read("out.txt") == LONG_CONTENT
         assert len(case.read("out.txt").encode("utf-8")) == 7168
