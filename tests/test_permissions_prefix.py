@@ -147,3 +147,43 @@ def test_always_approve_legacy_no_args_whole_tool(monkeypatch, tmp_path) -> None
 def test_current_permissions_heuristics_key_only_when_true() -> None:
     assert "heuristics" not in commands.current_permissions(_state())
     assert commands.current_permissions(_state(heuristics=True))["heuristics"] is True
+
+
+# --- SW-L-2（#255）：引号错配 / 空命令 / 正常命令 / 永久审批的保守行为钉住（文档对齐，零行为变化） ---
+
+def test_prefix_quote_mismatch_keeps_quote_char() -> None:
+    """shlex 引号错配 → 回落空格切分：首 token 原样返回（可能带引号字符）。
+
+    旧 docstring 声称「引号错配 → 返回 "*"」，实际并非如此：
+    前导引号保留在 token 里（保守——带引号前缀经 fnmatch 匹配不到任何真实命令，
+    不会意外放大授权）。
+    """
+    # 前导引号未闭合：shlex 失败 → "git status" 空格切分 → 首 token '"git'（带引号）
+    assert extract_command_prefix('"git status') == '"git'
+    # 尾段引号未闭合：首 token 干净 → 普通前缀
+    assert extract_command_prefix("git 'status") == "git"
+    # 正常命令不受影响
+    assert extract_command_prefix("git status --porcelain") == "git"
+    # 空 / 非 str 仍回落 "*"
+    assert extract_command_prefix("") == "*"
+    assert extract_command_prefix("   ") == "*"
+    assert extract_command_prefix(123) == "*"
+
+
+def test_approve_prefix_quote_mismatch_writes_conservative_rule() -> None:
+    """引号错配前缀（带引号字符）写回 "<prefix> *" 规则：fnmatch 匹配不到真实命令 →
+    实际命令保持 ask（保守，不产生意外宽泛授权）。旧 docstring「提取不到 → 回落整工具
+    allow」只对空 / "*" / "全" 成立，带引号前缀不在此列。"""
+    from src.permissions import resolve_tool_action
+
+    st = _state(tools={"execute": "ask"})
+    prefix = extract_command_prefix('"git status')  # == '"git'
+    assert prefix != "*"
+    approve_prefix(st, prefix)
+    rule = st["tools"]["execute"]
+    # 字符串规则已升格为 {"*": 原值} + 前缀键
+    assert rule["*"] == "ask"
+    assert rule['"git *'] == "allow"
+    # 真实 git 命令不匹配带引号键 → 保持 ask（不放大授权）
+    assert resolve_tool_action(rule, "git status") == "ask"
+    assert resolve_tool_action(rule, "git push origin") == "ask"

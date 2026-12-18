@@ -211,7 +211,16 @@ def install_marketplace_entry(
                 f"或为 permissions.marketplace 配 allow 规则",
             )
 
-    staging = Path(tempfile.mkdtemp(prefix="jarvis-mkt-"))
+    try:
+        staging = Path(tempfile.mkdtemp(prefix="jarvis-mkt-"))
+    except OSError as exc:
+        # #255: 系统 Temp 不可写（PermissionError 等）→ 明确可操作错误，无半安装、异常不外泄；
+        # 不做 fallback 目录 / 不降权限（验收契约：区分系统 Temp 故障与产品错误处理缺陷）。
+        return _fail(
+            entry, dest, "staging-unavailable",
+            f"无法创建临时 staging 目录 Temp（{type(exc).__name__}: {exc}）："
+            f"请检查系统 Temp 可写性；未产生部分安装",
+        )
     try:
         if entry.source_type == "local":
             result = _install_local(project_root, entry, dest, staging)
