@@ -108,6 +108,84 @@ def _bounded_close(r: RoutingCheckpointer, seconds: float = 5.0) -> None:
 
 
 # ---------------------------------------------------------------- G1 closed-DB race
+def _race_slow_put(orig, ev: threading.Event, hold_s: float):
+    """Patch the cached saver's put: hold (event + sleep), then real DB work.
+
+    The hold simulates a long in-flight write crossing the delete/close
+    window; the REAL put still runs unmodified, so the closed-DB hit
+    (if the race exists) happens on the genuine sqlite3 boundary.
+    """
+
+    def _slow(*a, **k):
+        ev.set()
+        time.sleep(hold_s)
+        return orig(*a, **k)
+
+    return _slow
+
+
+def _ensure_slow(r: RoutingCheckpointer, tid_arg: str, ev: threading.Event, hold_s: float) -> None:
+    saver = r._saver_for(tid_arg)
+    orig = saver.__dict__.get("__i253_orig_put")
+    if orig is None:
+        orig = saver.put
+        saver.__dict__["__i253_orig_put"] = orig
+    saver.put = _race_slow_put(orig, ev, hold_s)
+
+
+def _race_worker(
+    r: RoutingCheckpointer,
+    cfg: dict,
+    n_waves: int,
+    bar: threading.Barrier,
+    w_excs: list[str],
+) -> None:
+    for w in range(n_waves):
+        try:
+            bar.wait(timeout=15)
+        except threading.BrokenBarrierError:
+            pass
+        cp = empty_checkpoint()
+        cp["id"] = f"00000000-0000-7000-8000-{w:012d}"
+        try:
+            r.put(cfg, cp, {"source": "input", "step": w}, {})
+        except Exception as e:  # noqa: BLE001 - record race outcome
+            w_excs.append(exc_label(e))
+
+
+def _race_main_wave(
+    r: RoutingCheckpointer,
+    cfg: dict,
+    tid: str,
+    n_waves: int,
+    hold_s: float,
+    bar: threading.Barrier,
+    m_excs: list[str],
+) -> None:
+    for w in range(n_waves):
+        ev = threading.Event()
+        _ensure_slow(r, tid, ev, hold_s)
+        bar.wait(timeout=15)
+        assert ev.wait(15), f"worker put for wave {w} never went in-flight"
+        try:
+            r.delete_thread(tid)
+        except Exception as e:  # noqa: BLE001
+            m_excs.append(exc_label(e))
+        cp = empty_checkpoint()
+        cp["id"] = f"00000000-0000-7000-8000-m{w:011d}"
+        try:
+            r.put(cfg, cp, {"source": "input", "step": w}, {})
+        except Exception as e:  # noqa: BLE001
+            m_excs.append(exc_label(e))
+
+
+def _closed_db_refs(all_excs: list[str]) -> list[str]:
+    return [
+        e for e in all_excs
+        if "closed database" in e.lower() or "ProgrammingError" in e
+    ]
+
+
 def test_delete_thread_vs_concurrent_put_race():
     """#253 swarm C2 `delete_thread_vs_put` race, made deterministic.
 
@@ -129,6 +207,9 @@ def test_delete_thread_vs_concurrent_put_race():
     GREEN: closed-DB refs = 0, all exception types inside the whitelist,
     surviving rows >= 1 (post-delete put = explicit new session, contract 3);
     RED: ProgrammingError "Cannot operate on a closed database".
+
+    结构：并发段提取为模块级 helper（_race_worker / _race_main_wave /
+    _closed_db_refs，C901 增量门禁合规）；断言与时序语义与原嵌套版本一致。
     """
     c = _Case()
     try:
@@ -138,73 +219,24 @@ def test_delete_thread_vs_concurrent_put_race():
         hold_s = 0.2  # in-flight put hold; delete's close lands inside it
         cfg = _cfg(tid)
 
-        def slow_put(orig, ev: threading.Event):
-            """Patch the cached saver's put: hold (event + sleep), then real DB work.
-
-            The hold simulates a long in-flight write crossing the delete/close
-            window; the REAL put still runs unmodified, so the closed-DB hit
-            (if the race exists) happens on the genuine sqlite3 boundary.
-            """
-
-            def _slow(*a, **k):
-                ev.set()
-                time.sleep(hold_s)
-                return orig(*a, **k)
-
-            return _slow
-
-        def ensure_slow(tid_arg: str, ev: threading.Event) -> None:
-            saver = r._saver_for(tid_arg)
-            key = id(saver)
-            orig = saver.__dict__.get("__i253_orig_put")
-            if orig is None:
-                orig = saver.put
-                saver.__dict__["__i253_orig_put"] = orig
-            saver.put = slow_put(orig, ev)
-
-        ensure_slow(tid, threading.Event())  # establish saver instance #0
+        _ensure_slow(r, tid, threading.Event(), hold_s)  # establish saver instance #0
         bar = threading.Barrier(2)  # 1 worker + main
         w_excs: list[str] = []
         m_excs: list[str] = []
 
-        def worker() -> None:
-            for w in range(n_waves):
-                try:
-                    bar.wait(timeout=15)
-                except threading.BrokenBarrierError:
-                    pass
-                cp = empty_checkpoint()
-                cp["id"] = f"00000000-0000-7000-8000-{w:012d}"
-                try:
-                    r.put(cfg, cp, {"source": "input", "step": w}, {})
-                except Exception as e:  # noqa: BLE001 - record race outcome
-                    w_excs.append(exc_label(e))
-
-        t = threading.Thread(target=worker, name="i253-dr", daemon=True)
+        t = threading.Thread(
+            target=_race_worker,
+            args=(r, cfg, n_waves, bar, w_excs),
+            name="i253-dr",
+            daemon=True,
+        )
         t.start()
-        for w in range(n_waves):
-            ev = threading.Event()
-            ensure_slow(tid, ev)
-            bar.wait(timeout=15)
-            assert ev.wait(15), f"worker put for wave {w} never went in-flight"
-            try:
-                r.delete_thread(tid)
-            except Exception as e:  # noqa: BLE001
-                m_excs.append(exc_label(e))
-            cp = empty_checkpoint()
-            cp["id"] = f"00000000-0000-7000-8000-m{w:011d}"
-            try:
-                r.put(cfg, cp, {"source": "input", "step": w}, {})
-            except Exception as e:  # noqa: BLE001
-                m_excs.append(exc_label(e))
+        _race_main_wave(r, cfg, tid, n_waves, hold_s, bar, m_excs)
         join_deadline([t])
         all_excs = w_excs + m_excs
         for e in all_excs:
             assert _ALLOWED_EXC_RE.match(e), f"unexpected exception type: {e}"
-        closed_db_refs = [
-            e for e in all_excs
-            if "closed database" in e.lower() or "ProgrammingError" in e
-        ]
+        closed_db_refs = _closed_db_refs(all_excs)
         assert closed_db_refs == [], (
             f"#253 closed-DB race: {len(closed_db_refs)} refs, samples={closed_db_refs[:3]}"
         )
