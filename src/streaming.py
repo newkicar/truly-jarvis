@@ -95,10 +95,13 @@ def _is_approval_error(msg: str) -> bool:
 
 
 def _is_gateway_sanitized_family(msg: str) -> bool:
-    """#186: 网关 400 清洗族（Expected-id / Unsupported-content-part / invalid-JSON 参数）。"""
+    """#186: 网关 400 清洗族（Expected-id / Unsupported-content-part /
+    invalid-JSON 参数 / #252 missing tool_call_id：空或悬挂 tool_call_id 的
+    400 触发面，before_model 可清洗，与同族共享自愈指引文案）。"""
     return ("Expected 'id' to be a string" in msg
             or "Unsupported content part" in msg
-            or "must be valid JSON" in msg)
+            or "must be valid JSON" in msg
+            or "missing field tool_call_id" in msg)
 
 
 def _is_context_overflow(msg: str) -> bool:

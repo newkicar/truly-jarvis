@@ -23,6 +23,10 @@ text=True 无 errors 参数，父进程开 UTF-8 模式时 GBK 控制台输出�
    after_execute（git porcelain 差 + 越界片段磁盘态对比），检出越界写疑似时仅往
    输出尾部追加 [soft-sandbox] 提示块并记 proxy ledger——不阻断、不改 exit_code
    （workspace-write 语义的「标记而非拦截」）。
+7. virtual_mode=False 路径解析规则（#10「绝对路径按原样解析」契约，i252 根因修复 2026-12-19）：
+   POSIX 下 deepagents 给相对写补的 / 仅重锚到 cwd（目标不存在且单组件 /foo 或父目录不存在）；
+   父目录已存在的新文件绝对路径（/tmp/x/probe.txt 形态）与已存在绝对路径原样返回。
+   详见 resolve_virtual_mode_false_path。
 """
 from __future__ import annotations
 
@@ -140,26 +144,37 @@ def _posix_target_exists(key: str) -> bool:
     return Path(key).exists()
 
 
+def _posix_parent_exists(key: str) -> bool:
+    """POSIX 重锚定目标路径的父目录是否存在（作 monkeypatch 目标，保证跨平台测试确定性）。"""
+    return Path(key).parent.exists()
+
+
 def resolve_virtual_mode_false_path(
     key: str,
     cwd: Path,
     *,
     is_posix: bool,
     target_exists: bool,
+    parent_exists: bool = False,
 ) -> Path:
     """纯函数：把 virtual_mode=False 的文件工具 key 解析为真实磁盘路径。
 
     deepagents FilesystemMiddleware.validate_path 会把相对路径补前缀 / 再调 backend，
     故 POSIX 下模型 write_file('hello.txt') 到达 backend 是 write('/hello.txt')：
-    - POSIX 且目标不存在：视为补了 / 的相对写，重锚到 cwd
-      （修非 root 用户 PermissionError 与 CI root 真写文件系统根的问题）；
+    - POSIX 且目标不存在、单组件（父 = 文件系统根，/hello.txt 形态）：视为补了 / 的相对写，
+      重锚到 cwd（修非 root 用户 PermissionError 与 CI root 真写文件系统根的问题）；
+    - POSIX 且目标不存在、父目录已存在（新文件 /tmp/x/probe.txt 形态）：原样返回
+      （#10 契约：绝对路径按原样解析；i252 根因修复 2026-12-19）；
+    - POSIX 且目标与父目录均不存在：重锚到 cwd（罕见 miss，接受）；
     - POSIX 且目标已存在：原样返回，不偷用户真实绝对路径；
     - Windows：无盘符 /foo 落 cwd（保持原行为）；跨盘符绝对路径原样返回。
     """
     p = Path(key)
     if p.is_absolute():
         if is_posix and not target_exists:
-            return (cwd / str(p).lstrip("/\\")).resolve()
+            if p.parent == Path("/") or not parent_exists:
+                return (cwd / str(p).lstrip("/\\")).resolve()
+            return p
         return p
     rel = str(p).lstrip("/\\")
     return (cwd / rel).resolve()
@@ -204,12 +219,18 @@ class InheritedEnvShellBackend(LocalShellBackend):
     def _resolve_path(self, key: str) -> Path:
         """覆写 virtual_mode=False 的路径解析（规则见 resolve_virtual_mode_false_path）。
 
-            POSIX：deepagents validate_path 给相对写补的 /，目标不存在时重锚到 cwd；
-            已存在的目标绝对路径原样返回。Windows：无盘符/相对路径行为不变；跨盘符绝对路径不受影响。
+            POSIX：deepagents 补 / 的相对写，目标不存在（单组件或父目录不存在）时重锚到 cwd；
+            已存在绝对路径与父目录已存在的新文件路径原样返回（#10 契约）。
+            Windows：无盘符/相对路径行为不变；跨盘符绝对路径不受影响。
         """
         target_exists = _posix_target_exists(key) if _IS_POSIX else False
+        parent_exists = _posix_parent_exists(key) if _IS_POSIX else False
         return resolve_virtual_mode_false_path(
-            key, self.cwd, is_posix=_IS_POSIX, target_exists=target_exists
+            key,
+            self.cwd,
+            is_posix=_IS_POSIX,
+            target_exists=target_exists,
+            parent_exists=parent_exists,
         )
 
     def _virtual_prefix_error(self, command: str) -> ExecuteResponse | None:

@@ -83,6 +83,7 @@ tests/.tmp_truncation_guard/
 # #251 截断护栏边界套件自建目录（temp 中毒纪律）
 tests/.tmp_issue251/
 tests/.tmp_issue195/
+tests/.tmp_issue252/
 tests/.tmp_issue253/
 
 
@@ -107,3 +108,4 @@ _*.ps1
 # Eval 产物（CI / 本地基线运行输出，不入仓库）
 evals-out/
 tests/_evals_runs/
+
