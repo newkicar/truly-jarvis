@@ -846,9 +846,12 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                             sched_dir,
                             sched_autonomy.make_review_record(task_id, verdict_rec),
                         )
-                    # #217: pending = 可恢复暂停，全任务保留 checkpoint（approve 断点恢复依赖它）；
-                    # 线程生命周期清理只在 dispose 路径（approve 成功 / reject / cancel 终态，
-                    # #168 goal 门控不变）。
+                    # #217: pending = 可恢复暂停，goal 缺省/非终态时线程保留供 approve
+                    # 断点恢复（清理只在 dispose 终态路径）。
+                    # #168 goal 门控（与成功路径同判据）：goal 终态（complete / budget_limited）
+                    # 下无 run-continue 可续 → 照旧清理，避免残留无用线程。
+                    if gplan is not None and not sched_goals.should_retain_thread(task_id):
+                        _cleanup_thread(agent, task_id)
                     _notify_on_done(on_done, task, False, str(pending_file), "pending")
                     return
                 raise HitlInterruptError(
