@@ -1766,7 +1766,7 @@ def test_dispatch_proxy_full_cycle():
 
     # on 首开
     text, _, _ = commands.dispatch_command(agent, "tp", "/proxy on", permission_state=state)
-    assert text == "替我审批已开启：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话，重启即关）"
+    assert text == "替我审批已开启：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件工具审查=关（仍按原权限规则审批）（仅当前会话，重启即关）"
     assert proxy_active(state, "tp")
 
     # on 重复（幂等）
@@ -1813,6 +1813,31 @@ def test_dispatch_proxy_without_permission_state_does_not_crash():
     text, nt, rc = commands.dispatch_command(FakeDispatchAgent(), "tp", "/proxy on")
     assert "不可用" in text
     assert nt is None and rc is None
+
+
+def test_proxy_on_shows_file_review_line_on_and_off():
+    """#244: /proxy 文案文件工具审查态——无裁决层配置=关（原权限规则）；
+    有配置（file_tools 缺省开）=开并逐工具列受信区。"""
+    from src.config import resolve_proxy_review
+    from src.permissions import build_permission_interrupts
+
+    # 关：build_permission_interrupts({}) 的 PROXY_REVIEW_KEY={} → 审查=关文案
+    _io, state_off = build_permission_interrupts({})
+    text_off, _, _ = commands.dispatch_command(FakeDispatchAgent(), "tf", "/proxy on", permission_state=state_off)
+    assert "文件工具审查=关（仍按原权限规则审批）" in text_off
+
+    # 开：resolve_proxy_review（#244 缺省 file_tools=True）+ 受信区按工具覆盖
+    cfg = resolve_proxy_review(
+        {"file_trusted_roots": {"write_file": ["project_root"], "delete": ["%TEMP%"]}}
+    )
+    assert cfg["file_tools"] is True
+    _io2, state_on = build_permission_interrupts({}, proxy_review=cfg)
+    text, _, _ = commands.dispatch_command(FakeDispatchAgent(), "tg", "/proxy on", permission_state=state_on)
+    assert "文件工具审查=开" in text
+    assert "受信区 write_file: project_root" in text
+    assert "delete: %TEMP%" in text
+    text2, _, _ = commands.dispatch_command(FakeDispatchAgent(), "tg", "/proxy", permission_state=state_on)
+    assert text2.startswith("替我审批状态：本会话已开启｜文件工具审查=开")
 
 
 def test_help_includes_proxy():

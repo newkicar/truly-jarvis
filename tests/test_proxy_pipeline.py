@@ -249,10 +249,10 @@ def test_enabled_false_pipeline_inert(env):
     assert _audit_lines(Path(env.tmp) / "audit.jsonl") == []
 
 
-def test_file_tools_never_enter_pipeline(env):
-    # 双轴纪律：文件工具不纳入 proxy 判定（保持 ask），模型零调用
+def test_file_tools_off_never_enter_pipeline(env):
+    # #244 后语义（显式关）：file_tools=False → 文件工具不进判定（保持 ask），模型零调用
     model = FakeModel(SAFE_JSON)
-    io, state = _make_state(env, model)
+    io, state = _make_state(env, model, file_tools=False)
     assert _action_for_args(state, "write_file", {"file_path": "../outside.md", "content": "x"}) == "ask"
     assert _action_for_args(state, "delete", {"path": "keep-me.md"}) == "ask"
     assert _action_for_args(state, "edit_file", {"file_path": "../outside.md", "old_str": "a", "new_str": "b"}) == "ask"

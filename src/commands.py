@@ -70,7 +70,7 @@ _HELP_COMMANDS = """\
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
   /model [名称] [档位]  运行中切模型（无参列候选；live 切换优先、必要时整 agent 重建回落）
-  /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话、重启即关）
+  /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件工具受信区写/改/删随 /proxy 交 AI 判定（区外/递归删除/超大内容地板回落审批）（仅当前会话、重启即关）
   /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
   /goal <objective>|status|pause|resume|clear|edit  持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久、终态自动关旧建新）
   /side | /side close  开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）
@@ -2375,13 +2375,36 @@ def yolo_command_text(permission_state: dict | None, thread_id: str, raw_command
     return "用法: /yolo on | /yolo off"
 
 
+def _file_review_line(permission_state: dict) -> str:
+    """#244: /proxy on 文案的文件工具审查态（与 permissions 门控同构）：
+    state 无 PROXY_REVIEW_KEY 或 file_tools/enabled 关 → 关（原权限规则）；
+    开 → 列每工具受信区。"""
+    from src.permissions import PROXY_REVIEW_KEY
+
+    cfg = permission_state.get(PROXY_REVIEW_KEY) or {}
+    if not bool(cfg.get("file_tools")) or not bool(cfg.get("enabled", True)):
+        return "文件工具审查=关（仍按原权限规则审批）"
+    fr = cfg.get("file_trusted_roots") or {}
+
+    def _zone(tool: str) -> str:
+        toks = fr.get(tool) if isinstance(fr, dict) else None
+        return "、".join(str(t) for t in toks) if toks else "未设区"
+
+    return (
+        "文件工具审查=开（受信区 write_file: %s / edit_file: %s / delete: %s；"
+        "区外/递归删除/超大内容回落审批）"
+        % (_zone("write_file"), _zone("edit_file"), _zone("delete"))
+    )
+
+
 def proxy_command_text(permission_state: dict | None, thread_id: str, raw_command: str) -> str:
     """#52: /proxy on | off | 裸查询——线程级替我审批开关（execute 三档判定 S/N/D）。
 
     对标 codex 的 auto-approval 升级语义：execute 走 #53 判定层三档——
     S（只读/安全）⚡ 静默放行；D（危险）⛔ 自动拦截（不弹窗，引导模型换方案）；
-    N（中性）回落 HITL 审批卡（标 [代批]）。文件写工具（write_file/edit_file/delete）
-    在 proxy 下不纳入判定、仍按原 permissions 规则审批。
+    N（中性）回落 HITL 审批卡（标 [代批]）。文件工具（write_file/edit_file/delete）
+    #244 起缺省随 /proxy 进 AI 判定（file_tools 缺省开；区外/递归删除/超大内容
+    地板命中回落审批；proxy.review.file_tools=false 可显式关闭）。
     与 YOLO 互斥：开 proxy 自动关 YOLO，反之亦然。
     幂等：重复 on/off 各回对应短文案；裸 /proxy 只查询不改状态。
     permission_state 为 None 时报错不崩。
@@ -2398,7 +2421,7 @@ def proxy_command_text(permission_state: dict | None, thread_id: str, raw_comman
         proxy_on(permission_state, thread_id)
         if active:
             return "替我审批已开启（只读/安全 ⚡ 静默放行、危险 ⛔ 自动拦截、中性 [代批] 审批；/proxy off 关闭）"
-        base = "替我审批已开启：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件写工具仍按原规则审批（仅当前会话，重启即关）"
+        base = "替我审批已开启：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；" + _file_review_line(permission_state) + "（仅当前会话，重启即关）"
         return base + "，YOLO 已随之关闭" if was_yolo else base
     if arg == "off":
         proxy_off(permission_state, thread_id)
@@ -2406,7 +2429,9 @@ def proxy_command_text(permission_state: dict | None, thread_id: str, raw_comman
             return "替我审批已关闭：恢复本会话原 permissions 规则"
         return "替我审批已关闭（本会话）"
     if arg == "":
-        return "替我审批状态：本会话已开启" if active else "替我审批状态：本会话已关闭"
+        if active:
+            return "替我审批状态：本会话已开启｜" + _file_review_line(permission_state)
+        return "替我审批状态：本会话已关闭"
     return "用法: /proxy on | /proxy off"
 
 

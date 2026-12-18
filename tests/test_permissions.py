@@ -1296,7 +1296,7 @@ def test_inject_proxy_vault_root_shapes():
 
 
 def test_file_tools_off_stays_ask_no_model():
-    """AC#1 回归：file_tools=False（缺省）→ write_file 维持 ask，零模型零审计。"""
+    """AC#1 回归：file_tools=False（显式关；#244 起缺省已翻转为开）→ write_file 维持 ask，零模型零审计。"""
     model = _MiniModel(SAFEC)
     io, state = build_permission_interrupts({})
     inject_proxy_review_deps(

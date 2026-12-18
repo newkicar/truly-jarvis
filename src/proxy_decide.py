@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import tempfile
 from datetime import datetime, timezone
@@ -273,7 +274,29 @@ FILE_TOOLS: tuple[str, ...] = ("write_file", "edit_file", "delete")
 FLOOR_OUTSIDE_ZONE = "file:outside-zone"
 FLOOR_DELETE_DIR = "file:delete-dir"
 FLOOR_OVERSIZED_EDIT = "file:oversized-edit"
+# #244: write_file args JSON 体量 > 可审上限 → 地板（prompt 会截断 ⇒ 不可审）
+FLOOR_OVERSIZED_WRITE = "file:oversized-write"
 _EDIT_PATCH_CHAR_CAP = 4000
+# 与 proxy_reviewer._ARGS_JSON_CAP 保持同步（=4000，prompt 参数 JSON 截断点）。
+# 序列化口径必须一致（ensure_ascii=False, default=str, sort_keys=True），
+# 超限 ⇔ 判定 prompt 截断 ⇒ 零模型回落人工审批（#244 ③ 兜底）。
+_REVIEWABLE_ARGS_CAP = 4000
+
+FLOOR_LABELS: dict[str, str] = {
+    FLOOR_VAULT_ALIAS: "Vault 禁止写区",
+    FLOOR_OUTSIDE_ZONE: "受信路径区外",
+    FLOOR_DELETE_DIR: "递归删除目录",
+    FLOOR_OVERSIZED_EDIT: "编辑体量超限",
+    FLOOR_OVERSIZED_WRITE: "写入内容超出可审上限",
+}
+
+
+def floor_labels_text(hits: object) -> str:
+    """#244: floor label 列表 → 人读文本（已知 label → FLOOR_LABELS 中文，
+    未知（execute 文本地板族等）原样），「、」连接；空 → ""。"""
+    return "、".join(
+        FLOOR_LABELS.get(str(h), str(h)) for h in (hits or [])
+    )
 
 
 def resolve_trusted_roots(cfg_roots: object, project_root: object) -> tuple[str, ...]:
@@ -319,13 +342,33 @@ def resolve_target_path(path: object, project_root: object) -> str | None:
     return os.path.normcase(os.path.abspath(s))
 
 
+def _per_tool_floor_label(tool, args):
+    """#176/#244 逐工具地板（零模型）：返回单条 label 或 None。
+    edit_file 超大 patch / write_file 超大体量——自 file_floor_hits 主流程拆出，
+    C901 复杂度拆分，行为逐字节不变。
+    """
+    d = args if isinstance(args, dict) else {}
+    if tool == "edit_file":
+        old = str(d.get("old_str", d.get("old_string", "")) or "")
+        new = str(d.get("new_str", d.get("new_string", "")) or "")
+        if len(old) + len(new) > _EDIT_PATCH_CHAR_CAP:
+            return FLOOR_OVERSIZED_EDIT
+    if tool == "write_file":
+        serialized = json.dumps(d, ensure_ascii=False, default=str, sort_keys=True)
+        if len(serialized) > _REVIEWABLE_ARGS_CAP:
+            return FLOOR_OVERSIZED_WRITE
+    return None
+
+
 def file_floor_hits(tool, args, patterns=None, *, vault_root=None, trusted_roots=(), project_root=None):
     """#176 文件工具地板（零模型），返回去重保序 label 列表：
 
     ① floor_hits 文本地板（不变）；② 目标落真实 vault 区 → FLOOR_VAULT_ALIAS；
     ③ trusted_roots 非空且目标不在任何区 → FLOOR_OUTSIDE_ZONE（区未定义=不判区外）；
     ④ delete + 目标已存在目录 → FLOOR_DELETE_DIR；
-    ⑤ edit_file + len(old_str)+len(new_str) > 4000 → FLOOR_OVERSIZED_EDIT。
+    ⑤ edit_file + len(old_str)+len(new_str) > 4000 → FLOOR_OVERSIZED_EDIT；
+    ⑥ #244 write_file + args JSON 体量 > 可审上限（prompt 截断点）
+    → FLOOR_OVERSIZED_WRITE。
     """
     hits = list(floor_hits(tool, args, patterns))
     target = resolve_target_path(
@@ -347,12 +390,9 @@ def file_floor_hits(tool, args, patterns=None, *, vault_root=None, trusted_roots
         _add(FLOOR_OUTSIDE_ZONE)
     if tool == "delete" and os.path.isdir(target):
         _add(FLOOR_DELETE_DIR)
-    if tool == "edit_file":
-        d = args if isinstance(args, dict) else {}
-        old = str(d.get("old_str", d.get("old_string", "")) or "")
-        new = str(d.get("new_str", d.get("new_string", "")) or "")
-        if len(old) + len(new) > _EDIT_PATCH_CHAR_CAP:
-            _add(FLOOR_OVERSIZED_EDIT)
+    label = _per_tool_floor_label(tool, args)
+    if label:
+        _add(label)
     return hits
 
 

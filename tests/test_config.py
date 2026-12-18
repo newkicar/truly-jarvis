@@ -646,6 +646,8 @@ def test_resolve_proxy_review_pure_semantics():
     assert PROXY_REVIEW_DEFAULTS["enabled"] is True
     assert PROXY_REVIEW_DEFAULTS["script_aware"] is True
     assert PROXY_REVIEW_DEFAULTS["breaker"]["deny_streak"] == 3
+    # #244: 文件工具裁决层缺省翻转
+    assert PROXY_REVIEW_DEFAULTS["file_tools"] is True
     raw = {"enabled": True}
     resolve_proxy_review(raw)
     assert raw == {"enabled": True}

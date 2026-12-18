@@ -42,7 +42,8 @@ YOLO_THREADS_KEY = "yolo_threads"
 # 与 yolo_threads 同惯例：纯内存、不落盘、重启全关；on/off 只动集合成员，
 # 零 agent 重建。区别：yolo 全放行，proxy 按 #53 判定层三档判定 execute
 # （S 静默放行 / D 自动拦截 / N 回落 HITL 审批，ADR-0014 升级语义）；
-# 文件工具（write_file/edit_file/delete）在 proxy 下不纳入判定，仍走 ask。
+# 文件工具（write_file/edit_file/delete）#244 起缺省纳入 /proxy 判定层（file_tools 缺省开）；
+# 显式关闭或 floor 命中仍回落 ask。
 PROXY_THREADS_KEY = "proxy_threads"
 
 # 裁决层依赖（proxy.review，LLM 替我审批，工单 #18）：注入共享 permission
@@ -499,7 +500,8 @@ def proxy_ledger_entries(state: dict, tid: str) -> list[dict]:
 
 
 def _proxy_action(
-    state: dict, tool: str, value, action: str, args: dict | None = None
+    state: dict, tool: str, value, action: str, args: dict | None = None,
+    request: object = None,
 ) -> str | None:
     """替我审批三档判定（Issue #52/#54）+ N 档判定流水线（#149 工单 02）
     + 文件工具裁决层（#176）：门控 = action 解析为 ask + 当前 thread proxy_active。
@@ -507,7 +509,7 @@ def _proxy_action(
     execute 语义不变：S 静默放行（⚡ S 事件与查账账本由 block 层单一 choke point
     落账，#55）；D 自动拦截（返回 "deny"，deny 中间件层附 ⛔ 代批拦截引导）；
     N 入判定流水线（缓存 → 地板 → neutral_as 旋钮 → 断路器回落 → AI 主判）。
-    #176: 文件工具（write_file/edit_file/delete，file_tools 旋钮 opt-in）跳过
+    #176/#244: 文件工具（write_file/edit_file/delete，file_tools 缺省开）跳过
     命令 S/N/D 分级，直接进 N 流水线文件分支（零模型地板 + LLM 裁决；
     fail-closed = ask 回落，绝不 deny）。
     不变量：deny 已在规则解析阶段定案、绝不被覆盖；yolo 短路（_action_for_args 顶）
@@ -515,7 +517,7 @@ def _proxy_action(
     """
     if action != "ask" or not proxy_active(state, _current_turn_tid(state)):
         return None
-    # #176: 文件工具分支（opt-in file_tools 旋钮 + 裁决层 enabled）
+    # #176/#244: 文件工具分支（file_tools 缺省开 + 裁决层 enabled）
     from src.proxy_decide import FILE_TOOLS  # 惰性 import 防循环
 
     cfg0 = state.get(PROXY_REVIEW_KEY) or {}
@@ -527,7 +529,8 @@ def _proxy_action(
         from src.proxy_reviewer import proxy_neutral_pipeline  # 惰性 import 防循环
 
         res = proxy_neutral_pipeline(
-            state, args if isinstance(args, dict) else {}, tool=tool
+            state, args if isinstance(args, dict) else {}, tool=tool,
+            request=request,
         )
         if res["outcome"] == "allow":
             return "allow"
@@ -585,7 +588,8 @@ def _proxy_action(
         return None
     from src.proxy_reviewer import proxy_neutral_pipeline  # 惰性 import 防循环
 
-    res = proxy_neutral_pipeline(state, {"command": value}, tool=tool)
+    res = proxy_neutral_pipeline(state, {"command": value}, tool=tool,
+        request=request)
     if res["outcome"] == "allow":
         return "allow"
     if res["outcome"] == "deny":
@@ -628,7 +632,7 @@ def _base_action(state: dict, tool: str, args: dict, value) -> str:
     return action
 
 
-def _action_for_args(state: dict, tool: str, args: dict) -> str:
+def _action_for_args(state: dict, tool: str, args: dict, request: object = None) -> str:
     """按 state 当前规则 + 一次工具调用的 args 解析动作（allow/ask/deny）。
 
     YOLO 模式（tui-ux12）：当前 thread 命中 yolo_threads 时一律 "allow"
@@ -662,7 +666,8 @@ def _action_for_args(state: dict, tool: str, args: dict) -> str:
     # action 解析为 ask 时，execute 走 #53 判定层（语义不变，拆出 _proxy_action
     # 以控制 _action_for_args 复杂度）。
     override = _proxy_action(
-        state, tool, value, action, args if isinstance(args, dict) else None
+        state, tool, value, action, args if isinstance(args, dict) else None,
+        request=request,
     )
     if override is not None:
         return override
@@ -686,14 +691,16 @@ def _build_when(state: dict, tool: str, rule: object):
     #149 工单 02: N 档定案于 _proxy_action 内流水线（execute N + proxy 线程：
     地板 / neutral_as 旋钮 / AI 主判，allow/deny 直接定案）；谓词返回 True
     （ask）= 地板 HITL / 断路器回落 / 覆盖上限，弹窗经 LAST 记录携带 AI
-    注记。文件工具（#176 file_tools opt-in：地板零模型、无地板走 AI 主判、
+    注记。文件工具（#176/#244 file_tools 缺省开：地板零模型、无地板走 AI 主判、
     fail-closed = ask）；YOLO 短路 / 地板 / 显式 deny /
     只读启发式均在 ask 之前定案，!= "ask" 短路保证这些
     路径正交。
     """
     def when(request) -> bool:
         args = _extract_args_from_request(request)
-        return _action_for_args(state, tool, args) == "ask"
+        # #244: 透传 request（用户意图上下文）进文件工具裁决 prompt；block 层
+        # 保持 request=None——缓存键不含 request，同轮 when/block 模型只调一次。
+        return _action_for_args(state, tool, args, request) == "ask"
     return when
 
 
