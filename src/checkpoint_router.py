@@ -30,6 +30,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -141,7 +142,11 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         self._file_map: dict[str, str] = {}             # tid → 文件名（close 后仍保留）
         self._file_owners: dict[str, set[str]] = {}     # 文件名 → 已知 tid 集合
         self._closed = False
-        self._drain_timeout_s = float(drain_timeout_s)  # #253 RED 脚手架：drain 超时配置（行为不变）
+        self._drain_timeout_s = float(drain_timeout_s)  # #253：drain 有界等待上限（delete 超时保持 draining、_unlease 自动摘 timeout 标、连接保留）
+        # #253：在途操作 lease 计数 + drain 标志（delete 期间 stop-accepting，诚实拒绝新操作）
+        self._leases: dict[str, int] = {}               # tid → 在途操作数
+        # tid → "waiting"（有界等待中）/ "timeout"（等待超时，保持拒绝直至 lease 归还自动摘标）
+        self._draining: dict[str, str] = {}
         self._migrate_legacy()
         self._seed_owners()
 
@@ -297,10 +302,13 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         raise RuntimeError(f"thread {tid!r} 无法取得无冲突 .db 文件名")
 
     def _saver_for(self, tid: str) -> SqliteSaver:
-        """取（并懒建）tid 的活 SqliteSaver；close 后 RuntimeError。"""
-        if self._closed:
-            raise RuntimeError("RoutingCheckpointer is closed")
+        """取（并懒建）tid 的活 SqliteSaver；close 后 RuntimeError。
+
+        #253：closed 检查与分配在同一把锁内原子完成（消除「检查通过后、分配前
+        被 close/逐缓存」的复活窗口）。"""
         with self._lock:
+            if self._closed:
+                raise RuntimeError("RoutingCheckpointer is closed")
             saver = self._savers.get(tid)
             if saver is None:
                 fname = self._file_name_for(tid, register=True)
@@ -310,16 +318,90 @@ class RoutingCheckpointer(BaseCheckpointSaver):
                 self._savers[tid] = saver
             return saver
 
+    # ---- #253 在途 lease + 有界 drain（closed-DB 竞态消除）----
+
+    def _lease(self, tid: str) -> None:
+        """取该线程槽位的一次在途 lease；closed 期 RuntimeError、drain 期
+        CheckpointSlotDraining（诚实 busy-reject，不吞异常、不复活旧代会话）。"""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("RoutingCheckpointer is closed")
+            if self._draining.get(tid):
+                raise CheckpointSlotDraining(
+                    f"线程 {tid!r} 正在 drain（删除等待在途操作），本操作被拒绝"
+                )
+            self._leases[tid] = self._leases.get(tid, 0) + 1
+
+    def _unlease(self, tid: str) -> None:
+        """归还一次在途 lease。
+
+        #253：最后一个 lease 归还且该槽位处于 "timeout" drain 态（drain 超时后
+        保持标志、弃置迭代器可能仍持 SqliteSaver 非重入锁）时自动摘标——弃置
+        生成器帧关闭后 saver 锁已释放，槽位自动恢复；"waiting" 态绝不自动清
+        （成功路径的关闭由 delete_thread 临界区负责；自动清会在「最后 lease
+        归还」与「delete 临界区」之间开窗口让新 put 抢走即将 close 的旧
+        saver，重引入 #253 要消除的 C2 closed-DB 竞态）。"""
+        with self._lock:
+            left = self._leases.get(tid, 0) - 1
+            if left <= 0:
+                self._leases.pop(tid, None)
+                if self._draining.get(tid) == "timeout":
+                    self._draining.pop(tid, None)
+            else:
+                self._leases[tid] = left
+
+    def _drain(self, tid: str) -> None:
+        """有界等待该线程在途 lease 全部归还（不持锁轮询；SqliteSaver 锁非重入）。
+
+        超时 → 保持 drain 标志为 "timeout"（新操作被 CheckpointSlotDraining 诚实
+        拒绝）并抛 CheckpointDrainTimeout：删除/归档未执行，旧会话不被强杀，
+        连接保留。
+
+        #253 根因（G3 实证）：超时后若清除标志放行新 put，会与仍持
+        SqliteSaver 非重入锁的弃置迭代器抢同一把锁 → 永久死锁（put 阻塞在
+        saver.cursor() 的 with self.lock）。故超时后槽位保持 draining，在途
+        操作归还（最后 lease 归还时 _unlease 自动摘 "timeout" 标）后槽位自动
+        恢复，可重试删除。"""
+        deadline = time.monotonic() + self._drain_timeout_s
+        while True:
+            with self._lock:
+                if self._leases.get(tid, 0) == 0:
+                    return
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    self._draining[tid] = "timeout"
+                raise CheckpointDrainTimeout(
+                    f"线程 {tid!r} drain 超时（{self._drain_timeout_s:.1f}s 内在途操作未归还）；"
+                    "删除未执行，槽位保持 draining（新操作被诚实拒绝），在途操作归还后自动恢复，可重试删除"
+                )
+            time.sleep(0.002)
+
     # ---- BaseCheckpointSaver 同步 8 法 --------------------------------------
 
     def get_tuple(self, config: Any) -> Any:
-        return self._saver_for(_tid_of(config)).get_tuple(config)
+        # #253：单次 DB 操作持 lease（取/放原子于 _lease/_unlease，DB 操作本身不持路由锁）
+        tid = _tid_of(config)
+        self._lease(tid)
+        try:
+            return self._saver_for(tid).get_tuple(config)
+        finally:
+            self._unlease(tid)
 
     def put(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
-        return self._saver_for(_tid_of(config)).put(config, checkpoint, metadata, new_versions)
+        tid = _tid_of(config)
+        self._lease(tid)
+        try:
+            return self._saver_for(tid).put(config, checkpoint, metadata, new_versions)
+        finally:
+            self._unlease(tid)
 
     def put_writes(self, config: Any, writes: Any, task_id: str, task_path: str = "") -> None:
-        self._saver_for(_tid_of(config)).put_writes(config, writes, task_id, task_path)
+        tid = _tid_of(config)
+        self._lease(tid)
+        try:
+            self._saver_for(tid).put_writes(config, writes, task_id, task_path)
+        finally:
+            self._unlease(tid)
 
     def list(
         self,
@@ -333,7 +415,13 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         if not ((config or {}).get("configurable") or {}).get("thread_id"):
             # 防御：SqliteSaver.list 直接读 config["configurable"]["thread_id"]
             config = {"configurable": {"thread_id": tid, "checkpoint_ns": ""}}
-        yield from self._saver_for(tid).list(config, filter=filter, before=before, limit=limit)
+        # #253：迭代器整个消费期 = 一个 lease（首次 next() 取、耗尽/GC close 归还）；
+        # 弃置迭代器由 GC 触发 finally 释放，delete 侧有界 drain 兜住该窗口。
+        self._lease(tid)
+        try:
+            yield from self._saver_for(tid).list(config, filter=filter, before=before, limit=limit)
+        finally:
+            self._unlease(tid)
 
     # ---- 异步侧（SqliteSaver 的 aio 方法全 NotImplementedError，同步委托）----
 
@@ -366,19 +454,37 @@ class RoutingCheckpointer(BaseCheckpointSaver):
     # ---- 线程级操作（跨文件物理实现）----------------------------------------
 
     def delete_thread(self, thread_id: str) -> None:
-        """删该线程全部 checkpoints/writes（跨文件 = 在自己 .db 内 DELETE）。"""
+        """删该线程全部 checkpoints/writes（跨文件 = 在自己 .db 内 DELETE）。
+
+        #253 生命周期契约（stop-accepting → drain → 安全删除）：
+        - 置 drain 标志后，该线程新操作被 CheckpointSlotDraining 诚实拒绝
+          （旧代会话不得借在途 run 复活）；
+        - 有界 drain 等待在途 lease 全部归还（put/get_tuple/put_writes 完成即
+          释放；list 迭代器耗尽或 GC close 释放）；
+        - drain 超时 → CheckpointDrainTimeout：槽位保持 draining（新操作被诚实
+          拒绝）、连接保留、删除未执行（不强杀旧会话），在途操作归还后自动
+          恢复、可重试删除；
+        - drain 完成后才关闭连接并逐缓存；未知线程 / 缺文件 → no-op（幂等）；
+          删除后同 tid put = 显式创建新会话（新缓存 saver）。
+        """
         tid = str(thread_id or "default")
         self._delete_sidecar(tid)
         with self._lock:
             saver = self._savers.get(tid)
             if saver is not None:
+                self._draining[tid] = "waiting"
+            fname = self._file_map.get(tid)
+        if saver is not None:
+            self._drain(tid)  # 有界等待在途 lease（超时抛 CheckpointDrainTimeout、
+            # 保持 "timeout" 标、连接保留，在途归还后自动恢复）
+            with self._lock:
                 try:
                     saver.delete_thread(tid)
                 finally:
                     saver.conn.close()
-                    del self._savers[tid]
-                return
-            fname = self._file_map.get(tid)
+                    self._savers.pop(tid, None)
+                    self._draining.pop(tid, None)
+            return
         if fname is None:
             return  # 从未见过的线程 → 无文件可动（no-op，不新建）
         path = self._dir / fname
@@ -564,6 +670,9 @@ class RoutingCheckpointer(BaseCheckpointSaver):
             saver = self._savers.get(tid)
         row = None
         if saver is not None:
+            # #253：cached-saver 支路同享 lease 纪律（drain 期诚实拒绝，避免对
+            # 即将关闭的连接跑读操作）
+            self._lease(tid)
             try:
                 with saver.cursor(transaction=False) as cur:
                     row = cur.execute(
@@ -573,6 +682,8 @@ class RoutingCheckpointer(BaseCheckpointSaver):
                     ).fetchone()
             except sqlite3.OperationalError:
                 return 0, 0
+            finally:
+                self._unlease(tid)
         else:
             with self._lock:
                 fname = self._file_map.get(tid)
@@ -670,7 +781,17 @@ class RoutingCheckpointer(BaseCheckpointSaver):
                 return
             self._closed = True
             savers, self._savers = self._savers, {}
-        for saver in savers.values():
+        for tid, saver in savers.items():
+            try:
+                self._drain(tid)  # #253：有界 drain，在途操作诚实完成
+            except CheckpointDrainTimeout:
+                logger.warning(
+                    "close: 线程 %s 在途操作未在 %.1fs 内归还，连接保留",
+                    tid, self._drain_timeout_s,
+                )
+                continue
+            with self._lock:
+                self._draining.pop(tid, None)
             try:
                 saver.conn.close()
             except Exception:  # noqa: BLE001 — 释放尽力而为

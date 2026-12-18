@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import gc
 import os
+import queue
 import re
 import shutil
 import sqlite3
@@ -93,64 +94,111 @@ class _Case:
         self.r = RoutingCheckpointer(str(self.dir / "cp.sqlite"))
 
     def teardown(self) -> None:
-        try:
-            self.r.close()
-        except Exception:  # noqa: BLE001
-            pass
+        _bounded_close(self.r)
         shutil.rmtree(str(self.dir), ignore_errors=True)
-# ---------------------------------------------------------------- G1 closed-DB 竞态
+def _bounded_close(r: RoutingCheckpointer, seconds: float = 5.0) -> None:
+    """尽力为界的 close 释放（守护线程 + 有界 join）。
 
+    修复前：delete_thread/close 可能在在途 lease 上无限挂起（那正是 bug 本身）；
+    守护线程化后 teardown 不连锁阻塞，进程退出统一回收。修复后：close() 自身
+    有界 drain + close，正常立即完成。"""
+    t = threading.Thread(target=r.close, name="i253-closer", daemon=True)
+    t.start()
+    t.join(seconds)
+
+
+# ---------------------------------------------------------------- G1 closed-DB race
 def test_delete_thread_vs_concurrent_put_race():
-    """swarm C2 `delete_thread_vs_put` 原文结构（4 workers × 30 loops × 6 put + main delete/put）。
+    """#253 swarm C2 `delete_thread_vs_put` race, made deterministic.
 
-    GREEN：closed-DB refs = 0、异常类型全部落在白名单、存活行 ≥ 1；
-    RED：ProgrammingError "Cannot operate on a closed database"（C2 实证 3 起）。
+    Pre-fix hazard: RoutingCheckpointer.put/get_tuple/put_writes/list take the
+    SqliteSaver under the router lock, then run the DB op OUTSIDE the lock;
+    delete_thread closes the cached saver's conn (and evicts the cache) inside
+    the same window -> an in-flight put hits the closed conn and raises
+    sqlite3 ProgrammingError "Cannot operate on a closed database" (C2
+    observed 3x at baseline 001b5dc).
+
+    Trigger: the cached saver's put instance method is patched to hold (set
+    an event + sleep) before its real DB work, so delete_thread's close
+    deterministically lands while that put is in flight -- no timing storm,
+    no interpreter crash. The real put then runs against whatever conn state
+    delete_thread left behind: pre-fix closed -> ProgrammingError (RED,
+    honest assertion failure); post-fix the delete drains the in-flight
+    lease first (bounded wait, then close) -> no exception at all (GREEN).
+
+    GREEN: closed-DB refs = 0, all exception types inside the whitelist,
+    surviving rows >= 1 (post-delete put = explicit new session, contract 3);
+    RED: ProgrammingError "Cannot operate on a closed database".
     """
     c = _Case()
     try:
         r = c.r
-        tid, loops, puts_per = "dual-race", 30, 6
-        bar = threading.Barrier(5)  # 4 workers + main
-        w_excs = {w: [] for w in range(4)}
-        m_excs: list[str] = []
+        tid = "dual-race"
+        n_waves = 6
+        hold_s = 0.2  # in-flight put hold; delete's close lands inside it
         cfg = _cfg(tid)
 
-        def worker(wid: int) -> None:
-            for loop in range(loops):
+        def slow_put(orig, ev: threading.Event):
+            """Patch the cached saver's put: hold (event + sleep), then real DB work.
+
+            The hold simulates a long in-flight write crossing the delete/close
+            window; the REAL put still runs unmodified, so the closed-DB hit
+            (if the race exists) happens on the genuine sqlite3 boundary.
+            """
+
+            def _slow(*a, **k):
+                ev.set()
+                time.sleep(hold_s)
+                return orig(*a, **k)
+
+            return _slow
+
+        def ensure_slow(tid_arg: str, ev: threading.Event) -> None:
+            saver = r._saver_for(tid_arg)
+            key = id(saver)
+            orig = saver.__dict__.get("__i253_orig_put")
+            if orig is None:
+                orig = saver.put
+                saver.__dict__["__i253_orig_put"] = orig
+            saver.put = slow_put(orig, ev)
+
+        ensure_slow(tid, threading.Event())  # establish saver instance #0
+        bar = threading.Barrier(2)  # 1 worker + main
+        w_excs: list[str] = []
+        m_excs: list[str] = []
+
+        def worker() -> None:
+            for w in range(n_waves):
                 try:
                     bar.wait(timeout=15)
                 except threading.BrokenBarrierError:
                     pass
-                for j in range(puts_per):
-                    cp = empty_checkpoint()
-                    cp["id"] = f"00000000-0000-7000-8000-{loop:02d}{wid:01d}{j:09d}"
-                    try:
-                        r.put(cfg, cp, {"source": "input", "step": loop}, {})
-                    except Exception as e:  # noqa: BLE001 — 记录竞态结果
-                        w_excs[wid].append(exc_label(e))
+                cp = empty_checkpoint()
+                cp["id"] = f"00000000-0000-7000-8000-{w:012d}"
+                try:
+                    r.put(cfg, cp, {"source": "input", "step": w}, {})
+                except Exception as e:  # noqa: BLE001 - record race outcome
+                    w_excs.append(exc_label(e))
 
-        threads = [
-            threading.Thread(target=worker, args=(w,), name=f"i253-dr-{w}") for w in range(4)
-        ]
-        for t in threads:
-            t.start()
-        for loop in range(loops):
-            try:
-                bar.wait(timeout=15)
-            except threading.BrokenBarrierError:
-                pass
+        t = threading.Thread(target=worker, name="i253-dr", daemon=True)
+        t.start()
+        for w in range(n_waves):
+            ev = threading.Event()
+            ensure_slow(tid, ev)
+            bar.wait(timeout=15)
+            assert ev.wait(15), f"worker put for wave {w} never went in-flight"
             try:
                 r.delete_thread(tid)
             except Exception as e:  # noqa: BLE001
                 m_excs.append(exc_label(e))
+            cp = empty_checkpoint()
+            cp["id"] = f"00000000-0000-7000-8000-m{w:011d}"
             try:
-                cp = empty_checkpoint()
-                cp["id"] = f"00000000-0000-7000-8000-m{loop:011d}"
-                r.put(cfg, cp, {"source": "input", "step": loop}, {})
+                r.put(cfg, cp, {"source": "input", "step": w}, {})
             except Exception as e:  # noqa: BLE001
                 m_excs.append(exc_label(e))
-        join_deadline(threads)
-        all_excs = [e for es in w_excs.values() for e in es] + m_excs
+        join_deadline([t])
+        all_excs = w_excs + m_excs
         for e in all_excs:
             assert _ALLOWED_EXC_RE.match(e), f"unexpected exception type: {e}"
         closed_db_refs = [
@@ -186,7 +234,7 @@ def test_drain_blocks_new_ops_and_iterator_release():
             except Exception as e:  # noqa: BLE001
                 err.append(exc_label(e))
 
-        worker = threading.Thread(target=deleter, name="i253-deleter")
+        worker = threading.Thread(target=deleter, name="i253-deleter", daemon=True)
         worker.start()
         deadline = time.monotonic() + 30.0
         while not r._draining.get(tid):  # 确定性标志（非结果 sleep）
@@ -217,7 +265,10 @@ def test_drain_blocks_new_ops_and_iterator_release():
 
 def test_drain_timeout_abandoned_iterator():
     """弃置迭代器（永不消费）→ delete_thread 有界等待超时：抛 CheckpointDrainTimeout、
-    连接保留（不强杀旧会话）；迭代器释放后（引用计数归零）删除成功、行 0。"""
+    槽位保持 draining（新操作被 CheckpointSlotDraining 诚实拒绝——不释放新操作去
+    与仍持 SqliteSaver 非重入锁的弃置迭代器抢锁 → 防永久死锁，G3 实证）；连接
+    保留（不强杀旧会话）；迭代器释放后（引用计数归零 → GC close → _unlease 自动
+    摘 timeout 标）操作恢复、删除成功、行 0。"""
     root = _TMP_ROOT / uuid.uuid4().hex[:8]
     os.makedirs(str(root), exist_ok=True)
     r = RoutingCheckpointer(str(root / "cp.sqlite"), drain_timeout_s=0.5)
@@ -227,17 +278,40 @@ def test_drain_timeout_abandoned_iterator():
         it = iter(r.list(_cfg(tid)))
         next(it)
         held = [it]  # 弃置：持有引用但不消费
+        q = queue.Queue()
+
+        def deleter() -> None:
+            try:
+                r.delete_thread(tid)
+            except Exception as e:  # noqa: BLE001 - 记录诚实拒绝的类型
+                q.put(e)
+            else:
+                q.put(None)
+
+        t = threading.Thread(target=deleter, name="i253-g3-deleter", daemon=True)
+        t.start()
         try:
-            r.delete_thread(tid)
-        except CheckpointDrainTimeout:
-            pass
-        else:
+            join_deadline([t])
+        except AssertionError:
+            raise AssertionError(
+                "G3：delete_thread 未在有界窗口内完成（join 超时挂起）——应在"
+                " drain_timeout_s 内抛 CheckpointDrainTimeout 而非无界挂起"
+            ) from None
+        res = q.get(timeout=5)
+        if res is None:
             raise AssertionError("delete_thread did not raise CheckpointDrainTimeout")
+        assert isinstance(res, CheckpointDrainTimeout), f"got {exc_label(res)}"
         assert tid in r._savers, "drain timeout must keep the live connection"
-        _put_cp(r, tid, 2)  # 连接仍有效 → 操作允许（draining 标志超时自清）
+        # 根因守护：超时后不放行新操作——弃置迭代器仍存活（持 SqliteSaver 非重入
+        # 锁），放行 put 会与它抢锁 → 永久死锁；正确行为 = 槽位保持 draining、
+        # 新操作被诚实拒绝。
+        with pytest.raises(CheckpointSlotDraining):
+            _put_cp(r, tid, 2)
+        # 弃置生成器帧关闭 → finally → _unlease 自动摘 "timeout" 标 → 槽位自动恢复
         del it
         del held
         gc.collect()
+        _put_cp(r, tid, 2)  # 无在途、无 drain 标志 → 成功
         r.delete_thread(tid)  # 无在途 → 成功
         conn = sqlite3.connect(str(r.file_path(tid)))
         try:
@@ -248,7 +322,7 @@ def test_drain_timeout_abandoned_iterator():
             conn.close()
         assert rows == 0
     finally:
-        r.close()
+        _bounded_close(r)
         shutil.rmtree(str(root), ignore_errors=True)
 
 # ---------------------------------------------------------------- G4 调度器真实清理结果
