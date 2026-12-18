@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1102,6 +1103,18 @@ def _latest_artifact(save_path: Path, task_id: str) -> str | None:
     except OSError:
         return None
     return str(save_path / max(cands)) if cands else None
+
+
+@dataclass(frozen=True)
+class ThreadCleanupOutcome:
+    """#253：定时任务线程清理可区分结果（不再吞异常静默 / 不再谎报「线程已清」）。
+
+    status: "success"=删除真实成功 / "skipped"=前置缺失、未执行清理 /
+    "failed"=删除异常（best-effort 语义不变：失败不上抛，但调用方须按真实状态报词）。
+    """
+
+    status: str
+    reason: str = ""
 
 
 def _cleanup_thread(agent, task_id: str):

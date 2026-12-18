@@ -43,6 +43,15 @@ _HASH_STEPS = (8, 16, 24, 32, 40)
 logger = logging.getLogger(__name__)
 
 
+class CheckpointSlotDraining(RuntimeError):
+    """#253：该线程槽位正在 drain（删除/归档等待在途操作）；本操作被诚实
+    拒绝（busy-reject）：未执行、连接仍有效。旧 run 不得借此复活已删除会话。"""
+
+
+class CheckpointDrainTimeout(RuntimeError):
+    """#253：有界 drain 等待超时（如在途迭代器被弃置）；删除/归档未执行、连接保留。"""
+
+
 def _tid_of(config: Any) -> str:
     """config → thread_id（缺省 "default"；与 langgraph 运行时约定一致）。"""
     conf = (config or {}).get("configurable") or {}
@@ -121,7 +130,7 @@ def _scan_max_checkpoint(conn: sqlite3.Connection, tid: str) -> str:
 class RoutingCheckpointer(BaseCheckpointSaver):
     """按线程路由的 checkpoint 存储门面（实现 BaseCheckpointSaver 全部 8 个接口）。"""
 
-    def __init__(self, checkpoint_db: str | Path) -> None:
+    def __init__(self, checkpoint_db: str | Path, *, drain_timeout_s: float = 30.0) -> None:
         super().__init__()
         # 目录 = checkpoint_db 的 parent（生产默认 {root}/data/checkpoints/checkpoints.sqlite
         # → {root}/data/checkpoints/；原 .sqlite 单文件不再创建）
@@ -132,6 +141,7 @@ class RoutingCheckpointer(BaseCheckpointSaver):
         self._file_map: dict[str, str] = {}             # tid → 文件名（close 后仍保留）
         self._file_owners: dict[str, set[str]] = {}     # 文件名 → 已知 tid 集合
         self._closed = False
+        self._drain_timeout_s = float(drain_timeout_s)  # #253 RED 脚手架：drain 超时配置（行为不变）
         self._migrate_legacy()
         self._seed_owners()
 
