@@ -3,8 +3,14 @@
 定位：gated 工具调用的基础动作解析为 ask（未被 YOLO 短路 / #54 三档判定层
 （S 静默放行 / D 代批拦截）/ 只读启发式 / 显式 deny 定案）时，若当前线程处于
 「替我审批」（ADR-0014 proxy_threads）且 jarvis.json 的 proxy.review 段
-enabled=true，由 LLM 裁决该调用是否可自动放行（escalation-only 一期：
-只开放 ask→allow 提升，critical 一律回落 ask）。裁决 fail-closed：
+enabled=true，由 LLM 裁决该调用是否可自动放行。
+现行 D7 管线（#255 文档修正，不再是「escalation-only 一期」）：
+断路器已触发 → 回落 ask（不调模型 / 不写审计 / 不写缓存）；
+指纹缓存命中 → 复用缓存裁决（不推进断路器）；
+裁决矩阵：low/medium → allow；high → 仅 authorization ∈ {medium, high, critical}
+且 narrow-scope 才 allow，否则 ask；critical → deny（模型否决；每线程 OVERRIDE_CAP=10
+一次性覆盖，耗尽后降级 ask）；枚举越界 / 缺失 → ask（fail-closed）；
+ask 可经二阶段只读探查松动为 allow。断路器仅统计成功的模型裁决。
 模型异常 / JSON 解析失败 / 枚举越界一律回落原审批（ask），绝不自动放行。
 
 入口 = permissions._build_when 的 when 谓词（惰性 import 防循环依赖）；

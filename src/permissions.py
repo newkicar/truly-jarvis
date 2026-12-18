@@ -161,7 +161,12 @@ SHELL_WRAPPER_PREFIXES = {
 def extract_command_prefix(cmd: str) -> str:
     """提取可审批的命令前缀：首 token（小写）；shell 包装两级剥离。
 
-    提取不到（空/引号错配）返回 "*"（调用方回落整工具放行）。
+    回落语义（#255 文档修正，与实现一致）：
+    - 空 / 非 str / 全空白 → "*"（调用方回落整工具放行）；
+    - shlex 引号错配（ValueError）→ 回落空格切分，首 token 原样返回
+      （可能保留引号字符，如 '"git'）——带引号前缀经 fnmatch 匹配不到
+      任何真实命令，保守不产生意外宽泛授权；
+    - shell 包装内部命令为空 → "*"。
     """
     if not isinstance(cmd, str) or not cmd.strip():
         return "*"
@@ -1021,7 +1026,9 @@ def approve_prefix(state: dict, prefix: str, *, tool: str = "execute") -> None:
 
     字符串规则先升格为 {"*": 原值}（保持原语义），再追加前缀规则；
     fnmatch 最后匹配胜出（前缀规则追加在尾部，命中即 allow）。
-    prefix 为 "*" 或提取不到 → 回落整工具 allow。
+    prefix 为 ("", "*", "全") → 回落整工具 allow（与 always_approve 语义对齐）；
+    带引号字符的前缀（如 shlex 错配产物 '"git'）写键 f"{prefix} *"（如 '"git *'），
+    fnmatch 匹配不到真实命令 → 保守，不产生意外宽泛授权。
     """
     prefix = (prefix or "").strip()
     if prefix in ("", "*", "全"):

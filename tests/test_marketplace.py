@@ -345,6 +345,26 @@ class TestInstallUrl:
         assert "不安全路径" in r.message
         assert not (sb.plugins_dir / "alpha").exists()
 
+
+    def test_unwritable_temp_fails_clean_no_partial_install(self, sb, monkeypatch):
+        """SW-L-5（#255）：系统 Temp 不可写（mkdtemp 抛 PermissionError）→
+        明确可操作错误，无半安装，异常不外泄。"""
+        import tempfile
+
+        def _raise(prefix: str = "", **_kw):
+            raise PermissionError(13, "Permission denied", prefix or "<temp>")
+
+        monkeypatch.setattr(tempfile, "mkdtemp", _raise)
+        payload = _make_targz(top_dir="epsilon", manifest="epsilon")
+        r = install_marketplace_entry(
+            sb.root, _entry("epsilon", {"type": "url", "url": "https://ex.com/epsilon.tar.gz"}),
+            permissions={"marketplace": "allow"}, fetcher=self._fetch(payload))
+        assert not r.ok
+        assert r.reason == "staging-unavailable"
+        assert "temp" in r.message.lower()
+        assert "PermissionError" in r.message
+        assert not (sb.plugins_dir / "epsilon").exists()
+
     def test_url_manifest_missing_aborts(self, sb):
         payload = _make_zip({"alpha/hello.txt": b"hi"})
         r = install_marketplace_entry(
