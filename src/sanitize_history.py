@@ -40,13 +40,31 @@ REMOVE_ALL_MESSAGES 整表重写 messages 通道——清洗结果随 checkpoint
 本中间件为自定义中间件，拼在 core（PatchToolCalls 等）之后执行，运行时会看到
 合成 ToolMessage 已就位，成对删除后历史恒满足「每个 tool_call_id 必须有对应
 前置 assistant 工具调用」约束。
+
+Issue #252（SW-R-3/L-3）raw/parsed 配对归一化：
+- **规范化优先级**：先用上游 ``langchain_core`` 的 ``default_tool_parser`` 把
+  ``additional_kwargs["tool_calls"]``（raw wire 形态）解析成合法 ToolCall，再与
+  parsed ``.tool_calls`` 合并；冲突时以 parsed 为准。raw 条目不可成为合法调用
+  （坏 JSON arguments / 缺 name / 非字符串 id）→ 判定 dirty，成对丢弃（调用与其
+  结果一起删除，不伪造成功结果、不重执行工具回填）。
+- **raw-only 晋升**：raw 里*合法*且被某个 ToolMessage 引用、但不在 parsed 集合
+  的调用 → 晋升进 ``.tool_calls``（否则其合法 ToolMessage 会被当悬空孤儿删除，
+  制造新的 400 面）。
+- **配对基准 = 实际保留/发送的调用批次**：按消息顺序，ToolMessage 的
+  ``tool_call_id`` 属于任意一个「实际发送」批次（各 AI 消息保留/晋升后的调用）
+  即原位保留，不重排历史；重复 id 全部保留（不盲删合法结果）；跨批次错序
+  （反向引用）保留。
+- **幂等**：二次清洗对已清洗历史返回 None；输入对象零 mutation（重建新实例，
+  保留的 ToolMessage 维持原实例）。
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, RemoveMessage, ToolMessage
+from langchain_core.messages.tool import default_tool_parser
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 
@@ -65,31 +83,59 @@ def _bad_call(tc: Any) -> bool:
     return False
 
 
-def _bad_raw_call(tc: Any) -> bool:
-    """``additional_kwargs["tool_calls"]`` 里的原始 OpenAI 调用是否脏。
+def _raw_entry_to_lc(entry: Any) -> dict | None:
+    """raw wire 条目 → 上游 ToolCall dict；不可成为合法调用 → None。
 
-    langchain_openai 的 ``_convert_message_to_dict`` 在 ``.tool_calls`` 为空时
-    把 ``additional_kwargs["tool_calls"]`` **原样透传**（只裁剪键名，不做类型
-    校验）——流式中断残留的 ``id: None`` / int 型 id 在这里躲过 ``_bad_call``，
-    下一轮请求被网关拒收（"Expected 'id' to be a string."）。
+    走上游 ``default_tool_parser``（与 langchain_openai 构造时同一解析路径）：
+    坏 JSON arguments / 缺 function·name / 非字符串空 id 的条目不可修复，返回
+    None（调用方据此判定 dirty，成对丢弃，不伪造）。合法 dict 型 arguments 先
+    ``json.dumps`` 归一成 wire 字符串再解析。
     """
-    if not isinstance(tc, dict):
-        return True
-    if not isinstance(tc.get("id"), str) or not tc["id"]:
-        return True
-    fn = tc.get("function")
+    if not isinstance(entry, dict):
+        return None
+    cid = entry.get("id")
+    if not isinstance(cid, str) or not cid:
+        return None
+    fn = entry.get("function")
     if not isinstance(fn, dict):
-        return True
-    return not isinstance(fn.get("name"), str) or not fn["name"]
+        return None
+    name = fn.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    args = fn.get("arguments", "{}")
+    if args is None:
+        args = "{}"
+    elif not isinstance(args, str):
+        try:
+            args = json.dumps(args)
+        except (TypeError, ValueError):
+            return None
+    parsed, _invalid = default_tool_parser(
+        [dict(entry, function={"name": name, "arguments": args})]
+    )
+    if not parsed:
+        return None
+    return None if _bad_call(parsed[0]) else parsed[0]
 
 
-def _raw_calls_dirty(msg: AIMessage) -> bool:
-    raw = msg.additional_kwargs.get("tool_calls")
+def _raw_pairs(raw: Any) -> tuple[list, bool]:
+    """raw ``additional_kwargs["tool_calls"]`` → [(解析后 ToolCall, 原 wire 条目)]。
+
+    不可成为合法调用的条目置 dirty=True（连同其结果成对丢弃）。
+    """
     if raw is None:
-        return False
+        return [], False
     if not isinstance(raw, list):
-        return True
-    return any(_bad_raw_call(tc) for tc in raw)
+        return [], True
+    pairs: list = []
+    dirty = False
+    for entry in raw:
+        lc = _raw_entry_to_lc(entry)
+        if lc is None:
+            dirty = True
+        else:
+            pairs.append((lc, entry))
+    return pairs, dirty
 
 
 # 网关 chat-completions 请求 content 可接受的块类型（vLLM 实测支持列表；
@@ -140,26 +186,69 @@ def _normalize_content(msg: AIMessage) -> tuple[Any, bool]:
     return (kept if kept else ""), True
 
 
-def _valid_call_ids(messages):
-    """全历史 AI 消息中*合法* tool_call 的 id 集合（id、name 均为非空字符串）。"""
-    ids = set()
-    for msg in messages:
-        if isinstance(msg, AIMessage):
-            for tc in msg.tool_calls:
-                if not _bad_call(tc):
-                    ids.add(tc["id"])
-    return ids
+def _normalize_ai(msg: AIMessage, tm_refs: set) -> tuple[AIMessage, list, bool]:
+    """单条 AIMessage 归一化 → (新/原实例, 实际发送调用 id 列表, 是否变化)。
+
+    优先级：parsed（``.tool_calls`` 去脏）为基；raw wire 里「合法且被 TM 引用但
+    不在 parsed」的调用晋升；raw 与其 parsed 版重复且已被 TM 引用 → 去重；未引用
+    的合法 raw 调用在 keep 非空时原样留在 additional_kwargs（合法信息不丢）；
+    坏 raw（不可修复）连同其结果成对丢弃。
+    """
+    parsed = list(msg.tool_calls) if isinstance(msg.tool_calls, list) else []
+    parsed_clean = [tc for tc in parsed if not _bad_call(tc)]
+    parsed_ids = {tc.get("id") for tc in parsed_clean if isinstance(tc, dict)}
+    pairs, raw_dirty = _raw_pairs(msg.additional_kwargs.get("tool_calls"))
+
+    promoted: list = []
+    seen: set = set()
+    for lc, _entry in pairs:
+        rid = lc.get("id")
+        if rid in tm_refs and rid not in parsed_ids and rid not in seen:
+            promoted.append(lc)
+            seen.add(rid)
+    raw_redundant = any(
+        lc.get("id") in parsed_ids and lc.get("id") in tm_refs
+        for lc, _entry in pairs
+    )
+
+    new_content, content_changed = _normalize_content(msg)
+    changed = (
+        bool(msg.invalid_tool_calls)
+        or len(parsed_clean) != len(parsed)
+        or raw_dirty
+        or raw_redundant
+        or bool(promoted)
+        or content_changed
+    )
+    if not changed:
+        return msg, [k.get("id") for k in parsed_clean], False
+
+    keep = [*parsed_clean, *promoted]
+    kept_ids = {k.get("id") for k in keep}
+    # 未引用的合法 raw 调用：keep 非空时原样留在 additional_kwargs（合法信息不丢），
+    # keep 为空时丢弃（避免孤立 raw 触发 raw-fallback 序列化）。
+    preserved = [entry for _lc, entry in pairs if _lc.get("id") not in kept_ids] if keep else []
+    rebuilt = _rebuild_ai(
+        msg,
+        keep,
+        content=(new_content if content_changed else None),
+        preserved_raw=preserved,
+    )
+    return rebuilt, [k.get("id") for k in keep], True
 
 
-def _rebuild_ai(msg, keep_calls, content=None):
-    """重建 AIMessage：保留 id/response_metadata，丢弃脏调用。
+def _rebuild_ai(msg, keep_calls, content=None, preserved_raw=None):
+    """重建 AIMessage：保留 id/response_metadata，只留合法调用。
 
-    同时清掉 additional_kwargs 里可能残留的原始 tool_calls 列表，防御脏数据
-    经其他路径再次混入 OpenAI 请求。content 非 None 时以归一化后的块列表替换
-    （content part 清洗，与工具调用清洗同一次重建完成）。
+    ``content`` 非 None 时以归一化后的块列表替换（content part 清洗同一次重建）。
+    ``preserved_raw`` 是必须原样留在 ``additional_kwargs["tool_calls"]`` 的合法
+    wire 条目（未被 parsed 覆盖、且不与 keep 重复的未引用 raw 调用）；为空则丢弃
+    残留 raw，防脏数据经其他路径再次混入 OpenAI 请求。
     """
     extra = dict(msg.additional_kwargs)
     extra.pop("tool_calls", None)
+    if preserved_raw:
+        extra["tool_calls"] = list(preserved_raw)
     return AIMessage(
         content=(msg.content if content is None else content),
         additional_kwargs=extra,
@@ -173,49 +262,50 @@ def _rebuild_ai(msg, keep_calls, content=None):
 def sanitize_messages(messages):
     """清洗消息历史；无需清洗时返回 None（零开销）。
 
-    - 含 ``invalid_tool_calls`` 或空调用的 AIMessage 重建（保留 id/合法
-      tool_calls，清空 invalid_tool_calls）；
-    - AIMessage.content 块列表含网关不接受的 part（tool_call/未知类型）→
-      归一化丢弃（text/多模态/thinking 保留），工具语义由 tool_calls 字段承载；
-    - ``tool_call_id`` 为空/None 或不在全历史合法调用 id 集合中的 ToolMessage
-      移除（合成结果 / 孤儿 / 挂空悬全覆盖）；
-    - 其余消息原样保留原顺序与 id。
+    - 先归一化每条 AIMessage（parsed 去脏 + raw 经上游解析晋升/去重/成对丢弃 +
+      content part 归一化），保留 id/合法 tool_calls/response_metadata；
+    - 配对基准 = 各 AI 消息「实际保留/发送」的调用批次（按消息顺序、不重排历史）：
+      ``tool_call_id`` 为空/非字符串 或不属于任意一个实际发送批次的 ToolMessage
+      成对移除（合成结果 / 孤儿 / 悬挂 / 坏调用结果全覆盖，重复 id 全留）；
+    - 不伪造成功 ToolMessage、不重执行工具回填；清洗幂等，输入对象零 mutation；
+    - 其余消息原样保留原顺序与 id（保留的 ToolMessage 维持原实例）。
     """
-    valid_ids = _valid_call_ids(messages)
+    tm_refs = {
+        m.tool_call_id
+        for m in messages
+        if isinstance(m, ToolMessage)
+        and isinstance(m.tool_call_id, str)
+        and m.tool_call_id
+    }
 
-    kept = []
+    ai_new: list = []
+    ai_sent: list = []
     changed = False
     for msg in messages:
         if isinstance(msg, AIMessage):
-            new_content, content_changed = _normalize_content(msg)
-            dirty = (
-                bool(msg.invalid_tool_calls)
-                or any(_bad_call(tc) for tc in msg.tool_calls)
-                or _raw_calls_dirty(msg)
-                or content_changed
-            )
-            if dirty:
-                kept.append(
-                    _rebuild_ai(
-                        msg,
-                        [tc for tc in msg.tool_calls if not _bad_call(tc)],
-                        content=(new_content if content_changed else None),
-                    )
-                )
-                changed = True
-            else:
+            new_msg, sent_ids, msg_changed = _normalize_ai(msg, tm_refs)
+            ai_new.append(new_msg)
+            ai_sent.append(sent_ids)
+            changed = changed or msg_changed
+        else:
+            ai_new.append(msg)
+            ai_sent.append(None)
+
+    kept = []
+    for slot, msg in enumerate(messages):
+        if isinstance(msg, AIMessage):
+            kept.append(ai_new[slot])
+            continue
+        if isinstance(msg, ToolMessage):
+            tci = msg.tool_call_id
+            if isinstance(tci, str) and tci and any(tci in s for s in ai_sent if s):
                 kept.append(msg)
-        elif isinstance(msg, ToolMessage):
-            if not msg.tool_call_id or msg.tool_call_id not in valid_ids:
-                changed = True
             else:
-                kept.append(msg)
+                changed = True
         else:
             kept.append(msg)
 
-    if not changed:
-        return None
-    return kept
+    return None if not changed else kept
 
 
 class SanitizeHistoryMiddleware(AgentMiddleware):

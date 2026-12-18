@@ -1370,3 +1370,23 @@ def test_run_agent_turn_records_usage_per_thread():
 
     assert ok.ok is True
     assert usage.UNLABELED in usage.snapshot("t-rec")["models"]
+
+
+def test_i252_missing_tool_call_id_gateway_family():
+    """#252 SW-L-3: 'missing field tool_call_id' 400（空/悬挂 tool_call_id 的
+    触发面，before_model 可清洗）应识别为网关清洗族并给出自愈指引；措辞不承诺
+    下一轮必然成功。"""
+    from src.streaming import format_agent_error
+
+    class Exc400(Exception):
+        def __init__(self, m):
+            super().__init__(m)
+            self.status_code = 400
+
+    out = format_agent_error(Exc400("HTTP 400: missing field tool_call_id"))
+    assert "自愈" in out, "missing field tool_call_id 应走网关清洗族自愈文案"
+    assert "下一轮" in out
+    assert "/delete-session" in out
+    assert "自动清洗" not in out
+    out2 = format_agent_error(Exc400("HTTP 400: model not found"))
+    assert "自愈" not in out2, "通用 400 不得给清洗族自愈文案"

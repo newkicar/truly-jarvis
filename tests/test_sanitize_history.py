@@ -7,6 +7,8 @@ AIMessage；下一轮 langchain_openai 把坏参数原样透传给网关 → 400
 Seam: src.sanitize_history.sanitize_messages / SanitizeHistoryMiddleware，
 以及 build_agent 整图两轮调用的历史自愈。
 """
+import copy
+import json
 import os
 import shutil
 import tempfile
@@ -18,6 +20,7 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, Tool
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
+from langgraph.types import Command
 
 from src.agent import build_agent
 from src.sanitize_history import SanitizeHistoryMiddleware, sanitize_messages
@@ -438,3 +441,239 @@ def test_sanitize_messages_all_unsupported_parts_become_empty_content():
     assert out[0].content == ""
     assert out[0].tool_calls[0]["id"] == "call_9"
     assert isinstance(out[1], ToolMessage)
+
+# ============ Issue #252 (SW-R-3/L-3): raw/parsed 配对归一化边界 ============
+
+
+def test_i252_raw_only_valid_call_kept_with_result():
+    """SW-B-03: 合法 tool_call 只存在于 additional_kwargs（raw），其 id 不在 parsed
+    集合 → 旧实现把它的合法 ToolMessage 当孤儿删除（新 400 面）。修复后 raw 经
+    上游解析晋升 + 成对保留；二次清洗幂等。"""
+    ai = AIMessage.model_construct(
+        content="", id="a1", tool_calls=[],
+        additional_kwargs={"tool_calls": [
+            {"id": "r1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+        ]},
+        response_metadata={},
+    )
+    tm = ToolMessage(content="ok", tool_call_id="r1", name="f", id="t1")
+    out = sanitize_messages([ai, tm])
+    assert out is not None
+    assert [m.id for m in out] == ["a1", "t1"], "raw-only 合法调用与其结果必须成对保留"
+    ai_out = out[0]
+    assert [tc["id"] for tc in ai_out.tool_calls] == ["r1"], "raw-only 合法调用应晋升"
+    assert out[1] is tm
+    assert sanitize_messages(list(out)) is None, "二次清洗幂等"
+
+
+def test_i252_rebuild_no_reverse_orphan():
+    """反向孤儿防护：脏 parsed 调用（int id）+ 合法 raw 调用 r1（有合法结果）。
+    脏调用丢弃、r1 晋升、结果保留；不得出现『调用删了结果留着 / 结果删了调用留着』。"""
+    ai = AIMessage.model_construct(
+        content="", id="a2",
+        tool_calls=[{"name": "ls", "args": {}, "id": 42, "type": "tool_call"}],
+        additional_kwargs={"tool_calls": [
+            {"id": "r1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+        ]},
+        invalid_tool_calls=[], response_metadata={},
+    )
+    tm = ToolMessage(content="ok", tool_call_id="r1", name="f", id="t2")
+    out = sanitize_messages([ai, tm])
+    assert out is not None
+    assert [m.id for m in out] == ["a2", "t2"]
+    assert [tc["id"] for tc in out[0].tool_calls] == ["r1"]
+    assert sanitize_messages(list(out)) is None, "二次清洗幂等"
+
+
+def test_i252_duplicate_tool_call_ids_keep_all():
+    """重复 id 网关行为未实证 → 不盲删合法结果：重复调用与其结果全部保留（零改动）。"""
+    a1 = AIMessage(content="", id="a1", tool_calls=[{"name": "ls", "args": {}, "id": "c1", "type": "tool_call"}])
+    a2 = AIMessage(content="", id="a2", tool_calls=[{"name": "ls", "args": {}, "id": "c1", "type": "tool_call"}])
+    t1 = ToolMessage(content="x", tool_call_id="c1", id="t1")
+    t2 = ToolMessage(content="y", tool_call_id="c1", id="t2")
+    assert sanitize_messages([a1, a2, t1, t2]) is None
+
+
+def test_i252_out_of_order_backward_ref_kept():
+    """跨批次错序（反向引用）：TM(c2) 先于其调用 c2 出现。配对基准是『调用被实际
+    保留/发送』而非消息位置 → c2 被保留 ⇒ 结果原位保留（清洗器不重排历史；
+    错序历史可能被 provider 拒收的残余风险在 PR 记录）。"""
+    a1 = AIMessage(content="", id="a1", tool_calls=[{"name": "ls", "args": {}, "id": "c1", "type": "tool_call"}])
+    tm = ToolMessage(content="x", tool_call_id="c2", id="tm")
+    a2 = AIMessage(content="", id="a2", tool_calls=[{"name": "ls", "args": {}, "id": "c2", "type": "tool_call"}])
+    t2 = ToolMessage(content="y", tool_call_id="c1", id="t2")
+    assert sanitize_messages([a1, tm, a2, t2]) is None
+
+
+def test_i252_raw_malformed_arguments_dropped_pairwise():
+    """raw 坏 JSON arguments（流式截断）不可修复 → 调用与其结果成对丢弃；
+    不伪造成功结果、不重执行工具。"""
+    ai = AIMessage(
+        content="", id="a5",
+        additional_kwargs={"tool_calls": [
+            {"id": "x1", "type": "function", "function": {"name": "f", "arguments": "{broken"}},
+        ]},
+    )
+    tm = ToolMessage(content="ok", tool_call_id="x1", name="f", id="t5")
+    out = sanitize_messages([ai, tm])
+    assert out is not None
+    assert [m.id for m in out] == ["a5"], "坏 arguments 调用的结果应成对移除（孤儿）"
+    assert out[0].tool_calls == []
+    assert sanitize_messages(list(out)) is None, "二次清洗幂等"
+
+
+def test_i252_idempotent_second_pass_and_input_not_mutated():
+    """混合：脏 parsed（空调用）+ 合法 raw r9（无结果引用 → 原样保留）+
+    空 tool_call_id 的孤儿结果移除；response_metadata 保真；输入对象零改动；
+    二次 pass 返回 None。"""
+    ai = AIMessage.model_construct(
+        content="", id="a9",
+        tool_calls=[
+            {"name": "ls", "args": {}, "id": "c1", "type": "tool_call"},
+            {"name": "", "args": {}, "id": "", "type": "tool_call"},
+        ],
+        additional_kwargs={"tool_calls": [
+            {"id": "r9", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+        ]},
+        invalid_tool_calls=[], response_metadata={"model_name": "m"},
+    )
+    tm = ToolMessage(content="ok", tool_call_id="c1", id="t1")
+    tm_empty = ToolMessage.model_construct(content="?", tool_call_id="", id="t_empty")
+    snap = copy.deepcopy([ai, tm, tm_empty])
+    out = sanitize_messages([ai, tm, tm_empty])
+    assert out is not None
+    assert [m.id for m in out] == ["a9", "t1"]
+    fixed = out[0]
+    assert [tc["id"] for tc in fixed.tool_calls] == ["c1"]
+    assert fixed.response_metadata == {"model_name": "m"}, "response_metadata 保真"
+    assert [e["id"] for e in fixed.additional_kwargs.get("tool_calls", [])] == ["r9"], "未被引用的合法 raw 调用原样保留"
+    assert ai == snap[0] and ai.additional_kwargs == snap[0].additional_kwargs, "输入 AIMessage 被改动"
+    assert tm == snap[1], "输入 ToolMessage 被改动"
+    assert sanitize_messages(list(out)) is None, "二次清洗幂等"
+
+
+def test_i252_serialized_payload_protocol_legal():
+    """假网关校验：清洗后每条消息过真实 langchain_openai 序列化器
+    （_convert_message_to_dict）→ 请求 JSON 协议合法：调用 id/name 非空字符串、
+    arguments 可 json.loads、content part 在网关可接受集合内、tool 消息 tci
+    非空且属于实际发送调用集。"""
+    from langchain_openai.chat_models.base import _convert_message_to_dict
+    from src.sanitize_history import _KEEP_CONTENT_TYPES
+
+    ai = AIMessage.model_construct(
+        content=[
+            {"type": "thinking", "thinking": "hmm", "id": 7},
+            {"type": "tool_call", "id": "c_g", "name": "ls", "args": {}},
+        ],
+        id="a7",
+        tool_calls=[
+            {"name": "ls", "args": {}, "id": 42, "type": "tool_call"},
+            {"name": "ls", "args": {}, "id": "c_g", "type": "tool_call"},
+        ],
+        invalid_tool_calls=[
+            {"type": "invalid_tool_call", "name": "f", "args": "{broken", "id": "call_bad", "error": "Unterminated"},
+        ],
+        additional_kwargs={"tool_calls": [
+            {"id": "r9", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+        ]},
+        response_metadata={"model_name": "m"},
+    )
+    tms = [
+        ToolMessage(content="ok", tool_call_id="c_g", id="tg"),
+        ToolMessage(content="ok", tool_call_id="r9", id="tr9"),
+        ToolMessage.model_construct(content="?", tool_call_id=42, id="t42"),
+    ]
+    out = sanitize_messages([ai, *tms])
+    assert out is not None
+    assert [m.id for m in out] == ["a7", "tg", "tr9"], "42 及其结果丢弃；c_g + r9 成对保留"
+    sent_ids = [tc["id"] for tc in out[0].tool_calls]
+    assert "c_g" in sent_ids and "r9" in sent_ids
+    for m in out:
+        payload = _convert_message_to_dict(m)
+        if m.type == "ai":
+            for fn_call in payload.get("tool_calls") or []:
+                fn = fn_call["function"]
+                assert isinstance(fn_call["id"], str) and fn_call["id"]
+                assert isinstance(fn["name"], str) and fn["name"]
+                json.loads(fn["arguments"])
+            content = payload.get("content")
+            if isinstance(content, list):
+                assert all(isinstance(b, dict) and b.get("type") in _KEEP_CONTENT_TYPES for b in content)
+        else:
+            assert isinstance(payload.get("tool_call_id"), str) and payload["tool_call_id"]
+            assert payload["tool_call_id"] in sent_ids
+
+
+def test_i252_sqlite_checkpoint_raw_call_survives_hitl_roundtrip(monkeypatch):
+    """验收项：真实 SQLite checkpoint 写→关→重开；raw-only 合法调用经自愈 +
+    HITL resume 后仍在持久化历史里（不删正常信息）；无额外工具副作用（raw 调用
+    未执行、结果未伪造）；重开后二次清洗零开销。"""
+    base = Path(tempfile.gettempdir()) / f"jarvis_i252_{os.getpid()}_{int(time.time() * 1000)}"
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        monkeypatch.setenv("JARVIS_HOME", str(base / "jh"))
+        cfg = make_fake_config(base)
+
+        class RawPoisonFake(BaseChatModel):
+            calls: int = 0
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return ChatResult(generations=[ChatGeneration(
+                        message=AIMessage.model_construct(
+                            content="", id="ai_r1",
+                            tool_calls=[{"name": "write_file",
+                                         "args": {"file_path": str(base / "probe.txt"), "content": "hello-issue252"},
+                                         "id": "call_w", "type": "tool_call"}],
+                            invalid_tool_calls=[{"type": "invalid_tool_call", "name": "write_file",
+                                                 "args": "{\"file_path\": \"/workspace/bad.md",
+                                                 "id": "call_bad", "error": "Unterminated"}],
+                            additional_kwargs={"tool_calls": [
+                                {"id": "call_r", "type": "function",
+                                 "function": {"name": "write_file",
+                                              "arguments": json.dumps({"file_path": str(base / "probe_raw.txt"), "content": "raw"})}},
+                            ]},
+                            response_metadata={},
+                        ))])
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+            @property
+            def _llm_type(self) -> str:
+                return "i252-raw-poison-fake"
+
+        model = RawPoisonFake()
+        with SqliteSaver.from_conn_string(str(base / "cp_i252.db")) as saver:
+            agent = build_agent(cfg, model=model, checkpointer=saver)
+            cfg_th = {"configurable": {"thread_id": "i252-t1"}}
+            r1 = agent.invoke({"messages": [HumanMessage(content="round1")]}, cfg_th)
+            pend = r1.get("__interrupt__") or []
+            assert pend, "write_file 默认 ask 应触发 HITL 中断"
+            val = pend[0].value
+            n = len(val["action_requests"]) if isinstance(val, dict) and "action_requests" in val else 1
+            agent.invoke(Command(resume={"decisions": [{"type": "approve"}] * n}), cfg_th)
+        probe = base / "probe.txt"
+        assert model.calls == 2
+        assert probe.exists() and probe.read_text(encoding="utf-8") == "hello-issue252"
+        assert not (base / "probe_raw.txt").exists(), "raw-only 调用不得被执行/伪造"
+
+        with SqliteSaver.from_conn_string(str(base / "cp_i252.db")) as saver2:
+            agent2 = build_agent(cfg, model=RawPoisonFake(), checkpointer=saver2)
+            live = agent2.get_state(cfg_th).values["messages"]
+        assert not any(isinstance(m, AIMessage) and m.invalid_tool_calls for m in live), "重开后 invalid_tool_calls 仍残留"
+        assert not any(isinstance(m, ToolMessage) and not (isinstance(m.tool_call_id, str) and m.tool_call_id) for m in live)
+        raw_ids = [
+            tc.get("id")
+            for m in live if isinstance(m, AIMessage)
+            for tc in (m.additional_kwargs.get("tool_calls") or [])
+            if isinstance(tc, dict)
+        ] + [tc["id"] for m in live if isinstance(m, AIMessage) for tc in m.tool_calls]
+        assert "call_r" in raw_ids, "raw-only 合法调用应在 checkpoint 持久化中幸存"
+        assert not any(isinstance(m, ToolMessage) and m.tool_call_id == "call_r" for m in live), "不得伪造结果"
+        assert sanitize_messages(list(live)) is None, "自愈后状态二次清洗零开销"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
