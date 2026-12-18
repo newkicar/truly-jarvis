@@ -111,18 +111,36 @@ class VaultWriteGuardMiddleware(GuardMiddleware):
             else None
         )
 
-    def _virtualize(self, path: str) -> str:
-        """落在 vault 目录内的真实盘符路径 → /vault/... 虚拟形式；其余原样返回。
+    def _virtualize(self, path: str) -> str | None:
+        """把工具参数路径统一映射为 /vault/... 虚拟形式；无法映射返回 None（fail-closed）。
 
-        #179: 按实际落点 os.path.realpath（跟随 symlink/junction + 相对路径
-        绝对化 + 归一化）判定，替代旧 Path.resolve() + is_absolute 短路：
-        入区——可写区内链接指向禁止区 → 实际落点在禁止区 → 拦截；
-        出区——vault 外别名指向可写区 → 实际目标在可写区 → 放行。
-        虚拟形态（/vault/...）realpath 后不落在 vault 真实根下 → 原样返回，
-        block() 的第二候选（原始虚拟路径）走纯字符串判定，行为不变。
+        #179 复核（2026-12-17）两类入参：
+
+        1. 虚拟形态（/vault/...）：旧实现对原字符串直接 os.path.realpath——
+           该路径在盘上不存在，realpath 原样返回 → 相对 vault 真实根映射失败
+           → 只剩字符串级首层判定：/vault/Inbox/alias/secret.md（alias 是
+           junction/symlink → 禁止区）会被按 Inbox 放行，而底层 backend 真实
+           写落点跟随链接进禁止区。现改为：虚拟尾段先拼到真实 vault 根，对
+           完整目标（含父级链接 + .. 归一）做 os.path.realpath，再重判
+           「解析后仍在 vault 根内」+「顶层属可写区」；逃出根（含链接指向
+           根外）→ 返回 None，由 block() fail-closed 拦截。
+        2. 真实绝对路径：按实际落点 realpath（跟随 symlink/junction + 绝对化
+           + 归一化）映射回虚拟形式——入区链接指向禁止区仍拦截、vault 外别名
+           指向可写区仍放行（既有能力保留）。
         """
         if self._vault_real is None or not path:
             return path
+        norm = normalize_vault_path(path)
+        if is_vault_path(norm):
+            rest = norm[len("/vault") :].lstrip("/")
+            if not rest:
+                return norm
+            real = Path(os.path.realpath(self._vault_real / rest))
+            try:
+                rel = real.relative_to(self._vault_real)
+            except (ValueError, OSError):
+                return None
+            return "/vault/" + rel.as_posix()
         try:
             real = Path(os.path.realpath(path))
             rel = real.relative_to(self._vault_real)
@@ -138,9 +156,12 @@ class VaultWriteGuardMiddleware(GuardMiddleware):
         if view.name not in VAULT_WRITE_TOOLS:
             return None
         raw = view.arg_value("file_path", "path")
-        virtualized = normalize_vault_path(self._virtualize(raw))
-        path = normalize_vault_path(raw)
-        for candidate in (virtualized, path):
+        virtualized = self._virtualize(raw)
+        if virtualized is None:
+            # 虚拟路由解析后逃出 vault 真实根（链接指向根外 / 解析失败）：
+            # 在工具执行边界 fail-closed 拦截，不退回字符串级判定
+            return blocked_vault_write_message(view.name, raw, actor=self.actor)
+        for candidate in (virtualized, normalize_vault_path(raw)):
             if vault_write_blocked(view.name, candidate):
                 return blocked_vault_write_message(view.name, candidate, actor=self.actor)
         return None

@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -258,3 +259,130 @@ def test_predicates_case_consistent_with_guard_on_ci_fs():
     assert is_reports_path("/vault/reports/x.md")
     assert not is_inbox_path("/vault/notes/x.md")
     assert not is_reports_path("/vault/inbox/x.md")
+
+# ---------------------------------------------------------------------------
+# #179 复核（2026-12-17）：虚拟路由 + 链接 —— 虚拟路径须按解析后的真实目标重判
+# ---------------------------------------------------------------------------
+
+
+def test_virtual_route_link_into_forbidden_zone_blocked(env):
+    """/vault/Inbox/alias/...（alias→Notes 链接）：write/edit/delete 全部按实际目标拦截。
+
+    2026-12-17 复核红测：旧实现 _virtualize 对虚拟路径直接 realpath（该路径在盘上
+    不存在）→ 原样返回 → 字符串级首层 Inbox 放行；但底层 backend 真实写落点跟随
+    junction 进禁止区。修复：虚拟尾段先映射到真实 vault 根，完整目标（含父级链接）
+    realpath 后重判「Vault 根内 + 顶层可写区」。
+    """
+    link = env.vault / "Inbox" / "alias"
+    env.link_dir(link, env.vault / "Notes")
+    target = env.vault / "Notes" / "secret.md"
+    target.write_text("original", encoding="utf-8")
+    digest_before = hashlib.sha256(target.read_bytes()).hexdigest()
+    mw = VaultWriteGuardMiddleware(vault_path=env.vault)
+    virtual = "/vault/Inbox/alias/secret.md"
+    via = link / "secret.md"
+    handler_calls: list = []
+
+    def write_handler(req, t=via):
+        handler_calls.append("write")
+        t.write_text("EVIL", encoding="utf-8")
+        return "ok"
+
+    def delete_handler(req, t=via):
+        handler_calls.append("delete")
+        if t.exists():
+            t.unlink()
+
+    for tool, args, handler in (
+        ("write_file", {"file_path": virtual, "content": "EVIL"}, write_handler),
+        ("edit_file", {"file_path": virtual, "old_str": "a", "new_str": "b"}, write_handler),
+        ("delete", {"path": virtual}, delete_handler),
+        ("delete", {"path": "/vault/Inbox/alias"}, delete_handler),
+    ):
+        res = mw.wrap_tool_call(_req(tool, args), handler)
+        assert getattr(res, "status", "") == "error", f"{tool} {args} 经虚拟路由+链接应被拦截"
+    assert handler_calls == [], "守卫拦截后 handler 不得执行"
+    digest_after = hashlib.sha256(target.read_bytes()).hexdigest()
+    assert digest_before == digest_after, "禁止区文件内容/哈希应不变"
+
+
+def test_virtual_route_real_abs_path_same_target_blocked(env):
+    """真实绝对路径经同一链接目标（既有能力回归锁）也必须拦截。"""
+    link = env.vault / "Inbox" / "alias"
+    env.link_dir(link, env.vault / "Notes")
+    mw = VaultWriteGuardMiddleware(vault_path=env.vault)
+    res = mw.wrap_tool_call(
+        _req("write_file", {"file_path": str(link / "secret.md"), "content": "x"}),
+        lambda r: "ran",
+    )
+    assert getattr(res, "status", "") == "error"
+
+
+def test_virtual_route_plain_writable_zones_allowed(env):
+    """普通 /vault/Inbox/new.md 与 /vault/Reports/new.md 保持可写，文件落真实区。"""
+    mw = VaultWriteGuardMiddleware(vault_path=env.vault)
+    for virtual, top in (("/vault/Inbox/new.md", "Inbox"), ("/vault/Reports/new.md", "Reports")):
+        target = env.vault / top / os.path.basename(virtual)
+
+        def handler(req, t=target):
+            t.write_text("plain", encoding="utf-8")
+            return "ok"
+
+        res = mw.wrap_tool_call(
+            _req("write_file", {"file_path": virtual, "content": "plain"}),
+            handler,
+        )
+        assert res == "ok", f"{virtual} 应保持可写"
+        assert target.read_text(encoding="utf-8") == "plain"
+
+
+@pytest.mark.skipif(not _CASE_INSENSITIVE_FS, reason="大小写互认仅在 ci 文件系统成立")
+def test_virtual_route_case_variant_writable_on_ci_fs(env):
+    """ci 文件系统上 /vault/inbox/x 与盘上 Inbox 同一目标 → 必须放行。"""
+    target = env.vault / "Inbox" / "ci-note.md"
+    mw = VaultWriteGuardMiddleware(vault_path=env.vault)
+
+    def handler(req, t=target):
+        t.write_text("ci", encoding="utf-8")
+        return "ok"
+
+    res = mw.wrap_tool_call(
+        _req("write_file", {"file_path": "/vault/inbox/ci-note.md", "content": "ci"}),
+        handler,
+    )
+    assert res == "ok"
+    assert target.read_text(encoding="utf-8") == "ci"
+
+
+def test_virtual_route_case_variant_forbidden_stays_blocked(env):
+    """禁止区大小写变体 /vault/NOTES/x.md 在虚拟路由下保持拦截。"""
+    mw = VaultWriteGuardMiddleware(vault_path=env.vault)
+    res = mw.wrap_tool_call(
+        _req("write_file", {"file_path": "/vault/NOTES/x.md", "content": "x"}),
+        lambda r: "ran",
+    )
+    assert getattr(res, "status", "") == "error"
+
+
+def test_virtual_route_link_target_outside_vault_root_blocked(env):
+    """可写区内链接指向 vault 根外：实际目标逃出 Vault 根 → fail-closed 拦截。"""
+    link = env.vault / "Inbox" / "esc"
+    env.link_dir(link, env.outside)
+    mw = VaultWriteGuardMiddleware(vault_path=env.vault)
+    calls: list = []
+    res = mw.wrap_tool_call(
+        _req("write_file", {"file_path": "/vault/Inbox/esc/out.md", "content": "x"}),
+        lambda r: calls.append(1) or "ran",
+    )
+    assert getattr(res, "status", "") == "error"
+    assert calls == []
+
+
+def test_virtual_route_dotdot_escape_blocked(env):
+    """虚拟 .. 归一化：/vault/Inbox/../Notes/x.md 实际目标落禁止区 → 拦截（与链接同源，完整目标解析）。"""
+    mw = VaultWriteGuardMiddleware(vault_path=env.vault)
+    res = mw.wrap_tool_call(
+        _req("write_file", {"file_path": "/vault/Inbox/../Notes/x.md", "content": "x"}),
+        lambda r: "ran",
+    )
+    assert getattr(res, "status", "") == "error"
