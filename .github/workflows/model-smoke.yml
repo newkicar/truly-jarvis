@@ -1,0 +1,34 @@
+# Issue #256: 真模型冒烟（opt-in，dispatch-only）
+#
+# 设计约束：
+# - 只挂 workflow_dispatch，不挂 push/PR —— 永不阻塞默认 CI；凭据只经 secrets 注入。
+# - 默认 CI/本地全量跑对 tests/test_model_smoke.py 不可见（tests/conftest.py 在
+#   JARVIS_MODEL_SMOKE 未设时把 test_model_smoke*.py 加入 collect_ignore_glob；
+#   不用 pytest marker，避免 unknown-mark 告警）。
+# - 本 workflow 显式置 JARVIS_MODEL_SMOKE=1 并从 secrets 映射
+#   SMOKE_BASE_URL/SMOKE_API_KEY/SMOKE_MODEL_ID → BASE_URL/API_KEY/MODEL_ID，
+#   测试文件缺任一项 env 则 pytest.skip（不 fail）。
+on:
+  workflow_dispatch:
+
+jobs:
+  model-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run opt-in model smoke
+        env:
+          BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+          API_KEY: ${{ secrets.SMOKE_API_KEY }}
+          MODEL_ID: ${{ secrets.SMOKE_MODEL_ID }}
+          JARVIS_MODEL_SMOKE: "1"
+        run: python -m pytest tests/test_model_smoke.py -v --tb=short

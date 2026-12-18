@@ -65,3 +65,9 @@ def _clear_empty_turn_counters():
     clear2 = getattr(_goals, "clear_execute_failures", None)
     if clear2 is not None:
         clear2()
+
+# Issue #256: model-smoke opt-in 门（不用 marker，避免 unknown-mark warning）。
+# 默认（JARVIS_MODEL_SMOKE 未设）tests/test_model_smoke.py 对收集不可见；
+# 仅 model-smoke dispatch workflow（secrets → env）置 1 后可见并执行，缺凭据则内部 pytest.skip。
+if not os.environ.get("JARVIS_MODEL_SMOKE"):
+    collect_ignore_glob = list(globals().get("collect_ignore_glob", [])) + ["test_model_smoke*.py"]
