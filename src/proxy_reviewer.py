@@ -68,6 +68,7 @@ from src.proxy_decide import (
     apply_neutral_as,
     file_floor_hits,
     floor_hits,
+    floor_labels_text,
     normalize_floor_patterns,
     normalize_neutral_as,
     resolve_target_path,
@@ -1022,7 +1023,8 @@ def proxy_neutral_pipeline(
     if hits:
         outcome = "ask"  # 地板命中 = 唯一问人路径
         if is_file and not verdict:
-            note = note or "地板命中（零模型），回落人工审批"
+            # #244: 文件 floor 注记列人读 label（execute 路径字节不变）
+            note = note or "地板命中（零模型）：%s，回落人工审批" % floor_labels_text(hits)
     elif is_file:
         # #176: 文件工具 fail-closed = ask（绝不 deny；最坏情形 = 现状弹窗）
         outcome = ai_verdict_outcome_file(verdict)

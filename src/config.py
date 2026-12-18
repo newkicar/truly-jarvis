@@ -79,10 +79,11 @@ PROXY_REVIEW_DEFAULTS: dict = {
     "policy_extra": "",
     "breaker": {"deny_streak": 3, "deny_in_window": 10, "window": 50},
     "audit_log": "~/.jarvis/logs/proxy-review.jsonl",
-    # #176: LLM 判定层接入文件工具（write_file/edit_file/delete）。缺省关闭；
-    # 开启后文件工具先走零模型 floor（vault/区外/递归删除/编辑体量），
-    # 其余交 LLM 裁决；失败关闭 = 回落人工审批（ask），绝不 deny。
-    "file_tools": False,
+    # #176/#244: LLM 判定层接入文件工具（write_file/edit_file/delete），
+    # 缺省开（/proxy 核心体验）：文件工具先走零模型 floor（vault/区外/递归删除/
+    # 编辑体量/超大写），其余交 LLM 裁决；失败关闭 = 回落人工审批（ask），绝不 deny。
+    # 显式关闭：proxy.review.file_tools=false。
+    "file_tools": True,
     # #176: 按工具的受信路径区（token 解析见 src/proxy_decide.resolve_trusted_roots）；
     # 区外路径命中 floor → 直接人工审批（零模型调用）。
     "file_trusted_roots": {

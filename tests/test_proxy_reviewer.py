@@ -402,20 +402,28 @@ def test_yolo_short_circuit_zero_model(env):
     assert state[PROXY_REVIEW_LAST_KEY] == {}
 
 
-def test_proxy_file_write_never_enters_pipeline(env):
-    """#149 工单 02 双轴不变量：文件工具（write_file/edit_file/delete）不入
-    N 判定流水线——proxy 下根内写维持基础 ask，零模型调用、LAST 保持空。
-
-    （legacy #54 语义「根内写进入 LLM 裁决层」被工单 02 取代：裁决层升级为
-    execute-only N 流水线，文件工具保持 ask 语义逐字节不变。）
-    """
+def test_proxy_file_write_off_skips_pipeline(env):
+    """#244：默认翻转后，file_tools 显式关闭（opt-out）= 旧 #149 工单 02 不变量：
+    文件工具不入 N 判定流水线——proxy 下根内写维持基础 ask，零模型调用、LAST 保持空。"""
     model = FakeModel(content=SAFE_JSON)
-    io, state = _make_state(env, model)
+    io, state = _make_state(env, model, file_tools=False)
     req = _req("write_file", {"file_path": "notes.md", "content": "x"})
-    # 根内 write_file → 基础 ask（流水线不跑）→ when True，模型零调用
     assert io["write_file"]["when"](req) is True
     assert model.calls == 0
     assert state[PROXY_REVIEW_LAST_KEY] == {}
+
+
+def test_proxy_file_write_default_on_enters_pipeline(env):
+    """#244：file_tools 缺省开启（resolve_proxy_review({}) 默认 True）——受信区内
+    write_file 进入 N 流水线：AI 主判 safe(high) → 自动放行（when False），
+    模型 1 次调用，LAST outcome=allow。受信区显式钉到 env.tmp（缺省 trusted_roots
+    不含该目录；不钉则落地板 → 零模型 ask）。"""
+    model = FakeModel(content=SAFE_JSON)
+    io, state = _make_state(env, model, trusted_roots={"write_file": [str(env.tmp)]})
+    req = _req("write_file", {"file_path": "notes.md", "content": "x"})
+    assert io["write_file"]["when"](req) is False
+    assert model.calls == 1
+    assert state[PROXY_REVIEW_LAST_KEY]["outcome"] == "allow"
 
 
 def test_explicit_deny_no_when(env):
