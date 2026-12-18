@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1104,19 +1105,37 @@ def _latest_artifact(save_path: Path, task_id: str) -> str | None:
     return str(save_path / max(cands)) if cands else None
 
 
-def _cleanup_thread(agent, task_id: str):
+@dataclass(frozen=True)
+class ThreadCleanupOutcome:
+    """#253：定时任务线程清理可区分结果（不再吞异常静默 / 不再谎报「线程已清」）。
+
+    status: "success"=删除真实成功 / "skipped"=前置缺失、未执行清理 /
+    "failed"=删除异常（best-effort 语义不变：失败不上抛，但调用方须按真实状态报词）。
+    """
+
+    status: str
+    reason: str = ""
+
+
+def _cleanup_thread(agent, task_id: str) -> ThreadCleanupOutcome:
     """删除定时任务自己的 checkpoint 线程，避免累积污染 /sessions 与 checkpoints 表。
 
-    任务结果已写文件，会话过程无保留价值；失败也不影响（静默跳过）。
-    保留 / 清理决策已上移到调用方（#168：goal 非终态任务保留线程）。
+    任务结果已写文件，会话过程无保留价值；保留 / 清理决策已上移到调用方
+    （#168：goal 非终态任务保留线程）。
+    #253：best-effort 语义不变（失败不上抛、不影响任务处置），但返回可区分的
+    三态 ThreadCleanupOutcome（不再吞异常静默 / 不再无差别 None）——调用方按
+    真实状态报词。
     """
+    if agent is None:
+        return ThreadCleanupOutcome("skipped", "无 agent，未执行线程清理")
     checkpointer = getattr(agent, "checkpointer", None)
     if checkpointer is None:
-        return
+        return ThreadCleanupOutcome("skipped", "agent 无 checkpointer，未执行线程清理")
     try:
         checkpointer.delete_thread(f"sched-{task_id}")
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 — best-effort 不上抛，按真实状态回报
+        return ThreadCleanupOutcome("failed", f"delete_thread 异常: {exc}")
+    return ThreadCleanupOutcome("success", "")
 
 
 def _interrupt_names(interrupts) -> list[str]:
@@ -1214,11 +1233,17 @@ def _dispose_terminate(schedules_dir: Path, rec: dict, action: str, agent=None) 
             "但 pending 记录清除失败（记录仍在；下轮 cron 合并入既有 pending、不会重跑）；"
             "请人工检查磁盘/权限。"
         )
-    # #217: 终态后线程清理同门控（#168 goal 非终态 → 保留；agent 缺省 None 时 _cleanup_thread 静默跳过）。
+    # #217: 终态后线程清理同门控（#168 goal 非终态 → 保留；#253：按 _cleanup_thread
+    # 真实三态报词——仅 success 才说「线程已清」，未执行/失败如实说明，不谎报）。
     thread_note = ""
     if not sched_goals.should_retain_thread(task_id):
-        _cleanup_thread(agent, task_id)
-        thread_note = " + 线程已清"
+        outcome = _cleanup_thread(agent, task_id)
+        if outcome.status == "success":
+            thread_note = " + 线程已清"
+        elif outcome.status == "failed":
+            thread_note = f" + 线程清理失败（{outcome.reason}）"
+        else:
+            thread_note = f" + 线程未清（{outcome.reason}）"
     return (
         f"{task_id}：pending 项已{verdict_text}终结（skipped 终态行 + 记录已清{thread_note}），"
 "待审批工具未执行、无副作用；重跑 = 立即运行或等下轮 cron。"
