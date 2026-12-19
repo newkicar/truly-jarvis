@@ -101,7 +101,7 @@ class PlanModeMiddleware(GuardMiddleware):
         return "plan-mode"
 
     def block(self, view: ToolCallView) -> str | None:
-        from src.permissions import current_turn_tid, side_active
+        from src.permissions import current_turn_tid, dynamic_tools, side_active
 
         tid = current_turn_tid(self.state)
         if effective_mode(self.state, tid) != "plan":
@@ -122,6 +122,15 @@ class PlanModeMiddleware(GuardMiddleware):
                 "会写入 /vault/Inbox/，与「不做任何修改」冲突。研究请用 read_file/grep/"
                 "glob/quick_search 或 execute 只读命令；需沉淀知识时按 Tab 切回 Act 模式"
                 "再 task(knowledge_keeper, …)。"
+            )
+        # #254: 注册的动态工具（MCP 等）在 Plan 模式一律拦——不读第三方
+        # 自报 readOnlyHint annotations（未知/误标能力按未知能力处理）；side
+        # 线程由 SideTaskGuardMiddleware 专属文案拦截，plan 门不 shadow（#178 D1 先例）。
+        if view.name in dynamic_tools(self.state) and not side_active(self.state, tid):
+            return (
+                f"Error: 当前处于 Plan 模式，动态工具 {view.name} 已被禁用。"
+                "（第三方自报只读不受信任，按未知能力处理。）"
+                "完成规划后按 Tab 切回 Act 模式再调用。"
             )
         return None
 

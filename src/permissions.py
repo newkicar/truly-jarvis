@@ -32,6 +32,12 @@ VALID_ACTIONS = ("allow", "ask", "deny")
 # ticket 05: state key holding profile-scoped (non-gated) rule tools.
 EXTRA_RULE_TOOLS_KEY = "extra_rule_tools"
 
+# #254: 动态工具（MCP server 前缀名等）的注册键。
+# 由 main.py 装配点经 register_dynamic_tools 写入；plan/side 门、deny 中间件
+# 与 interrupt_on 拦截面共享该读点；缺省 allow 保 Act 现状（注册即不进门控、
+# 零新审批）。
+DYNAMIC_TOOLS_KEY = "dynamic_tools"
+
 # YOLO 模式（tui-ux12）：线程级免审批。
 # state["yolo_threads"] = 当前开启 YOLO 的 thread_id 集合（app 内共享、纯内存、
 # 不落盘，重启即全关）。on/off 只动集合成员，从不修改 state["tools"] 规则，
@@ -275,6 +281,48 @@ def proxy_active(state: dict, thread_id: str) -> bool:
         return False
     threads = state.get(PROXY_THREADS_KEY)
     return bool(threads is not None and tid in threads)
+
+
+def register_dynamic_tools(
+    state: dict | None,
+    tool_names: list | tuple,
+    permissions: dict | None = None,
+) -> tuple:
+    """#254: 把动态工具（MCP server 名等）注册进共享权限 state。
+    唯一生产调用点 = main.py 装配点（build_permission_interrupts 之后）。
+    幂等（重复名去重）；state["tools"] 中已设规则不被覆盖：permissions
+    参数中该名有显式规则优先写入，否则回落通配 "*" 规则，再缺省 "allow"
+    （保 Act 现状：注册动态工具不进门控，零新审批）。
+    ``tool_names`` 可混入带 ``.name`` 的对象（如 langchain BaseTool）；
+    取不到名字的元被跳过。返回当前完整注册名元组。"""
+    if state is None:
+        return ()
+    permissions = permissions or {}
+    names: list = []
+    for raw in tool_names or ():
+        name = raw if isinstance(raw, str) else getattr(raw, "name", None)
+        if isinstance(name, str) and name:
+            names.append(name)
+    existing = tuple(state.get(DYNAMIC_TOOLS_KEY) or ())
+    state[DYNAMIC_TOOLS_KEY] = tuple(dict.fromkeys(list(existing) + names))
+    tools = state.setdefault("tools", {})
+    for name in names:
+        if name in tools:
+            continue  # 幂等：已设规则不覆盖
+        if name in permissions:
+            tools[name] = permissions[name]
+        elif "*" in permissions:
+            tools[name] = permissions["*"]
+        else:
+            tools[name] = "allow"
+    return state[DYNAMIC_TOOLS_KEY]
+
+
+def dynamic_tools(state: dict | None) -> tuple:
+    """#254: 已注册动态工具名（plan/side 门与 deny 检查共享读点）；缺键 -> ()。"""
+    if not state:
+        return ()
+    return tuple(state.get(DYNAMIC_TOOLS_KEY) or ())
 
 
 def side_open(state: dict, thread_id: str, parent: str) -> None:
@@ -768,6 +816,7 @@ def build_permission_interrupts(
         SIDE_PARENTS_KEY: {},
         SUBAGENT_PENDING_KEY: {},
         EXTRA_RULE_TOOLS_KEY: (),
+        DYNAMIC_TOOLS_KEY: (),
         PROXY_REVIEW_KEY: proxy_review if isinstance(proxy_review, dict) else {},
         PROXY_REVIEW_MODEL_KEY: proxy_review_model,
         PROXY_REVIEW_LAST_KEY: {},
@@ -797,6 +846,7 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
     state.setdefault(SIDE_PARENTS_KEY, {})
     state.setdefault(SUBAGENT_PENDING_KEY, {})
     state.setdefault(EXTRA_RULE_TOOLS_KEY, ())
+    state.setdefault(DYNAMIC_TOOLS_KEY, ())
     state.setdefault(PROXY_REVIEW_KEY, {})
     state.setdefault(PROXY_REVIEW_MODEL_KEY, None)
     state.setdefault(PROXY_REVIEW_LAST_KEY, {})
@@ -818,7 +868,11 @@ def build_permission_interrupts_from_state(state: dict) -> dict:
 
 def _build_interrupt_on(state: dict) -> dict:
     interrupt_on: dict = {}
-    tools = tuple(GATED_TOOLS) + tuple(state.get(EXTRA_RULE_TOOLS_KEY) or ())
+    tools = (
+        tuple(GATED_TOOLS)
+        + tuple(state.get(EXTRA_RULE_TOOLS_KEY) or ())
+        + tuple(state.get(DYNAMIC_TOOLS_KEY) or ())
+    )
     for tool in dict.fromkeys(tools):
         rule = state["tools"].get(tool, state["default"])
         if isinstance(rule, str) and rule == "allow":
@@ -1139,7 +1193,7 @@ class PermissionDenyMiddleware(GuardMiddleware):
 
     def block(self, view: ToolCallView) -> str | None:
         tool = view.name
-        extra = self.state.get(EXTRA_RULE_TOOLS_KEY) or ()
+        extra = tuple(self.state.get(EXTRA_RULE_TOOLS_KEY) or ()) + dynamic_tools(self.state)
         if tool not in GATED_TOOLS and tool not in extra:
             return None
         action = _action_for_args(self.state, tool, view.args)
@@ -1277,7 +1331,8 @@ class PermissionDenyMiddleware(GuardMiddleware):
 
 class SideTaskGuardMiddleware(GuardMiddleware):
     """side 会话工具守卫：side 会话只读（仅读/搜，对标 codex side）。
-    task（sub-agents）与 execute（命令执行）被拦截；读/搜工具放行。
+    task（sub-agents）、execute（命令执行）与已注册动态工具（#254，MCP 等）被拦截；
+    读/搜工具放行（第三方自报只读不受信任）。
 
     挂在主代理 wrap_tool_call / awrap_tool_call（工具执行前），state 与
     interrupt_on 共享同一引用 —— side_open/side_close 即时生效，无需重建 agent。
@@ -1295,15 +1350,19 @@ class SideTaskGuardMiddleware(GuardMiddleware):
         return "side-task-guard"
 
     def block(self, view: ToolCallView) -> str | None:
-        if view.name not in ("task", "execute"):
-            return None
         if not side_active(self.state, _current_turn_tid(self.state)):
             return None
         if view.name == "task":
             return ("Error: side 会话中不可用 sub-agents（task 工具）。"
                     "/side close 返回主线后再用。")
-        return ("Error: side 会话为只读（仅读/搜，对标 codex side），execute 被禁用。"
-                "/side close 返回主线后再执行命令。")
+        if view.name == "execute":
+            return ("Error: side 会话为只读（仅读/搜，对标 codex side），execute 被禁用。"
+                    "/side close 返回主线后再执行命令。")
+        if view.name in dynamic_tools(self.state):
+            return ("Error: 动态工具 " + view.name + " 在 side 会话中被禁用（side 只读，"
+                    "第三方自报只读不受信任，仅放行既有只读工具）。"
+                    "/side close 返回主线后再用。")
+        return None
 
 
 def dump_permissions_json(permissions: dict, json_path: Path) -> None:
