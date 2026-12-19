@@ -117,3 +117,10 @@ issues 与 spec 存于 GitHub Issues（`newkicar/truly-jarvis`，origin），全
   验证 `curl -H "Authorization: token <t>" api.github.com/user` → 200 即 token 可用，然后 `POST /repos/newkicar/truly-jarvis/issues` 提 issue。
 - **诊断技巧**：`cmdkey /list` 查 Windows 凭据管理器有哪些条目；CRED blob 大小可用 P/Invoke `CredRead` 查（blob=0 即条目已空）；`git credential fill` 返回空 ≠ 网络问题，先分清 401（凭据失效）与超时（网络问题）。
 - **可复用资产**：脚本 `Create-GhIssues.ps1` + 内容文件 `issueN.title`/`issueN.md` 在 `.scratch/gh-issues/`（UTF-8 内容文件与 ASCII 脚本分离，避免 PowerShell 编码坑；按 title 查重可幂等重跑）。
+
+
+### 测试纪律（CI 分层与并发，#256 2026-12-19）
+
+- **CI 分层**：ci.yml 三 job——ubuntu `test`（全量非 GUI + GUI 139/134 退出期崩族容忍）；windows `test-windows`（既有 6 文件 win32 路径/进程 guard + #256 追加 7 文件专项：test_issue250_pending_concurrency / test_issue_253_lifecycle / test_sanitize_history / test_scheduler / test_sched_autonomy / test_sched_pending / test_sched_reliability，均不 import PySide6）；`lint`（ruff + C901 门禁）。
+- **真模型冒烟 opt-in**：`.github/workflows/model-smoke.yml` 仅挂 `workflow_dispatch`（不挂 push/PR，永不阻塞默认 CI）；凭据只经 secrets（SMOKE_BASE_URL/SMOKE_API_KEY/SMOKE_MODEL_ID → BASE_URL/API_KEY/MODEL_ID env）注入。`tests/test_model_smoke.py` 默认不可见：tests/conftest.py 尾 `collect_ignore_glob` 门（JARVIS_MODEL_SMOKE 未设即忽略；不用 pytest marker，避免 unknown-mark 告警），可见但缺 env 时内部 pytest.skip。
+- **并发测试纪律**：线程同步一律 threading.Event/Barrier 确定性屏障 + 有界 join（≤30s 量级），不靠 sleep 盲等；新测试禁用 tmp_path/tempfile.mkdtemp（宿主 base temp WinError-5 中毒史，用 os.makedirs 自建目录）；scratch 探针不入 git/CI；本机两个 pytest 不并发（SqliteSaver 锁竞争 + drain 流式 flaky）；scheduler 并发文件的 Windows runner 首跑为注明风险项（确定性同步设计，非门禁）。

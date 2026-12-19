@@ -403,7 +403,12 @@ def test_dispose_approve_resumes_and_writes_artifact(monkeypatch):
     arts = list((cfg.vault_path / "Inbox").glob("t1-*.md"))
     assert len(arts) == 1 and "产物正文" in arts[0].read_text(encoding="utf-8")
     rows = sched_autonomy.read_runs(sdir, "t1")
-    assert rows[-1]["status"] == "ok" and str(arts[0]) in rows[-1]["error"]
+    assert rows[-1]["status"] == "ok"
+    # #256 CI 修复：Windows 上 8.3 短/长名与盘符大小写使同一文件的 str 形式可不同
+    # （GitHub runner 实证 RUNNER~1 vs runneradmin；本机实证 JADE45~1 vs uida0712：
+    # 短名形式 str 包含为 False、os.path.samefile 为 True）；改为文件同一性断言，
+    # 钉「runs ok 行 error 字段记录的就是该产物文件本身」，形式无关、对不同文件仍失败。
+    assert os.path.samefile(rows[-1]["error"], arts[0])
     assert "sched-t1" in cp.deleted  # 非目标任务 → 线程清理
 
 

@@ -166,7 +166,10 @@ jobs:
           set +e
           # 六个路径/进程文件（win32 门控用例在 Windows 上真实执行，ubuntu 上多为 skip）；
           # 均不 import PySide6 → 不触发退出期原生崩溃族，故不做 139/134 容忍。
-          python -X faulthandler -u -m pytest tests/test_file_guard.py tests/test_hard_sandbox.py tests/test_shell_backend.py tests/test_notify_policy.py tests/test_ime_shim.py tests/test_input_probe.py -q --tb=short --timeout=300 2>&1 | tee pytest-output.txt
+          # Issue #256: 追加 7 个 Windows 专项文件（#250 pending 并发 / #253 lifecycle / 400 自愈 / scheduler 四件套）
+          # ——均不 import PySide6（已逐个验证）；ubuntu 对等覆盖由主 job 全量非 GUI 套件提供，故不另开 ubuntu job。
+          # scheduler 并发文件为确定性 Event/Barrier 同步 + 有界 join，Windows runner 首跑注明风险（PR 说明）。
+          python -X faulthandler -u -m pytest tests/test_file_guard.py tests/test_hard_sandbox.py tests/test_shell_backend.py tests/test_notify_policy.py tests/test_ime_shim.py tests/test_input_probe.py tests/test_issue250_pending_concurrency.py tests/test_issue_253_lifecycle.py tests/test_sanitize_history.py tests/test_scheduler.py tests/test_sched_autonomy.py tests/test_sched_pending.py tests/test_sched_reliability.py -q --tb=short --timeout=300 2>&1 | tee pytest-output.txt
           rc=${PIPESTATUS[0]}
           set -e
           # Issue #184: rc 落盘，供 tally（if: always()）与工件上传使用。
