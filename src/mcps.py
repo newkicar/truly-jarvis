@@ -16,6 +16,11 @@
   同步 invoke 会抛 NotImplementedError；load_mcp_tools 自动补同步桥 func
   （_with_sync_bridge）：无 running loop 时 asyncio.run 直接执行，
   有 running loop 时回落专用线程池（_MCP_SYNC_BRIDGE_EXECUTOR）。
+
+动态工具权限注册（#254）：load_mcp_tools 加载的工具在 main.py 装配时经
+permissions.register_dynamic_tools 注册进共享权限 state；plan/side 门对注册名
+硬拦（第三方自报只读 annotations 不受信任），deny 规则与 interrupt_on 拦截面
+同样覆盖；无显式规则时缺省 allow（保持 Act 现有合法能力，零新中间件）。
 """
 import asyncio
 import functools

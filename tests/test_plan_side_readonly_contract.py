@@ -14,10 +14,11 @@ temp 目录 WinError 5 中毒纪律，禁用 tmp_path/mktemp）：
 4. 真实宿主 HardSandbox 能力矩阵诚实性：fs_enforced=True 仅在 Linux Landlock ABI≥1
    （abi_version∈{1,2,3,4}）成立；Windows/非 Linux/旧内核降级路径 fs_enforced=False
    且必附降级 note（不宣称强制只读 FS——越界写只有 P4a 软承诺 + Job 收容）。
-5. D2 边界钉（现状记录，非 harness 缺陷）：MCP 工具名按 server 前缀动态注册
-   （如 git_commit），永不在 PLAN_TOOLS / side 守卫名字集内——运营方挂载的 MCP
-   写工具不受 plan/side 名字集门约束（边界由 permissions deny 规则 + server 行为
-   兜底）。本用例钉死当前行为，防止误读为「MCP 工具已被只读门覆盖」。
+5. D2 边界钉（#254 已解决）：MCP 工具名按 server 前缀动态注册
+   （如 git_commit），经 permissions.register_dynamic_tools（main.py 装配点）
+   注册进共享权限 state；plan/side 门对注册名硬拦（第三方自报
+   readOnlyHint annotations 不受信任，未知/误标能力一律拦），未注册名行为
+   不变（实际写面由 permissions deny 规则 + server 行为兜底）。
 """
 import os
 import shutil
@@ -203,19 +204,31 @@ def test_hard_sandbox_degraded_after_execute_note_once(case_dir):
         assert first == "" and second == ""
 
 
-# ---- 5. D2 边界钉：MCP server 前缀工具在名字集门之外（现状记录）----
+# ---- 5. D2 边界钉：注册的动态工具（MCP server 前缀）被 plan/side 门硬拦（#254）----
 
 
 def test_mcp_prefixed_tools_outside_gate_sets():
-    """D2 已知局限钉：git_commit（MCP server 前缀）不在 PLAN_TOOLS / side 守卫集合。
+    """#254 新契约：注册的动态工具（MCP server 前缀）被 plan/side 门硬拦。
 
-    MCP 工具名动态注册（jarvis.json mcps.servers 即插即拔），名字集门无法枚举——
-    运营方挂载的 MCP 写工具不受 plan/side 名字集门约束（实际写面由 permissions
-    deny 规则 + server 自身行为兜底）。本用例钉死现状，防误读为「MCP 已覆盖」。
+    旧 D2 已知局限（MCP 写工具在名字集门之外）已由 #254 解决：动态工具名经
+    permissions.register_dynamic_tools（main.py 装配点）注册进共享权限 state，
+    plan/side 门读 dynamic_tools(state) 对注册名硬拦（第三方自报只读
+    annotations 不受信任）；未注册名行为不变（门之外，实际写面由
+    permissions deny 规则 + server 行为兜底）。
     """
+    from src.permissions import register_dynamic_tools  # 惰性：RED 修前尚不存在
+
     state = {"thread_id": "t-main"}
     set_mode(state, "plan")
+    register_dynamic_tools(state, ["git_commit"])
     assert "git_commit" not in PLAN_TOOLS
-    assert PlanModeMiddleware(state).block(ToolCallView(name="git_commit", id="c1")) is None
-    guard = SideTaskGuardMiddleware(state)
-    assert guard.block(ToolCallView(name="git_commit", id="c2")) is None
+    assert PlanModeMiddleware(state).block(ToolCallView(name="git_commit", id="c3")) is not None
+
+    side_state = {
+        "thread_id": "t-side",
+        SIDE_THREADS_KEY: {"t-side"},
+        SIDE_PARENTS_KEY: {"t-side": "t-main"},
+    }
+    register_dynamic_tools(side_state, ["git_commit"])
+    guard = SideTaskGuardMiddleware(side_state)
+    assert guard.block(ToolCallView(name="git_commit", id="c4")) is not None

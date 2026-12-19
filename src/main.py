@@ -13,7 +13,7 @@ from src.checkpoint_router import RoutingCheckpointer, install_wal_checkpoint_at
 from src.config import ConfigError, ensure_utf8_stdout, load_config
 from src.config_report import report_config_error
 from src.mcps import load_mcp_tools
-from src.permissions import build_permission_interrupts
+from src.permissions import build_permission_interrupts, register_dynamic_tools
 from src.plugins import load_plugin_wiring
 from src.project_init import run_init_cli
 
@@ -399,6 +399,13 @@ def main(argv=None) -> int:  # noqa: C901
             config.permissions,
             hooks=config.hooks,
             project_root=config.project_root,
+        )
+        # #254: 动态 MCP 工具注册进共享权限 state（plan/side 门 + deny 检查 +
+        # interrupt_on 拦截面）；缺省 allow 保 Act 现状，零新中间件。
+        register_dynamic_tools(
+            permission_state,
+            [getattr(t, "name", None) for t in (mcp_tools or [])],
+            config.permissions,
         )
         agent = build_agent(
             config,
