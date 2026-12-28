@@ -136,7 +136,8 @@ def test_show_text_scrollable_dialog(qapp, monkeypatch):
 def test_theme_switch_recolors_badges(qapp, monkeypatch):
     """#13/extra：切主题后徽标跟随新 token 重着色（零重建）。"""
     monkeypatch.setattr(theme_mod, "save_theme", lambda name: None)
-    monkeypatch.setattr(theme_mod, "apply_theme", lambda app, name: None)
+    # #265 起 apply_theme 带 scale 缺省参；#266 启动路径 3 参调用——stub 同步收编
+    monkeypatch.setattr(theme_mod, "apply_theme", lambda app, name, scale=None: None)
 
     win, p, rt, home = _win(qapp)
     try:
