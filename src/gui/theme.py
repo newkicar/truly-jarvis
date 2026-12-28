@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import re
+import weakref
 from pathlib import Path
 from string import Template
+
+from PySide6.QtGui import QFont
 
 THEMES = ("dark", "light", "tokyo-night", "nord", "gruvbox", "dracula", "catppuccin")
 DEFAULT = "dark"
@@ -492,13 +495,41 @@ def scaled_px(n: int, scale: float | None = None) -> int:
 _applied: str = DEFAULT
 _applied_scale: float = DEFAULT_SCALE
 
+# app 级字体缩放（#268）：base 字体按 app 实例缓存（WeakKeyDictionary，首apply 捕获）——
+# 幂等不叠乘；scale=1.0 → setFont(base) 等值短路零副作用（#265 零回归契约）。
+_base_fonts: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _apply_app_font(app) -> None:
+    """app font = base × 当前系数（在 setStyleSheet 之前调用）。
+
+    QSS 规则未声明 font-size 的元素（输入框/对话气泡/树列表/菜单）回落 app font——
+    此桥让缩放内核覆盖到它们。qtbase 语义：setFont 单独只更新顶层 widget
+    （ApplicationFontChange 通用 widget 不处理），随后的 setStyleSheet 重放触发全局
+    re-polish，子 widget 按 app font 重新解析字体（offscreen 探针实证）。
+    QSS 显式 font-size 元素仍取 QSS 缩放值（style engine 优先级压过继承），分工不变。"""
+    base = _base_fonts.get(app)
+    if base is None:
+        base = QFont(app.font())
+        _base_fonts[app] = base
+    f = QFont(base)
+    if base.pixelSize() > 0:  # pixel-font 平台（部分 Linux 配置）按 px 缩放
+        f.setPixelSize(_scaled_px(base.pixelSize(), _applied_scale))
+    else:
+        f.setPointSizeF(base.pointSizeF() * _applied_scale)
+    app.setFont(f)
+
 
 def apply_theme(app, theme: str, scale: float | None = None) -> None:
-    """整表重放 QSS（零重建）。scale=None 保持当前系数（切主题不重置缩放）。"""
+    """整表重放 QSS（零重建）。scale=None 保持当前系数（切主题不重置缩放）。
+
+    #268：setStyleSheet 前先收口 app font = base × 系数——重放触发全局 re-polish，
+    QSS 无显式字号元素随 app font 缩放（输入框/气泡/树列表/菜单一次全覆盖）。"""
     global _applied, _applied_scale
     _applied = theme if theme in THEMES else DEFAULT
     if scale is not None:
         _applied_scale = clamp_scale(scale)
+    _apply_app_font(app)
     app.setStyleSheet(stylesheet(_applied, _applied_scale))
 
 

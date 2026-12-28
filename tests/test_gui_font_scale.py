@@ -178,3 +178,101 @@ def test_mono_font_point_size_follows_scale(qapp):
     assert md_render.mono_font().pointSizeF() == pytest.approx(15.0)
     theme.apply_theme(qapp, "dark", 2.0)
     assert md_render.mono_font().pointSizeF() == pytest.approx(20.0)
+
+
+# ---- 5. app 级字体缩放（#268：QSS 无显式字号元素跟随 app font）-------------------
+def test_app_font_scales_idempotent_and_resets(qapp):
+    """apply_theme 收口 app font = base × scale：幂等不叠乘、可复位 base。
+
+    base 按 app 实例首次 apply 缓存（WeakKeyDictionary）；scale=1.0 → app font ==
+    base（setFont 等值短路，零副作用 = 零回归契约）。"""
+    theme.apply_theme(qapp, "dark", 1.0)
+    base_pt = qapp.font().pointSizeF()
+    theme.apply_theme(qapp, "dark", 1.5)
+    assert qapp.font().pointSizeF() == pytest.approx(base_pt * 1.5)
+    # 幂等：重复 1.5 不叠乘（仍 1.5×，非 2.25×）
+    theme.apply_theme(qapp, "dark", 1.5)
+    theme.apply_theme(qapp, "dark", 1.5)
+    assert qapp.font().pointSizeF() == pytest.approx(base_pt * 1.5)
+    # 切主题（scale=None）保持当前系数：app font 不重置
+    theme.apply_theme(qapp, "nord")
+    assert qapp.font().pointSizeF() == pytest.approx(base_pt * 1.5)
+    # 复位 1.0 → 回 base
+    theme.apply_theme(qapp, "dark", 1.0)
+    assert qapp.font().pointSizeF() == pytest.approx(base_pt)
+
+
+def test_child_widgets_follow_app_font(qapp):
+    """QSS 无显式 font-size 的元素（输入框/气泡/树列表）缩放后跟随 app font。
+
+    生产时序：先应用基线 QSS（启动 polish）→ setFont + QSS 重放触发全局 re-polish，
+    子 widget 按 app font 解析字体（qtbase：setFont 单独只达顶层 widget，子树不动）。"""
+    from PySide6.QtWidgets import (
+        QLabel,
+        QListWidget,
+        QPlainTextEdit,
+        QTreeWidget,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    theme.apply_theme(qapp, "dark", 1.0)
+    base_pt = qapp.font().pointSizeF()
+    host = QWidget()
+    lay = QVBoxLayout(host)
+    widgets = [QPlainTextEdit(), QLabel("bubble"), QTreeWidget(), QListWidget()]
+    for w in widgets:
+        lay.addWidget(w)
+    host.show()
+    qapp.processEvents()
+    try:
+        theme.apply_theme(qapp, "dark", 1.5)
+        qapp.processEvents()
+        for w in widgets:
+            assert w.font().pointSizeF() == pytest.approx(base_pt * 1.5)
+    finally:
+        host.close()
+
+
+def test_qss_explicit_font_size_wins_over_app_font(qapp):
+    """QSS 显式 font-size 元素取 QSS 缩放值，不被 app font 二次缩放（分工不变）。"""
+    from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
+
+    theme.apply_theme(qapp, "dark", 1.0)
+    host = QWidget()
+    lay = QVBoxLayout(host)
+    btn = QPushButton("发送")
+    btn.setObjectName("btn-primary")
+    lay.addWidget(btn)
+    host.show()
+    qapp.processEvents()
+    try:
+        theme.apply_theme(qapp, "dark", 1.5)
+        qapp.processEvents()
+        # btn-primary 模板 13px × 1.5 = 19.5 → 20（QSS 优先；app font 13.5pt 不参与）
+        assert btn.font().pixelSize() == 20
+    finally:
+        host.close()
+
+
+def test_input_bar_height_refits_on_scale(qapp):
+    """InputBar 固定高度（5 行 × 行高）缩放后自动 refit，文字不被裁切。"""
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from src.gui.input_bar import InputBar, compute_input_height
+
+    theme.apply_theme(qapp, "dark", 1.0)
+    host = QWidget()
+    lay = QVBoxLayout(host)
+    bar = InputBar()
+    lay.addWidget(bar)
+    host.show()
+    qapp.processEvents()
+    h1 = bar.edit.maximumHeight()
+    assert h1 == compute_input_height(bar.edit.fontMetrics().height())
+    theme.apply_theme(qapp, "dark", 1.5)
+    qapp.processEvents()
+    h2 = bar.edit.maximumHeight()
+    assert h2 > h1
+    assert h2 == compute_input_height(bar.edit.fontMetrics().height())
+    host.close()

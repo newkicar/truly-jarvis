@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QKeyEvent, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -85,6 +85,8 @@ class InputBar(QWidget):
     #      Ctrl+C/V/X/A 等修饰组合不拦截，走 Qt 原生（选区复制保留）。
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
 
+        if obj is self.edit and event.type() == QEvent.Type.FontChange:
+            self._refit()  # #268：字体缩放（app font × 系数）→ 固定高度随新行高重算
         if obj is self.edit and isinstance(event, QKeyEvent) and event.type() == event.Type.KeyPress:
             key = event.key()
             if key in (Qt.Key_Return, Qt.Key_Enter):
