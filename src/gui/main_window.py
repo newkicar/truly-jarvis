@@ -138,12 +138,15 @@ class MainWindow(QMainWindow):
         self._mcp_menu = None
         self._build_ui()
         self._wire_bridge()
-        # 启动即应用已持久化主题（taste-skill token QSS；切主题零重建、全量跟随）
+        # 启动即应用已持久化主题 + 字体缩放（taste-skill token QSS；切主题零重建、全量跟随；
+        # #265/#266：font_scale 与 theme 同存 gui.json，重启后缩放保持）
         from PySide6.QtWidgets import QApplication
 
         from src.gui import theme as _theme
 
-        _theme.apply_theme(QApplication.instance(), _theme.load_theme())
+        _theme.apply_theme(
+            QApplication.instance(), _theme.load_theme(), _theme.load_font_scale()
+        )
         # 懒建 pane（重记录重建只在首访该会话时发生，启动不预建全部）；
         # 启动打开「上次活动会话」（工单 05），没有则取最新或新会话
         # 空态（presenter=None：jarvis 依赖文件已删/目录已移）：不崩、不自动重建文件；
@@ -207,6 +210,12 @@ class MainWindow(QMainWindow):
             self._theme_items[t] = act
         theme_menu.addSeparator()
         theme_menu.addAction("下一个主题", lambda: self._on_theme(_theme.toggle_theme()))
+
+        # ---- #266 视图菜单：字体缩放（与 Ctrl+= / Ctrl+- / Ctrl+0 快捷键同源，VS Code 式）
+        view_menu = self.menuBar().addMenu("视图")
+        view_menu.addAction("放大（Ctrl+=）", lambda: self._on_zoom_in())
+        view_menu.addAction("缩小（Ctrl+-）", lambda: self._on_zoom_out())
+        view_menu.addAction("实际大小（Ctrl+0）", lambda: self._on_zoom_reset())
 
         # ---- 工单 09：时间旅行菜单（移至 主题 之后）
         tt = self.menuBar().addMenu("时间旅行")
@@ -449,6 +458,16 @@ class MainWindow(QMainWindow):
         # Ctrl+N 新建对话（TUI 键位迁移；_on_new_session_clicked 已含空态守卫）
         self._sc_new_session = QShortcut(QKeySequence("Ctrl+N"), self)
         self._sc_new_session.activated.connect(self._on_new_session_clicked)
+        # #266 字体缩放快捷键（VS Code 式；与「视图」菜单同源）。
+        # Ctrl+= 同时接受 Ctrl+Shift+= 变体（多键盘布局 + 号需 Shift 才出）。
+        self._sc_zoom_in = QShortcut(QKeySequence("Ctrl+="), self)
+        self._sc_zoom_in.activated.connect(self._on_zoom_in)
+        self._sc_zoom_in_shift = QShortcut(QKeySequence("Ctrl+Shift+="), self)
+        self._sc_zoom_in_shift.activated.connect(self._on_zoom_in)
+        self._sc_zoom_out = QShortcut(QKeySequence("Ctrl+-"), self)
+        self._sc_zoom_out.activated.connect(self._on_zoom_out)
+        self._sc_zoom_reset = QShortcut(QKeySequence("Ctrl+0"), self)
+        self._sc_zoom_reset.activated.connect(self._on_zoom_reset)
 
     def closeEvent(self, event) -> None:
         # 关窗即停挂起的防抖/卸载 timer：singleShot 补全 timer 若留在父级 Qt app 里，
@@ -1092,6 +1111,64 @@ class MainWindow(QMainWindow):
 
         self._refresh_mode_badges()
         self._apply_running_badge(self._running_badge_state)
+
+    # ---- #265/#266 字体缩放（「视图」菜单 + Ctrl+= / Ctrl+- / Ctrl+0 同源；VS Code 式）
+    ZOOM_STEP = 0.1  # 单步 10%：1.0 → 1.1 → … → 2.0；1.0 → 0.9 → … → 0.8（钳位边界）
+
+    def _on_zoom_in(self) -> None:
+        self._zoom_by(self.ZOOM_STEP)
+
+    def _on_zoom_out(self) -> None:
+        self._zoom_by(-self.ZOOM_STEP)
+
+    def _on_zoom_reset(self) -> None:
+        """实际大小：复位 1.0（幂等——已在 1.0 也重放 QSS + 通知 100%）。"""
+        from src.gui import theme as _theme
+
+        self._apply_font_scale(_theme.DEFAULT_SCALE)
+
+    def _zoom_by(self, delta: float) -> None:
+        from src.gui import theme as _theme
+
+        cur = _theme.current_scale()
+        # round 消 0.1 步长浮点累计误差（1.1+0.1=1.2000000000000002 → 1.2）
+        new = _theme.clamp_scale(round(cur + delta, 2))
+        if new == cur:
+            self._notify_zoom_edge(cur)  # 钳位边界：值不变，仅通知
+            return
+        self._apply_font_scale(new)
+
+    def _notify_zoom_edge(self, cur: float) -> None:
+        """钳位边界（0.8 / 2.0）通知一次：同文案已在屏不重复（按键连发不刷屏）。"""
+        from src.gui import theme as _theme
+
+        edge = "最大" if cur >= _theme.SCALE_MAX else "最小"
+        msg = f"字体已达{edge} {int(round(cur * 100))}%"
+        slot = self._slot_of_tid(self.active_tid)
+        if self._slot_status(slot).text() != msg:
+            self._slot_set_persistent(slot, msg)
+
+    def _apply_font_scale(self, scale: float) -> None:
+        """写回与生效（#266）：落盘 → 整表重放 QSS（零重建，与切主题同路径）→
+        遍历 panes rebuild_from_records 重排已渲染消息（幂等先清后追加；
+        ReflowLabel 重折，wrap_every 按 QFontMetrics 自动适配新字号）→ 徽标重渲染
+        → 状态栏百分比通知。零 agent 重建（不动 runtime / agent / graph，纯 UI 层）。"""
+        from PySide6.QtWidgets import QApplication
+
+        from src.gui import theme as _theme
+
+        _theme.save_font_scale(scale)
+        _theme.apply_theme(QApplication.instance(), _theme.applied_theme(), scale)
+        for tid, p in list(self.panes.items()):
+            try:
+                p.rebuild_from_records(self._merged_display_records(tid))
+            except Exception:  # noqa: BLE001 — 重排是增强，单 pane 失败不阻塞整体
+                pass
+        self._refresh_mode_badges()
+        self._apply_running_badge(self._running_badge_state)
+        self._slot_set_persistent(
+            self._slot_of_tid(self.active_tid), f"字体 {int(round(scale * 100))}%"
+        )
 
     # ---- 补全（工单 10；2026-10-28 规格：无边框浮层 + 不挡输入框 + 无匹配提示
     #      + 不抢键盘（ToolTip/NoFocus）+ 逐键防抖 + skill 目录 TTL 缓存）
