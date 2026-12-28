@@ -106,5 +106,6 @@ def md_to_qt_html(md: str, every: int = 80) -> str:
 def mono_font() -> QFont:
     f = QFont("Consolas")
     f.setStyleHint(QFont.StyleHint.Monospace)
-    f.setPointSize(10)
+    # #265：随当前字体缩放系数（setPointSizeF 保小数系数精度；scale=1.0 时 10pt 与现状一致）
+    f.setPointSizeF(10 * theme.current_scale())
     return f

@@ -106,7 +106,8 @@ def _detail_html(args_text: str, output_text: str, err: bool, depth: int, every:
     args_soft = md_render.soft_break(str(args_text), every).replace("\n", "<br>")
     out_soft = md_render.soft_break(out, every).replace("\n", "<br>")
     return (
-        f'<span style="font-family:Consolas,\'Courier New\',monospace; font-size:12px; color:{color};">'
+        # #265：内联字号收口 theme.scaled_px（scale=1.0 时仍为 12px，逐字节不变）
+        f'<span style="font-family:Consolas,\'Courier New\',monospace; font-size:{theme.scaled_px(12)}px; color:{color};">'
         f"{pad}<b>args</b><br>{args_soft}"
         f"<br><br><b>output</b><br>{out_soft}<br>{truncated}</span>"
     )

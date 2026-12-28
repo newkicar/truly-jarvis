@@ -10,11 +10,21 @@ taste-skill（app-screens.md）驱动的 token 化 QSS 层：
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from string import Template
 
 THEMES = ("dark", "light", "tokyo-night", "nord", "gruvbox", "dracula", "catppuccin")
 DEFAULT = "dark"
+
+# ---------------------------------------------------------------- 字体缩放（#265 内核）
+# 钳位区间 [0.8, 2.0]（VS Code 式缩放；#266 交互层只经 clamp_scale 入口改值）。
+SCALE_MIN = 0.8
+SCALE_MAX = 2.0
+DEFAULT_SCALE = 1.0
+
+# QSS 模板里的字号声明（`font-size: NNpx`）；出口正则乘系数用，_QSS 模板零改动。
+_FONT_SIZE_RE = re.compile(r"font-size: (\d+)px")
 
 # ---------------------------------------------------------------- token 表
 # 键即 QSS 模板里的 $占位。色值来自 taste-skill library/app.json 两风格
@@ -379,6 +389,55 @@ def theme_path(home: Path | None = None) -> Path:
     return (home or gui_home()) / "gui.json"
 
 
+def _read_gui_json(p: Path) -> dict:
+    """读 gui.json（缺失/损坏/非 dict → {}）。
+
+    save_theme / save_font_scale 共用：两键同文件互不覆盖（#265 起 font_scale
+    与 theme 共存一文件，整写会互相抹掉对方的键）。"""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def clamp_scale(value) -> float:
+    """字体缩放系数钳位纯函数：clamp 到 [SCALE_MIN, SCALE_MAX]。
+
+    非数值（None/str/bool 之外的非法类型、NaN）回落 DEFAULT_SCALE；
+    数值越界钳到边界（0.5 → 0.8；2.5 → 2.0）。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_SCALE
+    if v != v:  # NaN
+        return DEFAULT_SCALE
+    return max(SCALE_MIN, min(SCALE_MAX, v))
+
+
+def _scaled_px(n: int, scale: float) -> int:
+    """n × scale 四舍五入取整（half-up；QSS 出口 / scaled_px / 内联字号统一口径）。"""
+    return int(n * scale + 0.5)
+
+
+def load_font_scale(home: Path | None = None) -> float:
+    """读持久化字体缩放系数；旧文件无 font_scale 键 / 文件缺失 / 损坏 → 1.0。"""
+    p = theme_path(home)
+    if not p.exists():
+        return DEFAULT_SCALE
+    return clamp_scale(_read_gui_json(p).get("font_scale", DEFAULT_SCALE))
+
+
+def save_font_scale(scale: float, home: Path | None = None) -> Path:
+    """字体缩放系数落盘（与 theme 同文件 gui.json；钳位后写，合并保留其他键）。"""
+    p = theme_path(home)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = _read_gui_json(p)
+    data["font_scale"] = clamp_scale(scale)
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
 def load_theme(home: Path | None = None) -> str:
     p = theme_path(home)
     if not p.exists():
@@ -396,7 +455,9 @@ def save_theme(theme: str, home: Path | None = None) -> Path:
         raise ValueError(f"unknown theme: {theme!r}")
     p = theme_path(home)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"theme": theme}, ensure_ascii=False), encoding="utf-8")
+    data = _read_gui_json(p)  # 合并写：保留 font_scale 等共存键（#265）
+    data["theme"] = theme
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return p
 
 
@@ -405,23 +466,50 @@ def tokens(name: str) -> dict:
     return TOKENS[name if name in TOKENS else DEFAULT]
 
 
-def stylesheet(theme: str) -> str:
+def stylesheet(theme: str, scale: float = DEFAULT_SCALE) -> str:
+    """主题 QSS；scale != 1.0 时出口正则乘系数（`font-size: NNpx` → 缩放取整）。
+
+    scale=1.0（缺省）逐字节返回模板原样输出——零回归保证（#265 验收）。
+    _QSS 模板本身零改动；scale 经 clamp_scale 钳位。"""
     t = TOKENS[theme if theme in TOKENS else DEFAULT]
-    return _QSS.safe_substitute(t)
+    css = _QSS.safe_substitute(t)
+    s = clamp_scale(scale)
+    if s == 1.0:
+        return css
+    return _FONT_SIZE_RE.sub(
+        lambda m: f"font-size: {_scaled_px(int(m.group(1)), s)}px", css
+    )
+
+
+def scaled_px(n: int, scale: float | None = None) -> int:
+    """内联字号（px）缩放收口：n × scale 取整；scale=None → 当前已应用系数。
+
+    调用点：pane._detail_html（工具详情 12px）/ main_window 徽标内联字号。"""
+    s = _applied_scale if scale is None else clamp_scale(scale)
+    return _scaled_px(n, s)
 
 
 _applied: str = DEFAULT
+_applied_scale: float = DEFAULT_SCALE
 
 
-def apply_theme(app, theme: str) -> None:
-    global _applied
+def apply_theme(app, theme: str, scale: float | None = None) -> None:
+    """整表重放 QSS（零重建）。scale=None 保持当前系数（切主题不重置缩放）。"""
+    global _applied, _applied_scale
     _applied = theme if theme in THEMES else DEFAULT
-    app.setStyleSheet(stylesheet(_applied))
+    if scale is not None:
+        _applied_scale = clamp_scale(scale)
+    app.setStyleSheet(stylesheet(_applied, _applied_scale))
 
 
 def applied_theme() -> str:
     """最近一次 apply_theme 的主题（组件构造期取色源）。"""
     return _applied
+
+
+def current_scale() -> float:
+    """最近一次 apply_theme 的字体缩放系数（内联字号 / mono_font 构造期取数源）。"""
+    return _applied_scale
 
 
 def current_tokens() -> dict:

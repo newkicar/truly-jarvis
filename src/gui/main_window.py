@@ -1274,8 +1274,9 @@ class MainWindow(QMainWindow):
 
         tok = _theme_mod.current_tokens()
         self.running_badge.setText(f"● {text}")
+        # #265：内联字号收口 theme.scaled_px（scale=1.0 时仍为 12px，逐字节不变）
         self.running_badge.setStyleSheet(
-            f"color: {tok.get(tok_key, tok['text'])}; font-size: 12px; font-weight: bold;"
+            f"color: {tok.get(tok_key, tok['text'])}; font-size: {_theme_mod.scaled_px(12)}px; font-weight: bold;"
         )
 
     # ---- 会话栈
