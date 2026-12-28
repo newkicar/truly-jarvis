@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QKeyEvent, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -85,24 +85,33 @@ class InputBar(QWidget):
     #      Ctrl+C/V/X/A 等修饰组合不拦截，走 Qt 原生（选区复制保留）。
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
 
-        if obj is self.edit and isinstance(event, QKeyEvent) and event.type() == event.Type.KeyPress:
-            key = event.key()
-            if key in (Qt.Key_Return, Qt.Key_Enter):
-                if event.modifiers() & (Qt.ShiftModifier | Qt.AltModifier):
-                    self._insert_newline()
+        if obj is self.edit:
+            if event.type() == QEvent.Type.FontChange:
+                self._refit()  # #268：字体缩放（app font × 系数）→ 固定高度随新行高重算
+            if isinstance(event, QKeyEvent) and event.type() == event.Type.KeyPress:
+                if self._handle_key_press(event):
                     return True
-                self._submit()
-                return True
-            if key == Qt.Key_Tab and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)):
-                if self._tab_hook is not None and self._tab_hook():
-                    return True
-            if key == Qt.Key_Escape and not event.modifiers():
-                if self._esc_hook is not None and self._esc_hook():
-                    return True
-            if key == Qt.Key_V and (event.modifiers() & Qt.ControlModifier):
-                if self._image_paste_hook is not None and self._image_paste_hook():
-                    return True  # 图片/路径已入附件条
         return super().eventFilter(obj, event)
+
+    def _handle_key_press(self, event: QKeyEvent) -> bool:
+        """按键派发：True=已消费（提交/换行/hook 生效）；False=未消费（调用方落 super）。"""
+        key = event.key()
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            if event.modifiers() & (Qt.ShiftModifier | Qt.AltModifier):
+                self._insert_newline()
+                return True
+            self._submit()
+            return True
+        if key == Qt.Key_Tab and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)):
+            if self._tab_hook is not None and self._tab_hook():
+                return True
+        if key == Qt.Key_Escape and not event.modifiers():
+            if self._esc_hook is not None and self._esc_hook():
+                return True
+        if key == Qt.Key_V and (event.modifiers() & Qt.ControlModifier):
+            if self._image_paste_hook is not None and self._image_paste_hook():
+                return True  # 图片/路径已入附件条
+        return False
 
     def _insert_newline(self) -> None:
         """Shift+Enter / Alt+Enter：框内插入换行（选区在则替换选区，光标后追加 \n）。"""

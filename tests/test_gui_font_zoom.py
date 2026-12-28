@@ -277,3 +277,26 @@ def test_theme_switch_preserves_font_scale(qapp, monkeypatch):
         assert "font-size: 15px" in qapp.styleSheet()  # 缩放随新主题 QSS 重放
     finally:
         win.close()
+
+
+# ---- 7. #268：缩放后输入条固定高度自动 refit（主 + 侧两条）------------------------
+def test_zoom_refits_both_input_bars(qapp, monkeypatch):
+    """_apply_font_scale 后主/侧 InputBar 固定高度随新行高重算（复位回基线）。"""
+    from src.gui.input_bar import compute_input_height
+
+    win, p, rt, home = _win(qapp, monkeypatch, "refit")
+    try:
+        qapp.processEvents()
+        h1 = (win.input_bar.edit.maximumHeight(), win.side_input_bar.edit.maximumHeight())
+        win._apply_font_scale(1.5)
+        qapp.processEvents()
+        for bar, base_h in zip((win.input_bar, win.side_input_bar), h1):
+            h2 = bar.edit.maximumHeight()
+            assert h2 > base_h
+            assert h2 == compute_input_height(bar.edit.fontMetrics().height())
+        win._apply_font_scale(1.0)
+        qapp.processEvents()
+        assert win.input_bar.edit.maximumHeight() == h1[0]
+        assert win.side_input_bar.edit.maximumHeight() == h1[1]
+    finally:
+        win.close()
