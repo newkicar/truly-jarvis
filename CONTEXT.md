@@ -63,6 +63,10 @@ _Avoid_: 默认按 conhost 假设、不分通道直接改解码
 回合结束后的目标处理序列（判定→记账→预算终态标记）统一收口在 `src/goals.after_turn`；CLI/TUI/GUI 三前端只做薄适配（入队/打印/重投语义留在各自适配器）；`AfterTurnResult(kind, prompt, budget_marked)` 为统一返回；`active` 门控记账与出 prompt，预算终态标记无门控。
 _Avoid_: 前端各自手拼 goal_status/continuation_decision/note_turn/mark_budget 序列（收口前旧写法）
 
+**中间件栈（middleware stack）**：
+某角色代理（主代理 / researcher / knowledge_keeper / 自定义子代理）的中间件有序列表，外→内，顺序即兼容契约（#181 形状测试钉死）。由 `src/middleware_stack.py` 注册 module 单源定义：每角色的规范序 + 成员表（per-role，只重排不增删）+ 状态性策略（无状态类全进程单例、有状态类每代理 fresh）；调用方只注入已构造实例（prepared dict，guards 惯用法），缺键 = 该槽跳过。
+_Avoid_: 中间件链、守卫栈（当指这条有序契约时）；别把装配清单再抄回各前端/各子代理 builder
+
 ## 文档
 
 - 使用与命令：[`README.md`](README.md)
