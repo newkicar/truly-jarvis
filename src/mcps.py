@@ -35,10 +35,12 @@ permissions.register_dynamic_tools 注册进共享权限 state；plan/side 门�
 """
 import asyncio
 import functools
+import json
 import logging
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -370,6 +372,153 @@ def _await_handshake(
         return _SKIPPED_SERVER
 
 
+_MCP_TOOL_BUDGET_RATIO_DEFAULT = 0.5
+"""工具 schema token 预算占比缺省（#277）：阈值 = context_limit × ratio。
+配置键 mcps.mcp_tool_budget_ratio（放 mcps 段：MCP 专属、load_mcp_tools 已收
+mcps 段零额外接线、raw dict 直通免改 config.py，对标 execution.max_steps 先例）。"""
+
+
+def _make_token_counter() -> tuple[Callable[[str], int], str]:
+    """token 计数器（#277，固化诊断脚本 make_token_counter 逻辑）。
+
+    tiktoken cl100k_base 可用则用（精确，与诊断基线/网关 wire 同口径）；不可用
+    （缺依赖/初始化失败）回落 chars/3.5 估算。**tiktoken 为可选 import，不新增
+    硬依赖**。返回 (counter, label)；label 供警告文案标注估算口径。
+    """
+    try:
+        import tiktoken
+
+        enc = tiktoken.get_encoding("cl100k_base")
+        return (
+            lambda s: len(enc.encode(s, disallowed_special=())),
+            "tiktoken/cl100k_base",
+        )
+    except Exception:  # noqa: BLE001 —— tiktoken 缺失或初始化失败
+        return lambda s: max(1, int(len(s) / 3.5)), "chars/3.5 估算"
+
+
+def _tool_schema_blob(tool: Any) -> str:
+    """单工具 schema 的 wire 形态序列化（token 估算输入，#277）。
+
+    优先 convert_to_openai_tool（与网关 wire / 诊断脚本 probe_runner 同款，真实
+    LangChain 工具路径）；转换失败（fake 工具 / 非 BaseTool / 无 args_schema）回落
+    name+description+args 手工拼——保证估算对任意工具形态健壮、不阻断加载。
+    """
+    try:
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+
+        return json.dumps(convert_to_openai_tool(tool), ensure_ascii=False)
+    except Exception:  # noqa: BLE001 —— 转换失败回落手工拼
+        parts: dict[str, Any] = {
+            "name": getattr(tool, "name", "") or "",
+            "description": getattr(tool, "description", "") or "",
+        }
+        args = getattr(tool, "args", None)
+        if isinstance(args, dict) and args:
+            parts["parameters"] = {"type": "object", "properties": args}
+        return json.dumps(parts, ensure_ascii=False)
+
+
+def _tool_budget_ratio(mcps_config: dict) -> float:
+    """mcps.mcp_tool_budget_ratio 预算占比（#277，缺省 0.5）。
+
+    非数字 / ≤0 / >1 回落缺省（fail-safe：非法配置不误伤加载，宁松勿紧）。
+    """
+    raw = (mcps_config or {}).get(
+        "mcp_tool_budget_ratio", _MCP_TOOL_BUDGET_RATIO_DEFAULT
+    )
+    try:
+        ratio = float(raw)
+    except (TypeError, ValueError):
+        return _MCP_TOOL_BUDGET_RATIO_DEFAULT
+    if ratio <= 0 or ratio > 1:
+        return _MCP_TOOL_BUDGET_RATIO_DEFAULT
+    return ratio
+
+
+def _attribute_server_tokens(
+    tool_tokens: list[tuple[str, int]], server_names: list[str]
+) -> dict[str, int]:
+    """按工具名前缀归属 token 到各 server（#277，诊断脚本 attribute_tools 模式）。
+
+    tool_name_prefix=True 命名约定 f"{server}_{tool}"；最长 server 名优先（分隔符
+    _-:，避免短名误吞长名前缀工具）；未归属计入 "?" 键。返回 {server: tokens}。
+    """
+    by_server: dict[str, int] = {s: 0 for s in server_names}
+    for name, tok in tool_tokens:
+        best: str | None = None
+        for s in server_names:
+            for sep in ("_", "-", ":"):
+                if name.startswith(f"{s}{sep}") and (
+                    best is None or len(s) > len(best)
+                ):
+                    best = s
+        key = best if best else "?"
+        by_server[key] = by_server.get(key, 0) + tok
+    return by_server
+
+
+def _build_budget_warning(
+    tools: list,
+    server_names: list[str],
+    mcps_config: dict,
+    context_limit: int | None,
+) -> str | None:
+    """#277 工具 schema token 预算守卫：估算总开销，超限返回警告文案，否则 None。
+
+    静默跳过（返回 None，零输出）的情形：
+    - context_limit 为 None / ≤0（/doctor、smoke_test 不传 → 行为零变化）；
+    - tools 为空（无工具可估）；
+    - 预算内（total ≤ threshold）——「低于预算路径零开销（不做无谓估算输出）」。
+
+    超限 → 返回多行警告：总开销 / 阈值构成 / 逐 server 分解（top 5 降序，点名
+    最大消耗者）/ 禁用建议（jarvis.json 设 enabled: false）/ context_limit 对齐
+    提示 / 估算口径标注。**只警告不阻断**（用户可能挂更大窗口模型），打印由调用方
+    负责（写 stderr，不混入 stdout 的「已加载 server」进度行）。
+    """
+    if not tools or not context_limit or context_limit <= 0:
+        return None
+    ratio = _tool_budget_ratio(mcps_config)
+    threshold = int(context_limit * ratio)
+    counter, label = _make_token_counter()
+    tool_tokens: list[tuple[str, int]] = [
+        (getattr(t, "name", "") or "?", counter(_tool_schema_blob(t))) for t in tools
+    ]
+    total = sum(tok for _, tok in tool_tokens)
+    if total <= threshold:
+        return None  # 预算内 → 静默
+    by_server = _attribute_server_tokens(tool_tokens, server_names)
+    ranked = sorted(
+        ((s, tok) for s, tok in by_server.items() if s != "?" and tok > 0),
+        key=lambda x: -x[1],
+    )
+    top = ranked[:5]
+    lines = [
+        f"[MCP] ⚠ 工具 schema token 预算超限：估算 {total:,} tokens > 阈值 {threshold:,}"
+        f"（= context_limit {context_limit:,} × {ratio:g}；估算口径 {label}）",
+        "[MCP]   逐 server 分解（token 消耗 top）：",
+    ]
+    for s, tok in top:
+        pct = (tok / total * 100) if total else 0.0
+        lines.append(f"[MCP]     {s:<24} {tok:>9,} tokens（{pct:.1f}%）")
+    if by_server.get("?"):
+        lines.append(f"[MCP]     {'(未归属)':<22} {by_server['?']:>9,} tokens")
+    if top:
+        biggest = top[0][0]
+        lines.append(
+            f"[MCP]   建议：暂时禁用最大消耗者 '{biggest}'——在 jarvis.json 的 "
+            f"mcps.servers.{biggest} 下设 \"enabled\": false"
+        )
+    lines.append(
+        f"[MCP]   对齐提示：context_limit 当前 {context_limit:,}；若模型实际窗口更大"
+        f"（如 262144），可在 jarvis.json 调大 context_limit 以降低误报"
+    )
+    lines.append(
+        "[MCP]   （仅警告不阻断加载；阈值可经 mcps.mcp_tool_budget_ratio 调整）"
+    )
+    return "\n".join(lines)
+
+
 def load_mcp_tools(mcps_config: dict) -> list:
     """同步加载所有启用的 MCP server 工具（线程池并行，#275）。
 
@@ -384,6 +533,9 @@ def load_mcp_tools(mcps_config: dict) -> list:
     - 无配置或全部失败时返回空列表。
     - 单 server 失败按类别给排查建议（_classify_mcp_failure，#204 OBS6），
       原始异常保留在 logging.debug；无配置保持静默。
+    - 工具 schema token 预算守卫（#277）是独立公开函数 guard_mcp_tool_budget：
+      消费方（main.py / gui/runtime.py）在本函数返回后调用。本函数签名保持
+      (mcps_config) 单参——既有测试以固定签名 stub 它，加关键字参会破坏契约。
     """
     servers = _enabled_servers(mcps_config)
     if not servers:
@@ -421,6 +573,38 @@ def load_mcp_tools(mcps_config: dict) -> list:
         # 死掉的 stdio worker 线程无法强杀；不 join，避免挂住调用方（同 probe）
         pool.shutdown(wait=False)
     return tools
+
+
+def guard_mcp_tool_budget(
+    tools: list, mcps_config: dict, context_limit: int | None
+) -> str | None:
+    """#277 工具 schema token 预算守卫：消费方在 load_mcp_tools 返回后调用。
+
+    估算 tools 的 schema token 开销（tiktoken 可选、回落 chars/3.5），超
+    context_limit × mcp_tool_budget_ratio（缺省 0.5）→ 警告写 stderr 并返回
+    文案（总开销/逐 server 分解/top-5 点名最大消耗者/禁用建议/context_limit
+    对齐提示）；预算内 / context_limit 为 None/≤0 / tools 空 → 静默返回 None。
+
+    **只警告不阻断**（调用方照常使用 tools）；守卫自身异常也 fail-open
+    （logging.debug + 返回 None），绝不因估算失败阻断启动。
+
+    为什么是独立函数而非挂在 load_mcp_tools 内部：保持 load_mcp_tools 的
+    (mcps_config) 单参签名稳定——既有测试以固定签名 stub 它（如
+    tests/test_gui_assembly.py 的 _fake(cfg) / _McpLoadRecorder），加关键字参
+    会破坏 stub 契约（CI 实证回归）。/doctor、smoke_test 不调本函数 → 行为不变。
+    """
+    try:
+        server_names = list(_enabled_servers(mcps_config).keys())
+        warning = _build_budget_warning(
+            tools, server_names, mcps_config, context_limit
+        )
+    except Exception:  # noqa: BLE001 —— 守卫自身异常绝不阻断启动（fail-open）
+        logging.debug("MCP 预算守卫估算异常（忽略，不阻断启动）", exc_info=True)
+        return None
+    if warning:
+        # 写 stderr，避免混入 stdout 的「已加载 server」进度行（消费方/测试按流区分）。
+        print(warning, file=sys.stderr)
+    return warning
 
 
 @dataclass
