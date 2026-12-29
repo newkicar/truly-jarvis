@@ -117,10 +117,12 @@ Markdown 主题键（`markdown.h1..h6/link/link_url/code/table.header` 等）维
 | dark | `#4cb3f0` | `#56c1d3` | `#45c2ae` | `#a78bfa` | 冷调天空蓝系派生（与 accent/user_bg 同族）；tool 为补位 teal |
 | light | `#2f6f9f` | `#0e7490` | `#0f766e` | `#6f42c1` | **深一档保对比**（同 accent 明侧规则，§7） |
 | tokyo-night | `#7aa2f7` | `#7dcfff` | `#73daca` | `#bb9af7` | 原生 palette：blue / cyan / teal / magenta |
-| nord | `#81a1c1` | `#88c0d0` | `#8fbcbb` | `#b48ead` | 原生 frost 族；三色为亮度阶梯，身份靠结构（D3） |
-| gruvbox | `#458588` | `#83a598` | `#8ec07c` | `#d3869b` | 暖调无青成员：bright_blue 代 user、bright_aqua 代 tool（D3） |
-| dracula | `#bd93f9` | `#8be9fd` | `#6272a4` | `#ff79c6` | 原 palette 无蓝/teal：紫=身份槽、cyan=user；tool 为妥协位（D3，备选 `#f1fa8c`） |
+| nord | `#81a1c1` | `#88c0d0` | `#8fbcbb` | `#c19cb9` | 原生 frost 族；三色为亮度阶梯，身份靠结构（D3）；path 同色相提亮（#322 实测原 `#b48ead` 对 ground 4.41:1 擦边→5.19:1，#333 同步） |
+| gruvbox | `#7fb4b7` | `#83a598` | `#8ec07c` | `#d3869b` | 暖调无青成员：bright_blue 代 user、bright_aqua 代 tool（D3）；agent 同色相提亮（#322 实测原 `#458588` 对 ground 3.88:1→7.12:1，#333 同步；与 accent `#458588` 分叉，§5.1 语义分离） |
+| dracula | `#bd93f9` | `#8be9fd` | `#f1fa8c` | `#ff79c6` | 原 palette 无蓝/teal：紫=身份槽、cyan=user；tool 取备选（D3；#322 实测主选 `#6272a4` 对 ground 仅 3.03:1 且与 faint 同值，#333 同步） |
 | catppuccin | `#89b4fa` | `#89dceb` | `#94e2d5` | `#cba6f7` | 原生 Mocha：blue / sky / teal / mauve |
+
+> #333 修订：nord.path / gruvbox.agent / dracula.tool 三值已同步 #322 对比度修订（计算与理由见 `docs/specs/2026-12-29-semantic-visual-validation.md` §3/§4）。本表、`semantic_roles.json` `gui_token_values`、`src/gui/theme.py` `TOKENS` 三方一致，契约断言为逐字一致零偏离。
 
 `info` 不设新 token（D2）：GUI 映射 = `muted` 族（状态栏/系统通知现状即 `$muted`）。
 
@@ -178,7 +180,7 @@ Markdown 主题键（`markdown.h1..h6/link/link_url/code/table.header` 等）维
 
 - **D1 tool=TUI `bright_cyan`**：ANSI-16 无 teal；`bright_cyan` 为 type-1 标准色零降级风险（实测）。与 user `cyan` 的区分靠结构（`▌你` vs `✓/✗ name(args)`）+ 亮度差。#322 真机实测区分度不足时的备选 B：工具名=bold 默认前景，身份完全由状态符号色承载。
 - **D2 info 不独立上色**（偏离 #318「蓝青」倾向）：TUI=bold 默认前景、GUI=muted 族。理由：① ANSI-16 色相预算已被 agent(蓝)/user(青)/tool(青绿) 占满蓝青邻域；② gruvbox/nord/dracula 缺青族成员，独立 token 需自创色值（违背「规范不自创色板」初衷）；③ Primer 先例把 neutral information 归入 accent/neutral 族而非独立状态色。角色保留于清单（gui_tokens=`["muted"]`），若编排者坚持独立色相，留待 #322 实测后增补。
-- **D3 压缩主题**：nord（frost 三色为亮度阶梯 `#81a1c1→#88c0d0→#8fbcbb`）、gruvbox（无青，bright_blue/bright_aqua 代偿）、dracula（无蓝/teal，紫=身份槽、tool=`#6272a4` 妥协，备选 `#f1fa8c` 需与 warning `#ffb86c` 实测区分）——语义稳定、色相压缩，全部交 #322 实测把关。
+- **D3 压缩主题**：nord（frost 三色为亮度阶梯 `#81a1c1→#88c0d0→#8fbcbb`）、gruvbox（无青，bright_blue/bright_aqua 代偿）、dracula（无蓝/teal，紫=身份槽、tool=`#6272a4` 妥协，备选 `#f1fa8c` 需与 warning `#ffb86c` 实测区分）——语义稳定、色相压缩，全部交 #322 实测把关。（#322 实测结果：dracula tool 主选不达标取备选 `#f1fa8c`、gruvbox agent 与 nord path 同色相提亮，三值已于 #333 同步 §5.2 表与 `semantic_roles.json`，见验证报告 §4。）
 - **D4 `ok` 语义收敛**：现有 `ok`（工具成功）与新增 `tool` 在 catppuccin（同值 `#94e2d5`）/tokyo（近值）冲突。#320 后工具成功符号用 `positive`，`ok` 仅遗留别名、**不得新增消费点**。
 - **D5 GUI code 不加色相**：保持 `deep` 底 + 等宽的结构差异化（#304 现状）；色相预算已让给 10 个语义角色。TUI code 保留黄族 chip + monokai。
 - **D6 徽章归属**：`[YOLO]`=error 族（危险态，TUI `bold red` 现状保留）、`[SIDE]`=warning 族（TUI `bold yellow` 现状保留）、`[Act]`=agent 族、`[Plan]`=warning 族——GUI 侧 `[Plan]/[Act]` 现共用绿色，#320 按此拆分对齐 TUI。
