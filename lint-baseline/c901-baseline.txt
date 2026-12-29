@@ -7,6 +7,5 @@ src/permissions.py::_proxy_action  # C=13
 src/permissions.py::_record_proxy_decision  # C=11
 src/proxy_decide.py::floor_hits  # C=11
 src/proxy_reviewer.py::proxy_neutral_pipeline  # C=18
-src/scheduler.py::_run_task_body  # C=24
 src/scheduler.py::validate_task_data  # C=23
 tests/test_sched_panel_editor.py::_make_editor  # C=11

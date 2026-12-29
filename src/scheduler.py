@@ -836,19 +836,39 @@ def _run_task(agent, config: Config, task: dict, on_done=None):
         release_job_lock(sched_dir, task_id)
 
 
-def _run_task_body(agent, config: Config, task: dict, on_done=None):
-    """执行单个定时任务（kernel；工单 06 外层包 per-task 锁 + 瞬时失败重试）。
-    autonomy 档（#149 工单 03）→ 跑 agent 研究 → 写结果到 save_path。
+@dataclass
+class _TaskRunContext:
+    """#303 原地分段：_prepare_task_run 产出的 run 上下文（纯搬家载体，无逻辑）。
 
-    - strict 档 / 无共享 state：地板 HITL 中断 = 任务失败（原失败路径，
-      interrupts 读取修复后真正可达）；
-    - proxy 档：中断 → pending（标记文件 + 既有 on_done 通知渠道，不 raise、
-      不阻塞调度器）；
-    - 每次执行追加 schedules/runs.jsonl 一行（12 键固定 schema，工单 07 目标任务携带 goal 尾键）；
-      proxy+review 档再追加 reviews.jsonl 一行；断路器闭合 → 降级 strict。
+    字段与原 _run_task_body 行段 853-870 一一对应，供后续 stage 复用。
+    """
 
-    失败绝不静默：打印 traceback 到 stderr、在 save_path 写 .error.md 标记，
-    再 re-raise 让调度器记录。
+    save_path: Path
+    stamp: str
+    task_id: str
+    sched_tid: str
+    sched_dir: Path
+    t0: float
+    state: object | None
+    autonomy: str
+
+
+@dataclass
+class _TaskRunGovern:
+    """#303 原地分段：_govern_task_run 产出的治理决定（纯搬家载体，无逻辑）。
+
+    proceed=False = 治理段已完成早退序列（写审计 + finish_goal_run +
+    _notify_on_done + return）或静默跳过，编排壳直接 return。
+    """
+
+    proceed: bool
+    gplan: sched_goals.GoalPlan | None = None
+    prev_art_note: str = ""
+
+
+def _prepare_task_run(agent, config: Config, task: dict) -> _TaskRunContext:
+    """#303 原地分段（原 _run_task_body 行段 853-870）：save_path 解析/mkdir +
+    命名计时 + autonomy 注入；返回 run 上下文（stamp/sched_tid/paths/autonomy 态）。
     """
     save_path = resolve_save_path(config, str(task.get("save_path", "")))
     try:
@@ -868,6 +888,28 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
     state = getattr(agent, "permission_state", None)
     autonomy = sched_autonomy.effective_autonomy(task, sched_dir)
     sched_autonomy.prepare_proxy_state(state, sched_tid, autonomy)
+    return _TaskRunContext(
+        save_path=save_path,
+        stamp=stamp,
+        task_id=task_id,
+        sched_tid=sched_tid,
+        sched_dir=sched_dir,
+        t0=t0,
+        state=state,
+        autonomy=autonomy,
+    )
+
+
+def _govern_task_run(task: dict, on_done, run: _TaskRunContext) -> _TaskRunGovern:
+    """#303 原地分段（原 _run_task_body 行段 872-942）：goal 分支 + pending 去重
+    治理 + prev-artifact 注记；返回「继续 / 早退」决定（见 _TaskRunGovern）。
+    """
+    task_id = run.task_id
+    sched_tid = run.sched_tid
+    sched_dir = run.sched_dir
+    t0 = run.t0
+    autonomy = run.autonomy
+    save_path = run.save_path
 
     # #149 工单 07：目标循环模式（task 的 goal 字段非空）——kernel 驱动目标回合，
     # 状态从全局 goals.json 恢复（模型侧 complete/blocked/预算写入即生效）；
@@ -884,10 +926,10 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
             ),
         )
         _notify_on_done(on_done, task, False, gplan.notify_detail, "skipped")
-        return
+        return _TaskRunGovern(proceed=False)
     if gplan is not None and gplan.mode.startswith("skip-"):
         # blocked/paused/终态：本 tick 静默跳过（无 runs 行、无通知）
-        return
+        return _TaskRunGovern(proceed=False)
 
     # #217 重复触发治理：已有 pending 记录时后续 tick 合并/跳过（agent 零调用），
     # 记 skipped 终态行 + on_done 通知，同一待审批项不无限堆积。
@@ -910,7 +952,7 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
             ),
         )
         _notify_on_done(on_done, task, False, detail, "skipped")
-        return
+        return _TaskRunGovern(proceed=False)
     if pending_rec is not None:
         detail = (
             f"合并入既有 pending（thread={sched_tid}），"
@@ -927,7 +969,7 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
             ),
         )
         _notify_on_done(on_done, task, False, detail, "skipped")
-        return
+        return _TaskRunGovern(proceed=False)
 
     # #168: run-continue / 预算收尾轮 prompt 携带上一 tick 产物指针
     # （先读再续做，不重做已确认完成的工作）。
@@ -941,11 +983,30 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                 "不重做已确认完成的工作。"
             )
 
+    return _TaskRunGovern(proceed=True, gplan=gplan, prev_art_note=prev_art_note)
+
+
+def _run_task_with_retry(agent, config: Config, task: dict, on_done, run: _TaskRunContext, gplan, prev_art_note: str):
+    """#303 原地分段（原 _run_task_body 行段 944-1072）：重试壳 + prompt 构造 +
+    agent 调用 + verdict 抓取 + 成功检测 + 失败结算；HITL → pending 段落抽出为
+    _park_hitl_pending（原行段 978-1036）。
+
+    返回：成功 = (body, verdict_rec)；proxy 档 HITL pending 已结算 = None（编排壳
+    直接 return）；失败 = 结算完成后 re-raise（原语义，调度器记录）。
+    """
+    save_path = run.save_path
+    stamp = run.stamp
+    task_id = run.task_id
+    sched_tid = run.sched_tid
+    sched_dir = run.sched_dir
+    t0 = run.t0
+    state = run.state
+    autonomy = run.autonomy
+
     attempt = 0  # 工单 06：瞬时失败重试（MAX_RUN_ATTEMPTS = 首跑 + 1 次重试）
     while True:
         attempt += 1
         verdict_rec = None
-        pending_file: Path | None = None
         try:
             prompt = task["task"]
             req = task.get("requirements", "")
@@ -975,8 +1036,6 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
             # 全空是正常态）；strict / 无 state 时不取，避免误挂旧档残留记录。
             if state is not None and autonomy != "strict":
                 verdict_rec = proxy_reviewer.latest_thread_record(state, sched_tid)
-            # HITL：定时任务无人审批。工单 03：proxy 档的中断落地 pending（无人可问），
-            # 不再当失败；strict 档 / 无共享 state 仍走下方失败路径。
             # 注意：invoke 返回 dict，中断在 result["__interrupt__"]
             # （旧 getattr(result, "interrupts") 死读已修）。
             interrupts = (
@@ -985,55 +1044,10 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
                 or []
             )
             if interrupts:
-                names = _interrupt_names(interrupts)
-                if autonomy in ("proxy", "proxy+review") and state is not None:
-                    pending_file = _write_pending_marker(
-                        save_path, task_id, stamp, task, names, verdict_rec
-                    )
-                    # #217：结构化 pending 记录（重启可识别 + /sched-pending 处置数据源）；
-                    # save_path 存配置原值（dispose 时经 resolve_save_path 再解析）。
-                    # #243：原子持久化——落盘失败必须显式上抛（不静默宣称 pending 成功，
-                    # 防「无记录却宣称可处置」误报）；HitlInterruptError 不重试（快失败）。
-                    try:
-                        sched_autonomy.write_pending_record(
-                            sched_dir, task_id, sched_tid,
-                            str(task.get("save_path") or "vault:Inbox"), autonomy,
-                            names=",".join(names),
-                        )
-                    except sched_autonomy.PendingRecordError as exc:
-                        raise HitlInterruptError(
-                            f"任务 {task['id']} 的 HITL 中断 pending 记录写入失败（{exc}）；"
-                            "本轮按失败处理（不宣称 pending 成功），人工检查磁盘/权限"
-                        ) from exc
-                    gfin = sched_goals.finish_goal_run(task, gplan)
-                    sched_autonomy.append_run(
-                        sched_dir,
-                        sched_autonomy.make_run_record(
-                            task_id,
-                            "pending",
-                            autonomy,
-                            verdict_rec=verdict_rec,
-                            duration_s=round(time.monotonic() - t0, 3),
-                            goal_field=(gfin.field if gfin else ""),
-                        ),
-                    )
-                    if autonomy == "proxy+review" and verdict_rec:
-                        sched_autonomy.append_review(
-                            sched_dir,
-                            sched_autonomy.make_review_record(task_id, verdict_rec),
-                        )
-                    # #217: pending = 可恢复暂停，goal 缺省/非终态时线程保留供 approve
-                    # 断点恢复（清理只在 dispose 终态路径）。
-                    # #168 goal 门控（与成功路径同判据）：goal 终态（complete / budget_limited）
-                    # 下无 run-continue 可续 → 照旧清理，避免残留无用线程。
-                    if gplan is not None and not sched_goals.should_retain_thread(task_id):
-                        _cleanup_thread(agent, task_id)
-                    _notify_on_done(on_done, task, False, str(pending_file), "pending")
-                    return
-                raise HitlInterruptError(
-                    f"任务 {task['id']} 触发了需人工审批的操作（{', '.join(names)}），"
-                    "定时任务无审批交互，已跳过。可在 javis.json permissions 设为 allow。"
-                )
+                # HITL：定时任务无人审批。工单 03：proxy 档的中断落地 pending（无人可问），
+                # 不再当失败；strict 档 / 无共享 state 仍走下方失败路径。
+                _park_hitl_pending(agent, task, on_done, run, gplan, interrupts, verdict_rec)
+                return None  # proxy 档 pending 已结算（标记+记录+审计+notify）；strict 档已在内部 raise
             texts = [m.content for m in result["messages"] if getattr(m, "type", "") == "ai"]
             if not texts:
                 raise RuntimeError(f"任务 {task['id']} 未产出 AI 回答")
@@ -1070,6 +1084,90 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
             )
             _notify_on_done(on_done, task, False, str(err_file), "failed")
             raise
+
+    return body, verdict_rec
+
+
+def _park_hitl_pending(agent, task: dict, on_done, run: _TaskRunContext, gplan, interrupts, verdict_rec) -> None:
+    """#303 原地分段（原 _run_task_body 行段 978-1036）：HITL 中断处置。
+
+    定时任务无人审批。工单 03：proxy 档的中断落地 pending（无人可问），不再当
+    失败；strict 档 / 无共享 state raise HitlInterruptError（不重试，向上传入
+    _run_task_with_retry 的失败结算路径）。
+    """
+    save_path = run.save_path
+    stamp = run.stamp
+    task_id = run.task_id
+    sched_tid = run.sched_tid
+    sched_dir = run.sched_dir
+    t0 = run.t0
+    state = run.state
+    autonomy = run.autonomy
+
+    names = _interrupt_names(interrupts)
+    if autonomy in ("proxy", "proxy+review") and state is not None:
+        pending_file = _write_pending_marker(
+            save_path, task_id, stamp, task, names, verdict_rec
+        )
+        # #217：结构化 pending 记录（重启可识别 + /sched-pending 处置数据源）；
+        # save_path 存配置原值（dispose 时经 resolve_save_path 再解析）。
+        # #243：原子持久化——落盘失败必须显式上抛（不静默宣称 pending 成功，
+        # 防「无记录却宣称可处置」误报）；HitlInterruptError 不重试（快失败）。
+        try:
+            sched_autonomy.write_pending_record(
+                sched_dir, task_id, sched_tid,
+                str(task.get("save_path") or "vault:Inbox"), autonomy,
+                names=",".join(names),
+            )
+        except sched_autonomy.PendingRecordError as exc:
+            raise HitlInterruptError(
+                f"任务 {task['id']} 的 HITL 中断 pending 记录写入失败（{exc}）；"
+                "本轮按失败处理（不宣称 pending 成功），人工检查磁盘/权限"
+            ) from exc
+        gfin = sched_goals.finish_goal_run(task, gplan)
+        sched_autonomy.append_run(
+            sched_dir,
+            sched_autonomy.make_run_record(
+                task_id,
+                "pending",
+                autonomy,
+                verdict_rec=verdict_rec,
+                duration_s=round(time.monotonic() - t0, 3),
+                goal_field=(gfin.field if gfin else ""),
+            ),
+        )
+        if autonomy == "proxy+review" and verdict_rec:
+            sched_autonomy.append_review(
+                sched_dir,
+                sched_autonomy.make_review_record(task_id, verdict_rec),
+            )
+        # #217: pending = 可恢复暂停，goal 缺省/非终态时线程保留供 approve
+        # 断点恢复（清理只在 dispose 终态路径）。
+        # #168 goal 门控（与成功路径同判据）：goal 终态（complete / budget_limited）
+        # 下无 run-continue 可续 → 照旧清理，避免残留无用线程。
+        if gplan is not None and not sched_goals.should_retain_thread(task_id):
+            _cleanup_thread(agent, task_id)
+        _notify_on_done(on_done, task, False, str(pending_file), "pending")
+        return
+    raise HitlInterruptError(
+        f"任务 {task['id']} 触发了需人工审批的操作（{', '.join(names)}），"
+        "定时任务无审批交互，已跳过。可在 javis.json permissions 设为 allow。"
+    )
+
+
+def _settle_task_success(agent, config: Config, task: dict, on_done, run: _TaskRunContext, gplan, body: str, verdict_rec) -> None:
+    """#303 原地分段（原 _run_task_body 行段 1074-1135）：成功结算——产物写入 +
+    vault Inbox 快照 + goal 结算 + 线程保留 + runs/reviews 审计 + 熔断降级 +
+    on_done 通知。
+    """
+    save_path = run.save_path
+    stamp = run.stamp
+    task_id = run.task_id
+    sched_tid = run.sched_tid
+    sched_dir = run.sched_dir
+    t0 = run.t0
+    state = run.state
+    autonomy = run.autonomy
 
     file_path = save_path / f"{task_id}-{stamp}.md"
     header = f"# {task_id} — {stamp}\n\n"
@@ -1133,6 +1231,43 @@ def _run_task_body(agent, config: Config, task: dict, on_done=None):
         _notify_on_done(on_done, task, False, gfin.detail, "skipped")
     else:
         _notify_on_done(on_done, task, True, str(file_path), "ok")
+
+
+def _run_task_body(agent, config: Config, task: dict, on_done=None):
+    """执行单个定时任务（kernel；工单 06 外层包 per-task 锁 + 瞬时失败重试）。
+    autonomy 档（#149 工单 03）→ 跑 agent 研究 → 写结果到 save_path。
+
+    - strict 档 / 无共享 state：地板 HITL 中断 = 任务失败（原失败路径，
+      interrupts 读取修复后真正可达）；
+    - proxy 档：中断 → pending（标记文件 + 既有 on_done 通知渠道，不 raise、
+      不阻塞调度器）；
+    - 每次执行追加 schedules/runs.jsonl 一行（12 键固定 schema，工单 07 目标任务携带 goal 尾键）；
+      proxy+review 档再追加 reviews.jsonl 一行；断路器闭合 → 降级 strict。
+
+    失败绝不静默：打印 traceback 到 stderr、在 save_path 写 .error.md 标记，
+    再 re-raise 让调度器记录。
+
+    #303 原地分段：本函数为编排壳，四个 stage 全部留在本模块——
+    _prepare_task_run（save_path/命名计时/autonomy 注入）→ _govern_task_run
+    （goal 分支 + pending 治理 + 产物注记）→ _run_task_with_retry（重试壳 +
+    HITL，含 _park_hitl_pending）→ _settle_task_success（产物 + 快照 + 结算 +
+    审计 + 通知）。语句逐行搬家，行为零变化。
+    """
+    run = _prepare_task_run(agent, config, task)
+
+    govern = _govern_task_run(task, on_done, run)
+    if not govern.proceed:
+        return  # 治理段已完成早退序列（写审计 + finish_goal_run + notify）或静默跳过
+
+    outcome = _run_task_with_retry(
+        agent, config, task, on_done, run, govern.gplan, govern.prev_art_note
+    )
+    if outcome is None:
+        return  # proxy 档 HITL pending 已结算（标记+记录+审计+notify），不再重试
+
+    body, verdict_rec = outcome
+
+    _settle_task_success(agent, config, task, on_done, run, govern.gplan, body, verdict_rec)
 
 
 
