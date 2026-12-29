@@ -1,60 +1,24 @@
-"""从 javis.json 的 agents 段加载可追加子代理。"""
+"""从 javis.json 的 agents 段加载可追加子代理。
+
+middleware 装配（ADR-0027 / #298）：顺序/成员/状态性单源于
+src/middleware_stack.py 注册表 "config_agent" 角色；本模块只决定 deny 实例
+来源（默认注入 vs per-agent permissions 重建）→ 组 prepared dict → 调
+build_middleware_stack。原 `_base_middleware` / `_guarded_middleware` 两函数
+已坍缩为单角色：两者唯一差异是 deny 实例来源，降为注入差异。
+"""
 from __future__ import annotations
 
 import logging
 
+from src.middleware_stack import build_middleware_stack
 from src.permissions import (
     build_permission_deny_middleware,
     build_permission_interrupts,
 )
-from src.resilience import ToolErrorBoundaryMiddleware
-from src.sanitize_history import SanitizeHistoryMiddleware
-from src.truncation_guard import TruncationGuardMiddleware
 
 log = logging.getLogger(__name__)
 
 RESERVED_AGENT_NAMES = frozenset({"researcher", "knowledge_keeper", "general-purpose"})
-
-_ERROR_BOUNDARY = ToolErrorBoundaryMiddleware()
-# 400 自愈：自定义子代理会话内多轮回传历史同样可能撞网关脏数据（"Expected 'id'
-# to be a string." 同族），无状态中间件共享安全。
-_SANITIZE = SanitizeHistoryMiddleware()
-
-# #193: 文件执行边界截断占位符护栏（拒绝 deepagents 压缩占位符重提交；无状态可共享）
-_TRUNCATION_GUARD = TruncationGuardMiddleware()
-
-
-def _base_middleware(default_deny_middleware, media_guard=None, result_guard=None) -> list:
-    """#144: 基础 middleware 堆（错误边界包拦 与 防 400 自愈）；结果护栏放错误边界内层；None 不挂。"""
-    mw: list = [_ERROR_BOUNDARY, default_deny_middleware, _SANITIZE]
-    if result_guard is not None:
-        mw.insert(1, result_guard)
-    if media_guard is not None:
-        mw = [*mw, media_guard]
-    # #193: 文件执行边界截断占位符护栏（最终工具执行边界，最内层）
-    mw.append(_TRUNCATION_GUARD)
-    return mw
-
-
-def _guarded_middleware(
-    agent_state,
-    default_deny_middleware,
-    media_guard=None,
-    result_guard=None,
-) -> list:
-    """#144: 自定义 permissions 段时的 middleware 堆（deny 中间件随规则重建，防护栏随堆补充）。"""
-    extra: list = []
-    if result_guard is not None:
-        extra.append(result_guard)
-    if media_guard is not None:
-        extra.append(media_guard)
-    return [
-        _ERROR_BOUNDARY,
-        build_permission_deny_middleware(agent_state),
-        _SANITIZE,
-        # #193: 文件执行边界截断占位符护栏（sanitize 之后，更内层）
-        _TRUNCATION_GUARD,
-    ] + extra
 
 
 def build_config_subagents(
@@ -70,6 +34,11 @@ def build_config_subagents(
     自定义子代理工具 = 后端默认文件工具（FilesystemMiddleware 供给），goal/MCP/
     quick_search 等 main-only 工具不随「缺 tools 键 = 继承全量」语义越权进入；
     JSON 配置里的 tools 键一律忽略（AGENTS.md：不可在 JSON 里开放任意 tools 列表）。
+
+    middleware 栈序由 registry "config_agent" 角色单源定义（ADR-0027）：
+    boundary → result_guard → sanitize → deny → media → truncation。
+    permissions 分支（per-agent deny 实例重建）与默认分支注入同一角色栈
+    （#298 `_guarded_middleware` 坍缩）。
     """
     if not isinstance(agents_config, dict):
         return []
@@ -92,7 +61,16 @@ def build_config_subagents(
             log.warning("跳过 agents.%s：缺少 description 或 system_prompt", name)
             continue
 
-        middleware = _base_middleware(default_deny_middleware, media_guard, result_guard)
+        # deny 实例来源 = 坍缩后唯一分叉：permissions 分支按规则重建
+        # （per-agent 独立 state）；默认分支注入共享 default 实例。
+        deny = default_deny_middleware
+        per_agent_perms = False
+        perms = raw.get("permissions")
+        if isinstance(perms, dict) and perms:
+            interrupt_on, agent_state = build_permission_interrupts(perms)
+            deny = build_permission_deny_middleware(agent_state)
+            per_agent_perms = True
+
         spec: dict[str, object] = {
             "name": name,
             "description": description,
@@ -100,16 +78,17 @@ def build_config_subagents(
             # #287: SUBAGENT_TOOLS_WHITELIST_NOTE——显式空白名单，阻断主代理工具继承；
             # JSON 里的 tools 键不读取（上方 raw.get 无 tools），任意工具列表不可经配置开放
             "tools": [],
-            "middleware": middleware,
+            "middleware": build_middleware_stack(
+                "config_agent",
+                {
+                    "deny": deny,
+                    "media_guard": media_guard,
+                    "result_guard": result_guard,
+                },
+            ),
         }
-
-        perms = raw.get("permissions")
-        if isinstance(perms, dict) and perms:
-            interrupt_on, agent_state = build_permission_interrupts(perms)
+        if per_agent_perms:
             spec["interrupt_on"] = interrupt_on
-            spec["middleware"] = _guarded_middleware(
-                agent_state, default_deny_middleware, media_guard, result_guard
-            )
 
         specs.append(spec)
     return specs
