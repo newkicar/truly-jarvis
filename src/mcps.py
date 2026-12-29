@@ -156,6 +156,16 @@ def _parse_server_config(raw: dict) -> Connection:
         cmd = raw.get("command", [])
         if isinstance(cmd, str):
             cmd = [cmd]
+        # #289：command: "" 此前被包成 [""]（truthy list）→ cmd[0]="" 透传给
+        # subprocess（启动必败且报错不指向真因）；过滤空白元素后空 list 回落
+        # 缺省 "python"，与缺省/空 list 同路径。显式配置了 command 却全空白
+        # 时告警指路；command 键整体缺失保持既有静默回落（合法缺省）。
+        cmd = [c for c in cmd if str(c).strip()]
+        if not cmd and "command" in raw:
+            logging.warning(
+                "[MCP] command 为空（显式配置但全为空白），回落缺省 'python'；"
+                "请检查 jarvis.json 中该 server 的 command 字段"
+            )
         conn: Connection = {  # type: ignore[typeddict-item]
             "transport": "stdio",
             "command": cmd[0] if cmd else "python",

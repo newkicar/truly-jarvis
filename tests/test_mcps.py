@@ -5,6 +5,7 @@ mock MultiServerMCPClient 避免真实连接，验证配置解析、enabled 过�
 """
 import asyncio
 import inspect
+import logging
 import sys
 import threading
 import time
@@ -53,6 +54,37 @@ class TestParseServerConfig:
     def test_unknown_type_raises(self):
         with pytest.raises(ValueError):
             _parse_server_config({"type": "nope", "url": "x"})
+
+    def test_empty_string_command_falls_back_to_python(self):
+        # #289：command: "" 此前被包成 [""]（truthy）→ cmd[0]="" 透传（subprocess 必败）；
+        # 应与缺省/空 list 同等对待，回落缺省 "python"
+        conn = _parse_server_config({"type": "local", "command": ""})
+        assert conn["command"] == "python"
+        assert conn["args"] == []
+
+    def test_whitespace_command_elements_filtered(self):
+        # #289：空白元素被过滤，首个非空白元素成为命令
+        conn = _parse_server_config(
+            {"type": "local", "command": ["", "  ", "server.py", "a"]}
+        )
+        assert conn["command"] == "server.py"
+        assert conn["args"] == ["a"]
+
+    def test_all_blank_command_falls_back_with_warning(self, caplog):
+        # #289：全空白 list → 回落缺省 + 显式告警指路（报错指向真因）
+        with caplog.at_level(logging.WARNING):
+            conn = _parse_server_config({"type": "local", "command": ["", "  "]})
+        assert conn["command"] == "python"
+        assert conn["args"] == []
+        assert any("command" in rec.getMessage() for rec in caplog.records)
+
+    def test_missing_command_falls_back_silently(self, caplog):
+        # #289：command 键整体缺失 = 合法缺省，保持既有静默回落（不新增告警噪音）
+        with caplog.at_level(logging.WARNING):
+            conn = _parse_server_config({"type": "local"})
+        assert conn["command"] == "python"
+        assert conn["args"] == []
+        assert caplog.records == []
 
 
 class TestEnabledServers:
