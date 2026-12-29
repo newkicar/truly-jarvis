@@ -39,6 +39,15 @@ _FONT_SIZE_RE = re.compile(r"font-size: (\d+)px")
 # - agent=代理身份（≠accent：语义独立，Primer fg.link/fg.accent 先例；6/7 主题同值属巧合）
 # - user=用户身份 / tool=工具调用身份 / path=路径与文件
 # - ok 收敛为遗留别名（D4）：工具成功符号一律用 positive，ok 不得新增消费点。
+#
+# #322 对比度验证修订（WCAG 红线：状态/身份文字 ≥4.5:1、muted/faint ≥3:1，规范 §7；
+# 计算与依据见 docs/specs/2026-12-29-semantic-visual-validation.md）：
+# - dracula.tool #6272a4→#f1fa8c（规范备选；主选仅 3.03:1 且与 faint 同值冲突）
+# - gruvbox.agent #458588→#7fb4b7（同色相提亮；原 3.88:1，D3 bright_* 代偿先例）
+# - nord.path #b48ead→#c19cb9（同色相提亮；原 4.41:1 擦边）
+# - tokyo-night.faint #565f89→#636c94（同色相提亮；原 2.76:1 < 3.0 红线）
+# - gruvbox.negative #cc241c→#fb4934（官方 bright_red；原 3.00:1）
+# 以上偏离 semantic_roles.json（#321 契约快照保持原值不改）的逐项理由记录在验证报告。
 TOKENS: dict[str, dict] = {
     "dark": {
         "ground": "#0c0d0f",      # 冷近黑（监视器/代理温度）
@@ -112,7 +121,7 @@ TOKENS: dict[str, dict] = {
         "control": "#414868",
         "text": "#c0caf5",
         "muted": "#a9b1d6",
-        "faint": "#565f89",
+        "faint": "#636c94",      # #322：同色相提亮（原 #565f89 对 ground 2.76:1 <3.0 红线→3.34:1）
         "accent": "#7aa2f7",
         "positive": "#9ece6c",
         "negative": "#f7768e",
@@ -151,7 +160,7 @@ TOKENS: dict[str, dict] = {
         "agent": "#81a1c1",      # 原生 frost 族（D3：亮度阶梯，身份靠结构）
         "user": "#88c0d0",
         "tool": "#8fbcbb",
-        "path": "#b48ead",
+        "path": "#c19cb9",       # #322：同色相提亮（原 #b48ead 对 ground 4.41:1 擦边→5.19:1；JSON 偏离见验证报告）
         "user_bg": "#353f52",
         "ai_bg": "#3b4252",
         "primary_bg": "#d8dee9",
@@ -175,10 +184,10 @@ TOKENS: dict[str, dict] = {
         "faint": "#7c6f64",
         "accent": "#458588",
         "positive": "#98971a",
-        "negative": "#cc241c",
+        "negative": "#fb4934",   # #322：官方 bright_red（原 #cc241c 对 ground 仅 3.00:1→4.77:1）
         "warning": "#d79921",
         "ok": "#8ec07c",
-        "agent": "#458588",      # 暖调无青成员（D3）：bright_blue 代 user、bright_aqua 代 tool
+        "agent": "#7fb4b7",      # #322：同色相提亮（原 #458588 对 ground 3.88:1→7.12:1；D3 bright_* 代偿先例；与 accent 分叉，JSON 偏离见验证报告）
         "user": "#83a598",
         "tool": "#8ec07c",
         "path": "#d3869b",
@@ -210,7 +219,7 @@ TOKENS: dict[str, dict] = {
         "ok": "#8be9fd",
         "agent": "#bd93f9",      # 原 palette 无蓝/teal（D3）：紫=身份槽、cyan=user
         "user": "#8be9fd",
-        "tool": "#6272a4",       # 妥协位（备选 #f1fa8c，#322 实测把关）
+        "tool": "#f1fa8c",       # #322 裁决：取规范备选（主选 #6272a4 对 ground 仅 3.03:1 且与 faint 同值；JSON 偏离见验证报告）
         "path": "#ff79c6",
         "user_bg": "#363a54",
         "ai_bg": "#343743",

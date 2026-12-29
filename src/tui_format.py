@@ -122,12 +122,16 @@ SPINNER_TEXT = "思考中..."
 
 
 def spinner_line(frame_index: int, *, animations: bool = True, style: str = "braille") -> str:
-    """spinner 一行的 markup：帧轮播；animations=False 降级静态 ⋯。"""
+    """spinner 一行的 markup：帧轮播；animations=False 降级静态 ⋯。
+
+    #322：warning 不是合法 rich 样式名（渲染期被静默丢弃 → spinner 恒无彩），
+    契约 warning 角色 = yellow（semantic_roles.json roles[warning].tui_style）。
+    """
     if not animations:
-        return f"[warning]⋯[/warning] {SPINNER_TEXT}"
+        return f"[yellow]⋯[/yellow] {SPINNER_TEXT}"
     frames = BLOCK_SPINNER_FRAMES if style == "blocks" else SPINNER_FRAMES
     frame = frames[frame_index % len(frames)]
-    return f"[warning]{frame}[/warning] {SPINNER_TEXT}"
+    return f"[yellow]{frame}[/yellow] {SPINNER_TEXT}"
 
 
 def ai_stream_renderable(body: str):
