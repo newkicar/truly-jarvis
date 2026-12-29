@@ -68,11 +68,24 @@ def test_semantic_roles_json_covers_7_themes():
 
 @pytest.mark.parametrize("name", ALL_THEMES)
 def test_new_tokens_match_spec_values_verbatim(name):
-    """§5.2 28 值逐字契约：TOKENS 值必须与 semantic_roles.json gui_token_values 全等。"""
+    """§5.2 28 值逐字契约：TOKENS 值必须与 semantic_roles.json gui_token_values 全等。
+
+    #322 修订：3 处已登记偏离（TOKEN_DEVIATIONS，对比度红线实测要求 theme.py 调整；
+    JSON 为 #321 契约快照保持原值）——见 test_semantic_validation.py 登记簿与
+    docs/specs/2026-12-29-semantic-visual-validation.md。登记双向核验在该文件。
+    """
+    from tests.test_semantic_validation import TOKEN_DEVIATIONS
+
     data = json.loads(ROLES_JSON.read_text(encoding="utf-8"))
     t = theme.tokens(name)
     for tok_name, per_theme in data["gui_token_values"].items():
-        assert t[tok_name] == per_theme[name], f"{name}.{tok_name}"
+        expected = per_theme[name]
+        deviation = TOKEN_DEVIATIONS.get((name, tok_name))
+        if deviation is not None:
+            assert expected == deviation[0], f"{name}.{tok_name} JSON 旧值与登记不符"
+            assert t[tok_name] == deviation[1], f"{name}.{tok_name} 实现值与登记不符"
+            continue
+        assert t[tok_name] == expected, f"{name}.{tok_name}"
 
 
 @pytest.mark.parametrize("name", ALL_THEMES)
