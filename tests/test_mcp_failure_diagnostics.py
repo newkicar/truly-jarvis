@@ -141,3 +141,26 @@ def test_classify_failure_wrapped_in_exception_group():
     )
     assert label == "连接失败"
     assert inner is conn
+
+
+def test_classify_remote_missing_url_valueerror_is_config_error():
+    # #288：remote 缺 url 由 _parse_server_config 解析期抛 ValueError →
+    # 归「配置错误」（与未知 type 同族），不再误归类「连接失败」诱导查网络
+    with pytest.raises(ValueError) as ei:
+        mcps._parse_server_config({"type": "remote"})
+    label, advice, inner = mcps._classify_mcp_failure(
+        "myserver", {"type": "remote"}, ei.value
+    )
+    assert label == "配置错误"
+    assert "myserver" in advice
+    assert inner is ei.value
+
+
+def test_remote_missing_url_skipped_as_config_error(fake_client, capsys):
+    # #288 端到端：load_mcp_tools 解析期暴露 → 跳过警告为「配置错误」非「连接失败」
+    tools = mcps.load_mcp_tools({"servers": {"bad": {"type": "remote"}}})
+    out = capsys.readouterr().out
+    assert tools == []
+    assert "跳过 server 'bad'" in out
+    assert "配置错误" in out
+    assert "连不上" not in out

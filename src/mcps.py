@@ -124,16 +124,25 @@ def _interpolate_env(
 def _interpolate_config(
     raw: dict, fallback: Mapping[str, str] | None = None
 ) -> dict:
-    """递归替换配置 dict 中所有字符串值的 ${ENV_VAR}（url/headers/env 同覆盖）。"""
-    result = {}
-    for k, v in raw.items():
-        if isinstance(v, str):
-            result[k] = _interpolate_env(v, fallback)
-        elif isinstance(v, dict):
-            result[k] = _interpolate_config(v, fallback)
-        else:
-            result[k] = v
-    return result
+    """递归替换配置 dict 中所有字符串值的 ${ENV_VAR}（url/headers/env 同覆盖）。
+
+    #285：list 元素同样递归——此前 list 原样透传，OpenCode 风格配置
+    {"command": ["uvx", "--with", "${PKG}", "mcp-server"]} 的 ${ENV} 保留
+    字面量交给 server（启动失败且排查方向被误导）、缺键也无告警。现在
+    list 内字符串走 _interpolate_env（缺键告警与 dict 路径一致）、嵌套
+    dict/list 继续递归；非字符串元素（数字/布尔/null）原样保留。
+    """
+
+    def _walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return _interpolate_env(value, fallback)
+        if isinstance(value, dict):
+            return _interpolate_config(value, fallback)
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        return value
+
+    return {k: _walk(v) for k, v in raw.items()}
 
 
 def _parse_server_config(raw: dict) -> Connection:
@@ -147,6 +156,16 @@ def _parse_server_config(raw: dict) -> Connection:
         cmd = raw.get("command", [])
         if isinstance(cmd, str):
             cmd = [cmd]
+        # #289：command: "" 此前被包成 [""]（truthy list）→ cmd[0]="" 透传给
+        # subprocess（启动必败且报错不指向真因）；过滤空白元素后空 list 回落
+        # 缺省 "python"，与缺省/空 list 同路径。显式配置了 command 却全空白
+        # 时告警指路；command 键整体缺失保持既有静默回落（合法缺省）。
+        cmd = [c for c in cmd if str(c).strip()]
+        if not cmd and "command" in raw:
+            logging.warning(
+                "[MCP] command 为空（显式配置但全为空白），回落缺省 'python'；"
+                "请检查 jarvis.json 中该 server 的 command 字段"
+            )
         conn: Connection = {  # type: ignore[typeddict-item]
             "transport": "stdio",
             "command": cmd[0] if cmd else "python",
@@ -158,7 +177,16 @@ def _parse_server_config(raw: dict) -> Connection:
             conn["cwd"] = raw["cwd"]
         return conn
     if server_type == "remote":
-        conn = {"transport": "streamable_http", "url": raw["url"]}
+        # #288：缺 url 此前 raw["url"] 抛 KeyError，落入 remote 失败分支被误归类
+        # 「连接失败」（诱导查网络而非配置，且文案还带双空格）；改显式校验——
+        # 缺失/空串解析期抛 ValueError，经 _is_config_error 归「配置错误」类。
+        url = raw.get("url")
+        if url is None or not str(url).strip():
+            raise ValueError(
+                "remote server 缺少 url 字段（或 url 为空）：请检查 jarvis.json "
+                "mcps.servers 的 url 字段完整性"
+            )
+        conn = {"transport": "streamable_http", "url": url}
         if raw.get("headers"):
             conn["headers"] = dict(raw["headers"])
         return cast(Connection, conn)
