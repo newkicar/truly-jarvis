@@ -48,6 +48,7 @@ from src.tui_completion import (
 )
 from src.tui_format import (
     DEFAULT_TUI_THEME,
+    JARVIS_MARKDOWN_THEME,
     LEGACY_BAD_THEMES,
     ai_message_header_markup,
     ai_stream_renderable,
@@ -1984,6 +1985,10 @@ class JarvisApp(App):
             panel.update("")
 
     def on_mount(self) -> None:
+        # #305: Markdown 语义配色主题——全仓唯一 push_theme 调用点（D1-2，不得 per-write push/pop）。
+        # app.console 是缓存实例：push 一次即覆盖 #messages / #ai_stream / side pane / 历史重建 /
+        # resize 重折（tui_log strip 管道用同一 console）。纯样式层：文本内容与复制缓冲零变化。
+        self.console.push_theme(JARVIS_MARKDOWN_THEME)
         log = self.query_one("#messages", RichLog)
         # tui-ux16 sticky scroll: 把新消息跳转 hint 注入 log
         try:
