@@ -33,6 +33,27 @@ _SYSTEM_PROMPT = """你是定时任务系统的调度助手。把用户的自然
 
 只输出 JSON 对象。"""
 
+# 工单 10 / #303：/schedule 自然语言解析出的待确认任务 draft store（thread_id →
+# 任务 JSON dict）。调度域状态住解析模块（原住 commands.py 命令分发层，
+# #303 搬家）：/schedule-confirm 保存成功即弹出；保存失败放回供重试；
+# /schedule-cancel 丢弃。内存态、进程重启丢失（持久化不在 #303 范围，另议）。
+_pending_drafts: dict[str, dict] = {}
+
+
+def store_pending(thread_id: str, data: dict) -> None:
+    """存/放回待确认 draft（/schedule 解析成功、/schedule-confirm 保存失败放回）。"""
+    _pending_drafts[thread_id] = data
+
+
+def pop_pending(thread_id: str) -> dict | None:
+    """弹出待确认 draft（/schedule-confirm 保存、/schedule-cancel 丢弃）；无则 None。"""
+    return _pending_drafts.pop(thread_id, None)
+
+
+def discard_pending(thread_id: str) -> None:
+    """丢弃待确认 draft（语义同 pop_pending 但弃返回值，显式丢弃面）。"""
+    _pending_drafts.pop(thread_id, None)
+
 
 def parse_schedule_text(agent, text: str) -> dict:
     """自然语言 → 校验过的任务 JSON（7 个已知键投影 + 缺省补齐）。"""

@@ -2830,11 +2830,6 @@ def init_project() -> str:
     return project_init.init_project_instructions(project_root())
 
 
-# 工单 10：/schedule 自然语言解析出的待确认任务（thread_id → 任务 JSON dict）。
-# /schedule-confirm 保存成功即弹出；保存失败放回 dict 供重试；/schedule-cancel 丢弃。
-_SCHED_NL_PENDING: dict[str, dict] = {}
-
-
 def dispatch_command(  # noqa: C901
     agent,
     thread_id: str,
@@ -2955,14 +2950,16 @@ def dispatch_command(  # noqa: C901
             return f"无法解析自然语言（{exc}）；请改用 /templates 安装模板或手写 schedules/*.json", None, None
         except schedule_nl.ScheduleNLInvalid as exc:
             return f"解析结果不合法（{exc}）；未保存任何文件", None, None
-        _SCHED_NL_PENDING[thread_id] = data
+        schedule_nl.store_pending(thread_id, data)
         return (
             "解析出定时任务（预览）：\n"
             + schedule_nl.preview_text(data)
             + "\n\n确认保存：/schedule-confirm   取消：/schedule-cancel"
         ), None, None
     if cmd == "/schedule-confirm":
-        pending = _SCHED_NL_PENDING.pop(thread_id, None)
+        from src import schedule_nl
+
+        pending = schedule_nl.pop_pending(thread_id)
         if pending is None:
             return "没有待确认任务（先 /schedule 自然语言建任务）", None, None
         from src import scheduler
@@ -2974,7 +2971,7 @@ def dispatch_command(  # noqa: C901
             scheduler.validate_task_data(pending, cfg.schedules_dir, ignore_file=target.name)
             scheduler.atomic_write_task(target, pending)
         except Exception as exc:
-            _SCHED_NL_PENDING[thread_id] = pending
+            schedule_nl.store_pending(thread_id, pending)
             return f"保存失败（预览保留，可再 /schedule-confirm）：{exc}", None, None
         text = f"已保存 {target.name}"
         if sched is not None:
@@ -2986,7 +2983,9 @@ def dispatch_command(  # noqa: C901
             text = f"{text}（调度器未启动，重启后生效）"
         return text, None, None
     if cmd == "/schedule-cancel":
-        pending = _SCHED_NL_PENDING.pop(thread_id, None)
+        from src import schedule_nl
+
+        pending = schedule_nl.pop_pending(thread_id)
         if pending is None:
             return "没有待取消的待确认任务", None, None
         return f"已取消待确认任务（{pending.get('id')}），未保存任何文件", None, None
