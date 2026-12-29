@@ -71,6 +71,8 @@ def main() -> int:
     argv = sys.argv[1:]
     use_tui, use_hitl, question = parse_smoke_argv(argv)
     config = load_config()
+    # 有意不跑预算守卫（#299 显式决定，非漏调）：手动冒烟路径只消费工具列表；
+    # 预算守卫见 guard_mcp_tool_budget / load_mcp_tools_with_budget。
     mcp_tools = load_mcp_tools(config.mcps)
 
     with RoutingCheckpointer(config.checkpoint_db) as checkpointer:

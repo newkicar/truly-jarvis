@@ -12,7 +12,7 @@ from src.agent import build_agent
 from src.checkpoint_router import RoutingCheckpointer, install_wal_checkpoint_atexit
 from src.config import ConfigError, ensure_utf8_stdout, load_config
 from src.config_report import report_config_error
-from src.mcps import guard_mcp_tool_budget, load_mcp_tools
+from src.mcps import load_mcp_tools_with_budget
 from src.permissions import build_permission_interrupts, register_dynamic_tools
 from src.plugins import load_plugin_wiring
 from src.project_init import run_init_cli
@@ -386,8 +386,8 @@ def main(argv=None) -> int:  # noqa: C901
     plugin_wiring = load_plugin_wiring(config)
     for _w in plugin_wiring.warnings:
         print(f"[plugins] {_w}", file=sys.stderr)
-    mcp_tools = load_mcp_tools(plugin_wiring.mcps)
-    guard_mcp_tool_budget(mcp_tools, plugin_wiring.mcps, config.context_limit)
+    # #299: load + guard 合并入口（一次调用，预算守卫不再靠消费方自觉）
+    mcp_tools = load_mcp_tools_with_budget(plugin_wiring.mcps, config.context_limit)
 
     with RoutingCheckpointer(config.checkpoint_db) as checkpointer:
         # #144 模块 C：正常退出时 atexit 收尾 checkpoint db 的 -wal（best-effort、每目录幂等）

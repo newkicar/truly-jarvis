@@ -47,6 +47,13 @@ load_dotenv(override=False) 默认语义：文件不覆盖已存在的进程环�
 - 缓存条目同时记录产出工具的 client 类：client 类不同视为 miss（测试以 fake
   类注入，类变即 hermetic；语义上不同 client 实现同配置可产不同工具）。
 
+工具 schema token 预算守卫合并入口（#299）：
+- load_mcp_tools 只负责加载；需要预算守卫的消费方请用合并入口
+  load_mcp_tools_with_budget(mcps_config, context_limit)（load + guard 一次调用，
+  消灭「load 后必须 guard」两步协议漏检 footgun）。guard_mcp_tool_budget 保持
+  公开供独立测试/复用；load_mcp_tools 单参签名不变（既有固定签名 stub 拦截面
+  零破坏——合并入口内部以裸名调用 load_mcp_tools）。
+
 动态工具权限注册（#254）：load_mcp_tools 加载的工具在 main.py 装配时经
 permissions.register_dynamic_tools 注册进共享权限 state；plan/side 门对注册名
 硬拦（第三方自报只读 annotations 不受信任），deny 规则与 interrupt_on 拦截面
@@ -685,9 +692,10 @@ def load_mcp_tools(mcps_config: dict) -> list:
     - 无配置或全部失败时返回空列表。
     - 单 server 失败按类别给排查建议（_classify_mcp_failure，#204 OBS6），
       原始异常保留在 logging.debug；无配置保持静默。
-    - 工具 schema token 预算守卫（#277）是独立公开函数 guard_mcp_tool_budget：
-      消费方（main.py / gui/runtime.py）在本函数返回后调用。本函数签名保持
-      (mcps_config) 单参——既有测试以固定签名 stub 它，加关键字参会破坏契约。
+    - 工具 schema token 预算守卫（#277）：需要预算守卫的消费方请用合并入口
+      load_mcp_tools_with_budget（load + guard 一次调用；guard 为独立公开函数
+      guard_mcp_tool_budget）。本函数签名保持 (mcps_config) 单参——既有测试以
+      固定签名 stub 它，加关键字参会破坏契约。
     """
     servers = _enabled_servers(mcps_config)
     if not servers:
@@ -753,10 +761,13 @@ def guard_mcp_tool_budget(
     **只警告不阻断**（调用方照常使用 tools）；守卫自身异常也 fail-open
     （logging.debug + 返回 None），绝不因估算失败阻断启动。
 
-    为什么是独立函数而非挂在 load_mcp_tools 内部：保持 load_mcp_tools 的
-    (mcps_config) 单参签名稳定——既有测试以固定签名 stub 它（如
+    为什么保持公开（#299 更新）：独立的原始理由——保持 load_mcp_tools 的
+    (mcps_config) 单参签名稳定，既有测试以固定签名 stub 它（如
     tests/test_gui_assembly.py 的 _fake(cfg) / _McpLoadRecorder），加关键字参
-    会破坏 stub 契约（CI 实证回归）。/doctor、smoke_test 不调本函数 → 行为不变。
+    会破坏 stub 契约（CI 实证回归）——已由合并入口 load_mcp_tools_with_budget
+    承接（内部裸名调用 load_mcp_tools，stub 拦截面不变）。保留公开仅为可独立
+    测试（catalog-cache 正交性）/复用。/doctor、smoke_test 有意不调本函数 →
+    行为不变。
     """
     try:
         server_names = list(_enabled_servers(mcps_config).keys())
@@ -770,6 +781,24 @@ def guard_mcp_tool_budget(
         # 写 stderr，避免混入 stdout 的「已加载 server」进度行（消费方/测试按流区分）。
         print(warning, file=sys.stderr)
     return warning
+
+
+def load_mcp_tools_with_budget(mcps_config: dict, context_limit: int | None) -> list:
+    """#299 load + guard 合并入口：加载与预算守卫一次调用，消费方零漏检。
+
+    - 返回契约与 load_mcp_tools 完全相同（tools 列表），消费方替换零成本；
+    - context_limit None/≤0 → guard 自身契约静默返回 None，等价纯 load，无需特判；
+    - **裸名调用约束（兼容命门）**：内部以裸名 load_mcp_tools(...) 调用——Python
+      调用时解析模块 globals，monkeypatch.setattr("src.mcps.load_mcp_tools", ...)
+      照常拦截（tests/test_gui_assembly.py / test_commands.py 的既有固定签名
+      stub 零破坏）。不得把实现改名私有无参转发后让本入口直调私有实现——那会
+      绕开 stub 拦截面；
+    - guard 的警告输出（stderr）/ fail-open / 只警告不阻断语义一律不变；
+      本入口不返回警告文本（消费方无人消费）。
+    """
+    tools = load_mcp_tools(mcps_config)
+    guard_mcp_tool_budget(tools, mcps_config, context_limit)
+    return tools
 
 
 @dataclass
