@@ -135,10 +135,14 @@ class MainWindow(QMainWindow):
         self._mcp_probe_ts: float = 0.0
         self._mcp_probe_inflight_roots: set = set()
         self._mcp_menu = None
-        self._build_ui()
-        self._wire_bridge()
         # 启动即应用已持久化主题 + 字体缩放（taste-skill token QSS；切主题零重建、全量跟随；
-        # #265/#266：font_scale 与 theme 同存 gui.json，重启后缩放保持）
+        # #265/#266：font_scale 与 theme 同存 gui.json，重启后缩放保持）。
+        # #314：必须在 _build_ui **之前**——app font 桥接（setFont + setStyleSheet 重放触发
+        # re-polish）只对**已 polish** 的 widget 派发 FontChange；先建 widget 后 apply 时，
+        # 启动期刚构造的 widget 收不到事件，QSS 无显式字号、回落 app font 的元素
+        # （输入框/气泡/树列表/菜单）停在 100%，需再按一次缩放键才跟随。先 apply 再构造，
+        # widget 构造期即解析到缩放后 app font + 持久化主题 token（探针对照行实证直接正确；
+        # _base_fonts 首捕时机前移不影响纯净 base 捕获——apply_theme 是 app.setFont 唯一调用点）。
         from PySide6.QtWidgets import QApplication
 
         from src.gui import theme as _theme
@@ -146,6 +150,8 @@ class MainWindow(QMainWindow):
         _theme.apply_theme(
             QApplication.instance(), _theme.load_theme(), _theme.load_font_scale()
         )
+        self._build_ui()
+        self._wire_bridge()
         # 懒建 pane（重记录重建只在首访该会话时发生，启动不预建全部）；
         # 启动打开「上次活动会话」（工单 05），没有则取最新或新会话
         # 空态（presenter=None：jarvis 依赖文件已删/目录已移）：不崩、不自动重建文件；
