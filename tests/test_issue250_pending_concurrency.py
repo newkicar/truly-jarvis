@@ -27,7 +27,18 @@ WinError 5，可被杀毒驻留放大）会让读者落入「不可读」fail-cl
 个别写者以显式 PendingRecordError 收场——环境瞬态而非产品缺陷；本文件按
 _start_readers 分类语义容忍 unreadable，产品契约锚点 = 内容完整
 （badjson/nondict/badkeys/other 绝对零）+ 无残留 + 终态读回合法 + 失败必显式。
+
+#328（windows CI flaky 加固，test_injected_failure_only_removes_own_staging）：
+  钩子内不得等待「对端进度事件」——wfail 若在 fsync 注入点之前遭遇环境瞬态
+  （staging open/write 被 NTFS 共享窗/杀软句柄打击）或负载延迟，等待超时断言
+  会被 write_pending_record 的宽 except Exception 洗成 PendingRecordError，把
+  测试自身故障伪装成「失败注入泄漏」假象（CI 两次命中的签名根源）。改为纯
+  事件定序：w-ok 的 replace 门只等主线程释放（finally 必 set）；wfail 的失败
+  与自清理完整性由主线程 join 定序（显式屏障）；钩子兜底超时走专属
+  _HarnessTimeout 哨兵、绝不混入产品失败；w-ok 的 replace 对 Windows 瞬态
+  共享窗有界重试（产品性失败不重试、快速显式，#250 回归捕获力不降）。
 """
+import errno
 import os
 import shutil
 import subprocess
@@ -68,6 +79,113 @@ def _wait_for(cond, timeout: float = 20.0) -> bool:
             return True
         time.sleep(0.01)
     return bool(cond())
+
+
+class _HarnessTimeout(RuntimeError):
+    """测试钩子死锁兜底超时的专属异常（#328）。
+
+    write_pending_record 的失败路径是宽 `except Exception` → PendingRecordError：
+    钩子若用普通 assert/超时表达「主线程没放行」，故障会被洗成产品异常、伪装成
+    失败注入泄漏（#328 的 CI 假象根源）。本异常由 run_write 经 __cause__ 识别并
+    记成 HARNESS_TIMEOUT 哨兵，主线程显式断言，绝不混入产品失败计数。
+    """
+
+
+# Windows 瞬态共享/权限窗（NTFS ReplaceFile 竞争、杀软驻留句柄，见模块 docstring）：
+# ACCESS_DENIED / EACCES / SHARING_VIOLATION / LOCK_VIOLATION。产品性失败（staging
+# 缺失 FileNotFoundError = winerror 2 等）不在其列——#250 回归要靠它快速显式失败。
+_WIN_TRANSIENT_WINERRORS = frozenset({5, 13, 32, 33})
+_POSIX_TRANSIENT_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EBUSY})
+
+
+def _is_transient_oserror(exc: OSError) -> bool:
+    """瞬态环境错误判定（#328）：仅 Windows 瞬态共享窗 / POSIX 对应 errno。"""
+    if getattr(exc, "winerror", None) in _WIN_TRANSIENT_WINERRORS:
+        return True
+    return exc.errno in _POSIX_TRANSIENT_ERRNOS
+
+
+def _replace_with_transient_retry(
+    replace_fn, src, dst, attempts: int = 20, backoff_s: float = 0.05
+):
+    """os.replace 瞬态重试（有界 ≤1s，#328）：仅重试瞬态环境错误；非瞬态
+    OSError（如 staging 缺失 = #250 回归签名）立即上抛、不重试掩盖。
+    退避 sleep 属 IO 重试（消除环境瞬态假失败），不属线程同步——线程顺序
+    全部由 Event/join 定序（AGENTS 测试纪律）。"""
+    for attempt in range(attempts):
+        try:
+            replace_fn(src, dst)
+            return
+        except OSError as exc:
+            if not _is_transient_oserror(exc):
+                raise
+            if attempt == attempts - 1:
+                raise
+            time.sleep(backoff_s)
+
+
+def _join_if_alive(thread: threading.Thread, timeout: float) -> None:
+    """有界 join 回收（未启动线程 is_alive()=False 安全跳过，#328 finally 兜底用）。"""
+    if thread.is_alive():
+        thread.join(timeout)
+
+
+def _make_failing_fsync(real_fsync):
+    """#328：fsync 注入钩子工厂——wfail 线程必炸（staging 已写完整并 flush，
+    炸在持久化步），其余线程透传真实 fsync。注入点与线程名定死、与任何进度事件无关。"""
+
+    def fake_fsync(fd):
+        if threading.current_thread().name == "wfail":
+            raise OSError("injected fsync failure")
+        return real_fsync(fd)
+
+    return fake_fsync
+
+
+def _make_gating_replace(real_replace, ev_ok_gated, ev_release_go):
+    """#328：replace 门钩子工厂——staging replace 置门后只等主线程释放
+    （finally 必 set，无「可能永不 set」的对端进度事件）；兜底超时抛专属
+    _HarnessTimeout 哨兵，绝不用断言——断言超时会被产品宽 except 洗成
+    PendingRecordError、把测试故障伪装成产品失败（#328 根因）。真实 replace
+    带 Windows 瞬态共享窗有界重试（产品性失败不重试）。"""
+
+    def fake_replace(src, dst, **kwargs):
+        s = str(src)
+        if ".pending" in s and ".tmp-" in s:
+            ev_ok_gated.set()
+            if not ev_release_go.wait(60):
+                raise _HarnessTimeout("w-ok 等释放超时：主线程未放行（死锁兜底）")
+            return _replace_with_transient_retry(real_replace, src, dst, **kwargs)
+        return real_replace(src, dst, **kwargs)
+
+    return fake_replace
+
+
+def _make_run_write(sdir, task, res):
+    """#328：写者 runner 工厂——_HarnessTimeout（被产品宽 except 洗入 __cause__）
+    记成 HARNESS_TIMEOUT 哨兵供主线程显式断言，绝不混入产品失败计数。"""
+
+    def run_write(key: str, thread_id: str, names: str, ts: str):
+        try:
+            sched_autonomy.write_pending_record(
+                sdir, task, thread_id, "/vault/Inbox/x.md", "proxy", names=names, ts=ts
+            )
+            res[key] = "ok"
+        except sched_autonomy.PendingRecordError as exc:
+            if isinstance(exc.__cause__, _HarnessTimeout):
+                res[key] = "HARNESS_TIMEOUT"
+            else:
+                res[key] = "PendingRecordError"
+        except BaseException as exc:  # noqa: BLE001 记录类名供诊断
+            res[key] = type(exc).__name__
+
+    return run_write
+
+
+def _ok_reached_gate_or_done(ev_ok_gated, res) -> bool:
+    """#328 定序 1 条件：w-ok 已到达 replace 门，或已提前结束（环境瞬态——
+    带 res 快速失败，不再空等 20s 后给误导文案）。"""
+    return ev_ok_gated.is_set() or "w-ok" in res
 
 
 class FakeCheckpointer:
@@ -261,62 +379,74 @@ def test_distinct_tasks_control():
 
 
 def test_injected_failure_only_removes_own_staging(monkeypatch):
-    """RC1 注入失败：某写者 fsync 注入失败只清自己的 staging，不得拖垮/清除他写者已就绪的 staging。"""
+    """RC1 注入失败：某写者 fsync 注入失败只清自己的 staging，不得拖垮/清除他写者已就绪的 staging。
+
+    #328 确定性改造（windows CI flaky 根因，详见模块 docstring）：旧版 w-ok 的
+    replace 钩子内 `assert ev_wfail_written.wait(15)` 等待 wfail 的*进度事件*——
+    wfail 若在注入点之前遭遇环境瞬态（staging open/write 被瞬态共享窗打击）或
+    负载延迟 >15s，该断言超时抛 AssertionError，被 write_pending_record 的宽
+    `except Exception` 洗成 PendingRecordError，产出「两个写者都
+    PendingRecordError」的假象（像失败注入泄漏，实为测试自身超时）。新序列
+    （全部事件定序，无进度赌命）：
+      1. w-ok 写 staging → 真实 fsync → 到达 replace 门：置 ev_ok_gated，只等
+         ev_release_go（主线程 finally 必 set；60s 死锁兜底抛 _HarnessTimeout 哨兵）；
+      2. 主线程见 ev_ok_gated 后启动 wfail：staging 写 → fsync 注入必炸（线程名
+         定死，与 w-ok 进度无关）→ 自清理 → PendingRecordError；join(30) 返回 =
+         失败与自清理已确定完成（显式屏障，即「注入生效 → 对端确认 → 才放行」）；
+      3. 主线程置 ev_release_go 放行 w-ok：real_replace 带 Windows 瞬态共享窗
+         有界重试（杀软/读者句柄竞争不再伪装成产品失败）→ w-ok 必须 ok。
+    锚不变：仅移除自己的 staging（w-ok 完成 + 终态记录 = w-ok + 零残留 + 读者零损坏）；
+    #250 回归（staging 改回 PID 共享被 wfail 误清）仍确定性捕获——w-ok 的 replace
+    将遇 FileNotFoundError（winerror=2 非瞬态、不重试）→ res["w-ok"] != "ok" 显式失败。
+    """
     base = _new_base()
     sdir = base / "schedules"
     task = "p250f"
     sched_autonomy.write_pending_record(sdir, task, "seed-tid", "/vault/Inbox/x.md", "proxy", names="seed")
 
-    ev_wfail_written = threading.Event()
     ev_ok_gated = threading.Event()
     ev_release_go = threading.Event()
-    real_fsync = os.fsync
-    real_replace = os.replace
-
-    def fake_fsync(fd):
-        if threading.current_thread().name == "wfail":
-            ev_wfail_written.set()
-            raise OSError("injected fsync failure")
-        return real_fsync(fd)
-
-    def fake_replace(src, dst, **kwargs):
-        s = str(src)
-        if ".pending" in s and ".tmp-" in s:
-            ev_ok_gated.set()
-            assert ev_wfail_written.wait(15), "wfail 未完成 staging 写"
-            assert ev_release_go.wait(30), "w-ok 释放超时"
-        return real_replace(src, dst, **kwargs)
-
-    monkeypatch.setattr(os, "fsync", fake_fsync)
-    monkeypatch.setattr(os, "replace", fake_replace)
+    # 钩子在 patch 前捕获真实 os.fsync / os.replace（工厂闭包持有）。
+    monkeypatch.setattr(os, "fsync", _make_failing_fsync(os.fsync))
+    monkeypatch.setattr(os, "replace", _make_gating_replace(os.replace, ev_ok_gated, ev_release_go))
 
     stop = threading.Event()
     bad_reads: list[str] = []
     readers = _start_readers(sdir, task, stop, bad_reads)
     res: dict[str, str] = {}
-
-    def run_write(key: str, thread_id: str, names: str, ts: str):
-        try:
-            sched_autonomy.write_pending_record(
-                sdir, task, thread_id, "/vault/Inbox/x.md", "proxy", names=names, ts=ts
-            )
-            res[key] = "ok"
-        except sched_autonomy.PendingRecordError:
-            res[key] = "PendingRecordError"
-        except BaseException as exc:  # noqa: BLE001
-            res[key] = type(exc).__name__
+    run_write = _make_run_write(sdir, task, res)
 
     t_ok = threading.Thread(target=run_write, args=("w-ok", "t-ok", "wok", "ts-ok"), name="w-ok")
-    t_ok.start()
-    assert ev_ok_gated.wait(20), "w-ok 未到达 replace 门"
     t_fail = threading.Thread(target=run_write, args=("wfail", "t-fail", "wfail", "ts-fail"), name="wfail")
-    t_fail.start()
-    t_fail.join(30)
-    assert not t_fail.is_alive(), "wfail 写者超时仍活着"
-    assert res.get("wfail") == "PendingRecordError", res  # 显式失败语义（前后都过）
-    ev_release_go.set()
-    t_ok.join(30)
-    assert not t_ok.is_alive(), "w-ok 释放后仍未完成"
+    t_ok.start()
+    try:
+        # 定序 1：w-ok 必须到达 replace 门（staging 就绪）；提前结束 = 环境瞬态，
+        # 带 res 快速失败。
+        assert _wait_for(lambda: _ok_reached_gate_or_done(ev_ok_gated, res), 20), (
+            f"w-ok 既未到达 replace 门也未结束（res={res}）"
+        )
+        assert ev_ok_gated.is_set(), f"w-ok 写者提前结束（环境瞬态?）res={res}"
+
+        # 定序 2（显式屏障）：wfail 全程由 join 定序——join 返回时注入失败与
+        # 自清理已确定完成，不依赖任何进度事件。
+        t_fail.start()
+        t_fail.join(30)
+        assert not t_fail.is_alive(), "wfail 写者超时仍活着"
+        assert res.get("wfail") == "PendingRecordError", f"wfail 应显式失败: {res}"
+
+        # 定序 3：放行 w-ok（wfail 已终态，其自清理不得触碰 w-ok 的独占 staging）。
+        ev_release_go.set()
+        t_ok.join(30)
+        assert not t_ok.is_alive(), "w-ok 释放后仍未完成"
+    finally:
+        # 任何断言失败都不得把 worker 留成孤儿线程挂满兜底超时。
+        ev_release_go.set()
+        _join_if_alive(t_fail, 10)
+        _join_if_alive(t_ok, 10)
+
+    assert not any(v == "HARNESS_TIMEOUT" for v in res.values()), (
+        f"钩子死锁兜底触发（测试自身故障，非产品行为）: {res}"
+    )
     stop.set()
     for r in readers:
         r.join(15)
