@@ -90,26 +90,36 @@ class ReflowLabel(CapLabel):
         self.rewrap_now()
 
 
+def _esc(s: str) -> str:
+    """HTML 文本转义（#320：工具摘要拆色改内联 HTML，不可信 args/输出先 escape
+    再包 markup——TUI §4.1-3 escape-first 纪律的 GUI 平移；doctor._esc 同款）。"""
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _detail_html(args_text: str, output_text: str, err: bool, depth: int, every: int = 80) -> str:
     """工具详情区（等宽 args + 完整输出；错误态染红；超长截断）。
 
     gui-ux21：断行字数 every 参数化（调用方按控件宽度 wrap_every 计算）；
-    afa23e7 起误写的 <>br（应为 <br>，旧 regex 测试无该断言故漏网）一并修复。"""
+    afa23e7 起误写的 <>br（应为 <br>，旧 regex 测试无该断言故漏网）一并修复。
+    #320 语义分级（规范 §5.3）：err=负色 / 正常正文=text（重要内容不压 muted）、
+    args/output 标签=muted、截断注=muted（§3 角色表）。"""
     out = str(output_text or "")
     truncated = ""
     if len(out) > _DETAIL_OUTPUT_CAP:
         out = out[:_DETAIL_OUTPUT_CAP]
-        truncated = f"<br><br>…（截断，共 {len(str(output_text))} 字符）"
+        truncated = f"…（截断，共 {len(str(output_text))} 字符）"
     tok = theme.current_tokens()
-    color = tok["negative"] if err else tok["muted"]
+    body = tok["negative"] if err else tok["text"]
+    label = tok["negative"] if err else tok["muted"]
     pad = "&nbsp;" * depth * 2
     args_soft = md_render.soft_break(str(args_text), every).replace("\n", "<br>")
     out_soft = md_render.soft_break(out, every).replace("\n", "<br>")
+    trunc_html = f'<span style="color:{tok["muted"]};">{truncated}</span>' if truncated else ""
     return (
         # #265：内联字号收口 theme.scaled_px（scale=1.0 时仍为 12px，逐字节不变）
-        f'<span style="font-family:Consolas,\'Courier New\',monospace; font-size:{theme.scaled_px(12)}px; color:{color};">'
-        f"{pad}<b>args</b><br>{args_soft}"
-        f"<br><br><b>output</b><br>{out_soft}<br>{truncated}</span>"
+        f'<span style="font-family:Consolas,\'Courier New\',monospace; font-size:{theme.scaled_px(12)}px; color:{body};">'
+        f'{pad}<span style="color:{label};"><b>args</b></span><br>{args_soft}'
+        f'<br><br><span style="color:{label};"><b>output</b></span><br>{out_soft}<br>{trunc_html}</span>'
     )
 
 
@@ -138,6 +148,9 @@ class ToolLineWidget(QFrame):
         self._summary.setWordWrap(True)
         self._summary.setObjectName("tool-line")
         self._summary.setProperty("err", "true" if err else "false")
+        # #320：摘要行拆色（✓/✗=positive/negative、名=tool、args/输出=text 族）
+        # → 内联 token HTML（md_render #304 同法；QSS #tool-line 色为缺省兜底）
+        self._summary.setTextFormat(Qt.TextFormat.RichText)
         self._summary.setTextInteractionFlags(Qt.TextInteractionFlags.TextSelectableByMouse)
         self.btn_toggle = QPushButton("＋ 详情")
         self.btn_toggle.setFixedWidth(76)
@@ -159,17 +172,40 @@ class ToolLineWidget(QFrame):
         lay.addWidget(self._detail)
 
     def _summary_text(self, every: int) -> str:
-        """gui-ux21：摘要行按断行字数 every 重算（raw 材料 → 纯函数，初始 48 传统初值）。"""
+        """gui-ux21：摘要行按断行字数 every 重算（raw 材料 → 纯函数，初始 48 传统初值）。
+
+        #320 语义拆色（规范 §5.3 / D4 / D6）：状态符号 ✓=positive、✗=negative（ok 不再
+        承载成功语义）；工具名=tool 身份 token；args/输出预览=text 正文族（重要内容
+        不压 muted）；「→」连接符=muted chrome。不可信 args/输出先 escape 再包裹
+        （escape-first），色值调用时经 theme.current_tokens() 读取（切主题重渲跟随）。"""
+        tok = theme.current_tokens()
         mark = "✗" if self._err else "✓"
+        mark_color = tok["negative"] if self._err else tok["positive"]
         out_preview = self._output
         if len(out_preview) > 160:
             out_preview = out_preview[:160] + "…"
-        out_preview = md_render.soft_break(out_preview, every)
         args_soft = md_render.soft_break(self._args_text[:120], every)
-        text = f"{'  ' * self._depth}{mark} {self._name}({args_soft})"
-        if out_preview:
-            text += f"  → {out_preview}"
-        return text
+        out_soft = md_render.soft_break(out_preview, every)
+        indent = "&nbsp;" * (self._depth * 2)
+        html = (
+            f'{indent}<span style="color:{mark_color};font-weight:bold;">{_esc(mark)}</span> '
+            f'<span style="color:{tok["tool"]};font-weight:bold;">{_esc(self._name)}</span>'
+            f'(<span style="color:{tok["text"]};">{_esc(args_soft)}</span>)'
+        )
+        if out_soft:
+            html += (
+                f'  <span style="color:{tok["muted"]};">→</span> '
+                f'<span style="color:{tok["text"]};">{_esc(out_soft)}</span>'
+            )
+        # Qt 富文本不认裸 \n：soft_break 的换行统一转 <br>
+        return html.replace("\n", "<br>")
+
+    def rerender(self) -> None:
+        """#320：主题切换轻量重渲（ChatPane.rerender_markdown 调用）——摘要/已展开
+        详情的内联 token HTML 按新色板重取色（ReflowLabel source 闭包重跑，幂等）。"""
+        self._summary.render()
+        if self._expanded:
+            self._detail.render()
 
     def toggle(self) -> None:
         self._expanded = not self._expanded
@@ -489,11 +525,16 @@ class ChatPane(QScrollArea):
 
         明确不复用 rebuild_from_records：重建会销毁停车审批卡（_clear_content
         全清）并清空流式缓冲（_ai_buf），主题切换是纯换色场景，轻量重渲零副作用。
-        用户气泡/子代理行同为 ReflowLabel，重渲幂等无害；占位/思考块/工具行
-        （非 ReflowLabel 直子）不受影响。"""
+        用户气泡/子代理行同为 ReflowLabel，重渲幂等无害；占位/思考块不受影响。
+        #320：ToolLineWidget（QFrame，摘要/详情内联 token HTML）补 rerender()
+        分支——原只扫直接 ReflowLabel 子件，工具行会停留旧色板。"""
         for i in range(self._vbox.count() - 1):  # 末位 spacer 恒排除
             w = self._vbox.itemAt(i).widget()
-            if w is not None and isinstance(w, ReflowLabel):
+            if w is None:
+                continue
+            if isinstance(w, ToolLineWidget):
+                w.rerender()
+            elif isinstance(w, ReflowLabel):
                 w.render()
 
     # ---- 粘底状态机

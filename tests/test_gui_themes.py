@@ -28,6 +28,8 @@ REQUIRED_KEYS = (
     "rule", "control", "text", "muted", "faint", "accent",
     "positive", "negative", "warning", "ok", "user_bg", "ai_bg",
     "primary_bg", "primary_ink", "primary_hover", "neg_soft",
+    # #320 语义角色 token（规范 §5.2；机器可读契约见 semantic_roles.json）
+    "agent", "user", "tool", "path",
     "radius", "radius_ctrl",
 )
 
