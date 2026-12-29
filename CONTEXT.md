@@ -67,6 +67,14 @@ _Avoid_: 前端各自手拼 goal_status/continuation_decision/note_turn/mark_bud
 某角色代理（主代理 / researcher / knowledge_keeper / 自定义子代理）的中间件有序列表，外→内，顺序即兼容契约（#181 形状测试钉死）。由 `src/middleware_stack.py` 注册 module 单源定义：每角色的规范序 + 成员表（per-role，只重排不增删）+ 状态性策略（无状态类全进程单例、有状态类每代理 fresh）；调用方只注入已构造实例（prepared dict，guards 惯用法），缺键 = 该槽跳过。
 _Avoid_: 中间件链、守卫栈（当指这条有序契约时）；别把装配清单再抄回各前端/各子代理 builder
 
+**Esc 阶段机（Esc phase machine）**：
+裸 Esc 键的三段相位机（prime 取消 → 取消+prime 撤回 → 撤回，1.5s 窗口，时间戳惰性过期、无定时器），`src/esc_phase.py` 纯机制 module 单源；TUI/GUI 每槽（主/侧）一实例，前端只把动作映射到副作用（notify/取消/撤回）并自留前置层（TUI 阅读态、GUI 补全弹层关闭）。
+_Avoid_: 前端内联 Esc 阶段算术；用定时器清 primed（读侧已有窗口判定，timer 是冗余双保险）
+
+**斜杠命令分类表（slash policy）**：
+「运行中提交斜杠命令走哪条路」的单源路由表（`src/slash_policy.py`）：每命令 × 各前端判定（TUI gate 排队/立即；GUI 立即/锁等待/运行中拒绝）+ side 槽白名单 + 理由注记；有意分叉引 ADR（#120、ADR-0014），疑似漂移行标「待统一（#300）」。契约测试：`SLASH_COMMANDS` 每条命令必须有显式行。
+_Avoid_: 各前端硬编码 gate 集/IMMEDIATE_SLASH；新增命令不定路由策略
+
 ## 文档
 
 - 使用与命令：[`README.md`](README.md)
