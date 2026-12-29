@@ -99,28 +99,68 @@ def describe_cron(cron: str) -> str:
     return cron
 
 
-def load_schedules(schedules_dir: Path) -> list[dict]:
-    """读取 schedules/ 下所有 *.json 任务配置，过滤 disabled。"""
+def _load_schedule_files(schedules_dir: Path, strict: bool) -> tuple[list[dict], list[str]]:
+    """schedules/*.json 逐文件加载内核（#286）。
+
+    返回 (tasks, skipped)。strict=True（load_schedules 契约，启动/只读盘点
+    路径）：缺 id/task / save_path 非法 / 非对象 JSON → raise
+    ScheduleConfigError（fail-fast，#243 契约）；JSON 解析失败照旧静默跳过。
+
+    strict=False（reload_schedules 隔离路径）：单个坏文件不再拖垮整次重载——
+    JSON 解析失败 / 非对象 / 缺 id/task / save_path 非法 / cron 无法构建触发器
+    → 跳过该文件并把告警行收进 skipped，好文件继续返回。cron 预检仅隔离路径
+    做（strict 路径维持现状：坏 cron 延后到 register_jobs 抛错，_find_task /
+    plan_catch_ups 等只读调用方不被无关坏文件拖垮）。
+    """
+    tasks: list[dict] = []
+    skipped: list[str] = []
     schedules_dir = Path(schedules_dir)
-    tasks = []
     if not schedules_dir.exists():
-        return tasks
+        return tasks, skipped
     for path in sorted(schedules_dir.glob("*.json")):
         if ".example." in path.name:
             continue  # 跳过示例模板（*.example.json）
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError) as e:
+            if not strict:
+                skipped.append(f"{path.name}: JSON 解析失败（{e}），已跳过")
+            continue
+        if not isinstance(data, dict):
+            if strict:
+                raise ScheduleConfigError(f"{path.name}: 内容不是 JSON 对象")
+            skipped.append(f"{path.name}: 内容不是 JSON 对象，已跳过")
             continue
         if not data.get("enabled", True):
             continue
         if not data.get("id") or not data.get("task"):
-            raise ScheduleConfigError(f"{path.name}: 缺少 id 或 task")
+            if strict:
+                raise ScheduleConfigError(f"{path.name}: 缺少 id 或 task")
+            skipped.append(f"{path.name}: 缺少 id 或 task，已跳过")
+            continue
         try:
             validate_schedule_save_path(str(data.get("save_path", "vault:Inbox/")))
         except ScheduleConfigError as e:
-            raise ScheduleConfigError(f"{path.name}: {e}") from e
+            if strict:
+                raise ScheduleConfigError(f"{path.name}: {e}") from e
+            skipped.append(f"{path.name}: {e}，已跳过")
+            continue
+        if not strict:
+            # #286：register_jobs 会以 cron 构建 CronTrigger——隔离路径预检拦截，
+            # 坏 cron 文件不再在移除全部 job 之后才炸（str() 归一非字符串 cron，
+            # 与 register_jobs 的 task.get("cron", 默认) 取值口径一致）。
+            try:
+                CronTrigger.from_crontab(str(data.get("cron", "0 8 * * *")))
+            except (ValueError, TypeError) as e:
+                skipped.append(f"{path.name}: cron 表达式无效（{e}），已跳过")
+                continue
         tasks.append({"file": path.name, **data})
+    return tasks, skipped
+
+
+def load_schedules(schedules_dir: Path) -> list[dict]:
+    """读取 schedules/ 下所有 *.json 任务配置，过滤 disabled。"""
+    tasks, _ = _load_schedule_files(schedules_dir, strict=True)
     return tasks
 
 
@@ -599,15 +639,18 @@ def parse_at(raw) -> datetime | None:
     return parsed
 
 
-def register_at_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done=None) -> list[str]:
+def register_at_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done=None, tasks: list[dict] | None = None) -> list[str]:
     """工单 06：注册一次性 (at) 任务（DateTrigger；仅 at > now；job id javis-at-{id}）。
 
     叠加在 cron job 上（at 任务的 cron 条目仍由 register_jobs 照常注册）；
     过期 / 坏 at 值静默跳过。返回易读描述清单。
+    tasks：#286 重载隔离路径传入已逐文件校验的任务清单；None = 现读。
     """
     lines = []
     now = datetime.now()
-    for task in load_schedules(config.schedules_dir):
+    if tasks is None:
+        tasks = load_schedules(config.schedules_dir)
+    for task in tasks:
         at_dt = parse_at(task.get("at"))
         if at_dt is None or at_dt <= now:
             continue
@@ -1429,12 +1472,15 @@ def dispose_pending(agent, config: Config, task_id: str, action: str) -> str:
             release_job_lock(sched_dir, task_id)
     return pending_report(config) + "\n用法：/sched-pending [list|approve|reject|cancel <task_id>]"
 
-def register_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done=None) -> list[str]:
+def register_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done=None, tasks: list[dict] | None = None) -> list[str]:
     """读取 schedules/*.json 并为每个 enabled 任务注册/替换 job，返回易读清单。
 
     replace_existing=True：重载时同名 job 直接替换，天然覆盖旧 cron。
+    tasks：#286 重载隔离路径传入已逐文件校验的任务清单；None = 现读
+    （启动路径 fail-fast，坏文件照旧抛 ScheduleConfigError）。
     """
-    tasks = load_schedules(config.schedules_dir)
+    if tasks is None:
+        tasks = load_schedules(config.schedules_dir)
     for task in tasks:
         cron = task.get("cron", "0 8 * * *")
         scheduler.add_job(
@@ -1502,23 +1548,41 @@ def make_scheduler(agent, config: Config, on_done=None) -> BackgroundScheduler:
 def reload_schedules(scheduler: BackgroundScheduler, agent, config: Config, on_done=None) -> str:
     """移除全部 javis-* job，按 schedules/*.json 当前内容重新注册。
 
-    返回「已重载」文本；无任务时也返回空清单说明。
+    #286：逐文件隔离——坏任务文件（JSON 损坏 / 缺 id/task / save_path 非法 /
+    cron 无效）跳过并在返回文本告警，健康任务与 dream/meta job 照常注册。
+    此前单个坏文件使 register_jobs 抛 ScheduleConfigError，而此时全部 javis-*
+    job（含 javis-dream / javis-sched-meta）已被移除且不再注册 → 调度器静默
+    清空，一个坏文件 = 全部定时任务停摆。
+
+    返回「已重载」文本；无任务时也返回空清单说明（有坏文件时附告警段）。
     """
+    tasks, skipped = _load_schedule_files(config.schedules_dir, strict=False)
     for job in scheduler.get_jobs():
         if job.id.startswith("javis-"):
             job.remove()
-    registered = register_jobs(scheduler, agent, config, on_done=on_done)
-    at_lines = register_at_jobs(scheduler, agent, config, on_done=on_done)
+    registered = register_jobs(scheduler, agent, config, on_done=on_done, tasks=tasks)
+    at_lines = register_at_jobs(scheduler, agent, config, on_done=on_done, tasks=tasks)
     dream_line = register_dream_job(scheduler, agent, config)
     from src import sched_meta
 
     meta_line = sched_meta.register_meta_job(scheduler, config)
+    warn_lines: list[str] = []
+    if skipped:
+        warn_lines.append(f"⚠ {len(skipped)} 个任务文件加载失败被跳过（其余任务不受影响）:")
+        warn_lines += [f"  - {s}" for s in skipped]
     if not registered and not at_lines:
-        return f"已重载：schedules/ 下无 enabled 定时任务。 {dream_line} {meta_line}。"
+        if skipped:
+            base = (
+                f"已重载：无可用定时任务（{len(skipped)} 个任务文件加载失败被跳过，"
+                f"详见下方告警）。 {dream_line} {meta_line}。"
+            )
+        else:
+            base = f"已重载：schedules/ 下无 enabled 定时任务。 {dream_line} {meta_line}。"
+        return "\n".join([base, *warn_lines])
     lines = [f"已重载 {len(registered)} 个定时任务:"] + [f"  - {r}" for r in registered]
     if at_lines:
         lines.append(f"已重载 {len(at_lines)} 个一次性 (at) 任务:")
         lines += [f"  - {a}" for a in at_lines]
     lines.append(f"  - {dream_line}")
     lines.append(f"  - {meta_line}")
-    return "\n".join(lines)
+    return "\n".join([*lines, *warn_lines])
