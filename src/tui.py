@@ -31,13 +31,14 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
-from src import commands, goals, ime_shim, shell_backend, tui_format
+from src import commands, goals, ime_shim, shell_backend, slash_policy, tui_format
 from src.clipboard_image import (
     build_multimodal_content,
     image_fallback_text,
     looks_like_image_path,
     try_copy_clipboard_image,
 )
+from src.esc_phase import EscPhaseMachine
 from src.jump_in_queue import JumpInRegistry
 from src.skill_discovery import discover_skill_catalog
 from src.tui_completion import (
@@ -1473,10 +1474,9 @@ class JarvisApp(App):
         self._spinner_frame = 0
         self._image_seq = 0  # #03: 剪贴板图片附件序号（[Image #N]）
         self._image_attachments: dict[int, str] = {}  # #03: 占位符号 → 临时图片文件
-        self._esc_primed_at = 0.0  # 空闲双 Esc 撤回窗口计时（monotonic；工单 07）
-        # tui-ux15: Esc 三段（prime 取消 → 取消 → 撤回）与 Ctrl+C 二次确认计时
-        self._esc_phase = "none"  # "none" / "cancel"（worker 活跃时 Esc#1 的 prime 取消阶段）
-        self._esc_phase_at = 0.0
+        # tui-ux15: Esc 三段（prime 取消 → 取消 → 撤回）与 Ctrl+C 二次确认计时；
+        # #301：Esc 三段机制收敛共享内核 src/esc_phase.py——前端只做 action → 副作用映射
+        self._esc_machine = EscPhaseMachine(ESC_UNDO_WINDOW)
         self._quit_primed_at = 0.0
         self._ime_drift_notified = False  # tui-ux13 L1: IME 漂移一次性 notify 标记
         self._turn_gate_threads: set[str] = set()  # tui-ux7 #02: 回合门（执行/收尾中的 thread 集合）
@@ -1844,9 +1844,10 @@ class JarvisApp(App):
         会话已切走（tid != 当前）→ 旧会话排队消息作废 + 提示；否则弹出 tid 队首重入
         _handle_user_message（重入时门已空 → 获取门并启动下一轮，FIFO 保守）。
         """
-        # tui-ux15: 门释放——只清 Esc 三段阶段位，保留取消体中设的撤回 prime（_esc_primed_at），
-        # 使「门占用期保留 prime、门开后单 Esc 即撤回」成立。
-        self._esc_phase = "none"
+        # tui-ux15: 门释放——只清 Esc 取消 prime（CANCEL_PRIMED），撤回 prime
+        # （UNDO_PRIMED）保留不动，使「门占用期保留 prime、门开后单 Esc 即撤回」成立。
+        if self._esc_machine.phase == EscPhaseMachine.CANCEL_PRIMED:
+            self._esc_machine.reset()
         self._turn_gate_threads.discard(tid)
         if tid in self._bg_turns:
             # tui-ux14 #03: YOLO 会话切走但回合仍在后台跑——队列属于该会话，静默保留
@@ -2045,12 +2046,11 @@ class JarvisApp(App):
             return
         vpmapping = commands.virtual_path_mappings(self.config)
         # tui-ux7 #02: 回合串行化门——收尾期新消息排队而非并发启动（不清输入、不写日志，不重复）。
-        # 入门类型 = 普通消息（含虚拟路径引用）+ /replay + /use + /undo + /compact + /dream；
-        # 读类 slash（/exit、/help、/copy、其他命令）不入门。
+        # 入门类型 = 普通消息（含虚拟路径引用）+ slash_policy 表 tui=="gate" 的命令
+        # （#301：原内联六命令集合删除，路由口径单源化）；其余 slash 立即分发。
         is_slash_cmd = text.startswith("/") and not commands.is_virtual_path_reference(text, vpmapping)
-        turn_message = (
-            (not is_slash_cmd)
-            or text.split()[0] in ("/replay", "/undo", "/use", "/compact", "/dream", "/model")
+        turn_message = (not is_slash_cmd) or (
+            slash_policy.classify(text.split()[0]).tui == slash_policy.TUI_GATE
         )
         if turn_message and tid in self._turn_gate_threads:
             n = self._queue.push(tid, text)
@@ -2436,9 +2436,7 @@ class JarvisApp(App):
     def _adopt_thread(self, thread_id: str, message: str, *, clear: bool = False) -> None:
         """接管新会话：换 id → 副标题 → 侧边栏 → 写入消息。clear=True 时先清空显示栏。"""
         # tui-ux15: 会话切换清零 Esc 三段 / Ctrl+C 二次确认计时
-        self._esc_phase = "none"
-        self._esc_phase_at = 0.0
-        self._esc_primed_at = 0.0
+        self._esc_machine.reset()
         self._quit_primed_at = 0.0
         self.thread_id = thread_id
         self._update_sub_title()
@@ -2840,22 +2838,27 @@ class JarvisApp(App):
 
         tui-ux17: 焦点在日志区（读历史）时，首个 Esc 只退出阅读态——焦点回
         #input，不进入三段流程（防止误触发取消/撤回）。
+
+        #301: 三段相位机制收敛共享内核 src/esc_phase.py——本方法只做
+        「action → 副作用」映射与前端前置层（阅读态退出）；draining 恒 False
+        （取消体已 pop worker，天然落入空闲段，与旧内联实现一致）。
         """
         log = self.query_one("#messages", CopyableRichLog)
         if self.focused is log:
             self.query_one("#input", JarvisTextArea).focus()
             return
         worker = self._turn_workers.get(self.thread_id)
-        if worker is not None and not worker.is_finished:
-            now = monotonic()
-            if self._esc_phase != "cancel" or now - self._esc_phase_at > ESC_UNDO_WINDOW:
-                # Esc#1：prime 取消——只提醒，不取消
-                self._esc_phase, self._esc_phase_at = "cancel", now
-                self.notify(
-                    f"再按一次 Esc（{ESC_UNDO_WINDOW:g}s 内）取消本轮",
-                    timeout=ESC_UNDO_WINDOW,
-                )
-                return
+        running = worker is not None and not worker.is_finished
+        now = monotonic()
+        action = self._esc_machine.press(now, running=running)
+        if action == "prime_cancel":
+            # Esc#1：prime 取消——只提醒，不取消
+            self.notify(
+                f"再按一次 Esc（{ESC_UNDO_WINDOW:g}s 内）取消本轮",
+                timeout=ESC_UNDO_WINDOW,
+            )
+            return
+        if action == "cancel":
             # Esc#2：既有取消体（drain 语义不变）
             log = self.query_one("#messages", CopyableRichLog)
             self._hide_ai_stream()
@@ -2869,26 +2872,22 @@ class JarvisApp(App):
             shell_backend.kill_active(owner=self.thread_id)
             worker.cancel()
             self._turn_workers.pop(self.thread_id, None)
-            # 取消完成 → 进入撤回 prime（收尾结束门释放后单 Esc 即撤回）
-            self._esc_phase, self._esc_phase_at = "none", 0.0
-            self._esc_primed_at = monotonic()
             self.notify(
                 f"已取消；再按一次 Esc（{ESC_UNDO_WINDOW:g}s 内）可撤回上一轮",
                 timeout=ESC_UNDO_WINDOW,
             )
             return
-        # 空闲：双 Esc（ESC_UNDO_WINDOW 内）撤回上一轮；单 Esc 不退出应用。
-        now = monotonic()
-        if self._esc_primed_at and now - self._esc_primed_at <= ESC_UNDO_WINDOW:
-            self._esc_primed_at = 0.0
-            if not self._trigger_implicit_undo():
-                self._esc_primed_at = now  # 门占用保留 prime，门释放后单 Esc 即撤回
-        else:
-            self._esc_primed_at = now
+        if action == "prime_undo":
+            # 空闲 Esc#1（或过期重按）：prime 撤回——只提醒
             self.notify(
                 f"再按一次 Esc（{ESC_UNDO_WINDOW:g}s 内）可撤回上一轮",
                 timeout=ESC_UNDO_WINDOW,
             )
+            return
+        # undo：撤回上一轮；门占用被拒时回填撤回 prime（施工图：重 arm 撤回相位，
+        # 门释放后单 Esc 即撤回）
+        if not self._trigger_implicit_undo():
+            self._esc_machine.arm(EscPhaseMachine.UNDO_PRIMED, now)
 
     def action_prime_quit(self) -> None:
         """tui-ux15 Ctrl+C 二次确认：窗口内第一次只提醒，第二次才退出（exit 与 Ctrl+Q 同一收尾路径）。"""

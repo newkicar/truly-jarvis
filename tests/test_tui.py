@@ -10,6 +10,7 @@ import pytest
 from textual.widgets import Button, Label, Static
 
 from src import commands
+from src.esc_phase import EscPhaseMachine
 from src.tui import (
     EditParamsModal,
     JarvisApp,
@@ -825,7 +826,7 @@ async def test_esc_outside_window_only_notifies_no_exit():
     agent = _UndoAgentTui()
     app = JarvisApp(None, agent, {"default": "ask", "tools": {}})
     async with app.run_test() as pilot:
-        app._esc_primed_at = time.monotonic() - 2.0  # 窗口已过期
+        app._esc_machine.arm(EscPhaseMachine.UNDO_PRIMED, time.monotonic() - 2.0)  # 窗口已过期
         app.action_cancel()
         await pilot.pause()
         assert not agent.updates  # 仅 notify，不撤回
