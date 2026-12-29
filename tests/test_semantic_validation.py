@@ -8,6 +8,9 @@
   WCAG 对比度矩阵（§7，纯 stdlib 计算）、7 主题 GUI 工具行重着色、
   TUI 四态降级自足（§4.1-4/§6）、D1 ANSI 取证、§4.1-1 样式语法护栏。
 
+#333 修订：#322 的 3 处对比度修复偏离（dracula.tool/gruvbox.agent/nord.path）已同步进
+semantic_roles.json（实现即真相），TOKEN_DEVIATIONS 登记簿清空、契约回归逐字一致零偏离。
+
 纪律：offscreen Qt；.scratch/ 自建目录（禁 tmp_path/tempfile，WinError 5 中毒史）。
 """
 import io
@@ -40,32 +43,14 @@ TEXT_REDLINE = 4.5      # §7：状态语义色作文字 ≥4.5:1
 COMPONENT_REDLINE = 3.0  # §7：符号/徽标/次级元数据 ≥3:1
 
 # ---------------------------------------------------------------------------
-# #322 对比度修订偏离登记：semantic_roles.json 是 #321 契约快照（值不改），
-# theme.py 按 §7 实测调整。逐项理由全文见
-# docs/specs/2026-12-29-semantic-visual-validation.md。
+# #333 偏离登记簿闭环：#322 的 3 处对比度修订（dracula.tool / gruvbox.agent /
+# nord.path）已同步进 semantic_roles.json（契约「实现即真相」），登记簿清空。
+# 名字保留仅为兼容 test_gui_semantic_tokens.py 的导入（空簿下其 verbatim 契约
+# 自动回归全等断言）。新偏离一律直接改 JSON 值 + changelog 注记，不再走登记簿
+# 豁免（见 test_deviation_registry_is_closed 护栏）。
 # key = (theme, token) → (json 值, 实现值, 理由)
 # ---------------------------------------------------------------------------
-TOKEN_DEVIATIONS = {
-    ("dracula", "tool"): (
-        "#6272a4",
-        "#f1fa8c",
-        "主选对 ground 仅 3.03:1（<4.5 文字红线）且与 faint 同值（身份冲突）；"
-        "取规范备选 #f1fa8c（dracula 官方 yellow）：ground 12.74 / raised 8.19，"
-        "与 warning #ffb86c Δhue 33.9°、ΔLum 0.323 可区分",
-    ),
-    ("gruvbox", "agent"): (
-        "#458588",
-        "#7fb4b7",
-        "原值对 ground 3.88:1（<4.5）；同色相提亮（Δhue 0.5°）至 7.12:1，"
-        "D3 bright_* 代偿先例；与 user 的邻近（mutual 1.17）属压缩主题既定妥协"
-        "（身份靠结构：▌JARVIS vs ▌你）",
-    ),
-    ("nord", "path"): (
-        "#b48ead",
-        "#c19cb9",
-        "原值对 ground 4.41:1 擦边；同色相提亮（Δhue 1.9°）至 5.19:1",
-    ),
-}
+TOKEN_DEVIATIONS: dict = {}
 
 # 状态色对比度例外登记：(theme, token) → 放宽后的红线（附理由）。
 # 未登记者一律按 TEXT_REDLINE 断言。
@@ -204,33 +189,28 @@ def test_roles_tui_style_only_411_components():
         Style.parse(style)  # rich 实测（不可解析即抛）
 
 
-def test_new_tokens_match_json_except_registered_deviations():
-    """4 新 token × 7 主题与 semantic_roles.json 逐字一致，偏离仅限 TOKEN_DEVIATIONS
-    登记项（#321 契约快照不改值；theme.py 调整须登记理由）。"""
+def test_new_tokens_match_json_verbatim():
+    """4 新 token × 7 主题与 semantic_roles.json 逐字一致（#333 闭环后契约 =
+    零偏离：JSON 已同步 #322 对比度修订值，实现即真相；偏离豁免登记簿已清空，
+    新偏离须直接改 JSON 值 + changelog 注记）。"""
     data = _roles_data()
     mismatches = []
     for tok in data["gui_tokens_new"]:
         for t in ALL_THEMES:
             json_v = data["gui_token_values"][tok][t].lower()
             impl_v = theme.TOKENS[t][tok].lower()
-            dev = TOKEN_DEVIATIONS.get((t, tok))
-            if dev is None:
-                if json_v != impl_v:
-                    mismatches.append(f"{t}.{tok}: json={json_v} impl={impl_v}（未登记）")
-            elif not (json_v == dev[0].lower() and impl_v == dev[1].lower()):
-                mismatches.append(f"{t}.{tok}: json={json_v} impl={impl_v} 登记={dev[:2]}")
-    assert not mismatches, "JSON-vs-实现偏离未登记/登记过期:\n" + "\n".join(mismatches)
+            if json_v != impl_v:
+                mismatches.append(f"{t}.{tok}: json={json_v} impl={impl_v}")
+    assert not mismatches, "JSON-vs-实现偏离（#333 后契约零偏离，请同步 JSON 值）:\n" + "\n".join(mismatches)
 
 
-def test_registered_deviations_are_real_and_reasoned():
-    """反向护栏：登记每条必须真实存在（json=旧值、实现=新值）且附理由——
-    防登记簿 stale / 空洞条目。"""
-    data = _roles_data()
-    for (t, tok), (old, new, reason) in TOKEN_DEVIATIONS.items():
-        assert tok in data["gui_token_values"], f"登记项 {t}.{tok} 不在契约 4 token 内"
-        assert data["gui_token_values"][tok][t].lower() == old.lower(), f"{t}.{tok} json 旧值不符"
-        assert theme.TOKENS[t][tok].lower() == new.lower(), f"{t}.{tok} 实现新值不符"
-        assert reason.strip(), f"{t}.{tok} 登记缺理由"
+def test_deviation_registry_is_closed():
+    """#333 闭环护栏：TOKEN_DEVIATIONS 登记簿必须保持为空——偏离豁免通道已关闭，
+    JSON 与实现的任何不一致都应在 JSON 侧修订（实现即真相），不得重新登记豁免。"""
+    assert TOKEN_DEVIATIONS == {}, (
+        f"偏离登记簿应为空（#333 闭环），发现登记项: {sorted(TOKEN_DEVIATIONS)}；"
+        "请同步 semantic_roles.json 值并补 changelog，而非登记豁免"
+    )
 
 
 # ---------------------------------------------------------------------------

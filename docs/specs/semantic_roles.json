@@ -2,6 +2,11 @@
   "version": 1,
   "spec": "docs/specs/2026-12-29-semantic-visual-system.md",
   "stability": "只增键不改键、不改 role id；#322 断言：roles[*].gui_tokens 必须存在于全部 themes 的 TOKENS；gui_token_values 覆盖全部 themes；tui_style 非空且仅含标准命名色/属性（见 spec §4.1）",
+  "changelog": [
+    "#321 初版：§5.2 建议值快照（#320 按值取用）",
+    "#322 对比度修订 5 值仅改 theme.py 实现（其中 3 值在 gui_token_values 契约面内，暂以 tests/test_semantic_validation.py::TOKEN_DEVIATIONS 登记簿豁免，理由见验证报告 §3/§4）",
+    "#333 同步 3 值入契约（实现即真相）：dracula.tool #6272a4→#f1fa8c、gruvbox.agent #458588→#7fb4b7、nord.path #b48ead→#c19cb9；TOKEN_DEVIATIONS 登记簿清空，契约断言回归 roles[*] 逐字一致零偏离"
+  ],
   "themes": ["dark", "light", "tokyo-night", "nord", "gruvbox", "dracula", "catppuccin"],
   "gui_tokens_new": ["agent", "user", "tool", "path"],
   "gui_token_values": {
@@ -10,7 +15,7 @@
       "light": "#2f6f9f",
       "tokyo-night": "#7aa2f7",
       "nord": "#81a1c1",
-      "gruvbox": "#458588",
+      "gruvbox": "#7fb4b7",
       "dracula": "#bd93f9",
       "catppuccin": "#89b4fa"
     },
@@ -29,14 +34,14 @@
       "tokyo-night": "#73daca",
       "nord": "#8fbcbb",
       "gruvbox": "#8ec07c",
-      "dracula": "#6272a4",
+      "dracula": "#f1fa8c",
       "catppuccin": "#94e2d5"
     },
     "path": {
       "dark": "#a78bfa",
       "light": "#6f42c1",
       "tokyo-night": "#bb9af7",
-      "nord": "#b48ead",
+      "nord": "#c19cb9",
       "gruvbox": "#d3869b",
       "dracula": "#ff79c6",
       "catppuccin": "#cba6f7"

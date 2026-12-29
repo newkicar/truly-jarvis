@@ -1,7 +1,7 @@
 # 语义视觉跨主题验证报告（#322）
 
 日期：2026-12-29 ｜ 规范：`docs/specs/2026-12-29-semantic-visual-system.md`（#321）
-契约：`docs/specs/semantic_roles.json`（#321 快照，**值不改**）｜ 断言：`tests/test_semantic_validation.py`（173 测）
+契约：`docs/specs/semantic_roles.json`（#321 快照，当时**值不改**；#333 起契约面 3 值已同步实现，见 §4）｜ 断言：`tests/test_semantic_validation.py`（173 测）
 截图（不入库）：`.scratch/issue-322-shots/semantic-states-{dark,light,dracula}.png`
 
 ## 1. 状态清单 × 验证方法
@@ -43,7 +43,7 @@ light 主题 4 新 token 深档全部 ≥5.03（§7 深档规律成立）。
 
 ## 3. 裁决记录
 
-- **(a) dracula tool = 备选 `#f1fa8c`**（theme.py 已改，JSON 不改）。主选 `#6272a4` 对 ground
+- **(a) dracula tool = 备选 `#f1fa8c`**（theme.py 已改；JSON 当时不改，**#333 已同步**，见 §4）。主选 `#6272a4` 对 ground
   仅 3.03:1（<4.5 文字红线）**且与 faint 同值**（身份冲突，互比 4.21:1）；备选对全表面通过
   （ground 12.74 / raised 8.19），与 warning `#ffb86c` Δhue 33.9°、ΔLum 0.323、互比 1.52 可区分；
   与 text 互比 1.05 但饱和度 0.44 vs 0.02（色相区分非亮度区分；工具名为短标签）。同值冲突消除。
@@ -66,12 +66,19 @@ light 主题 4 新 token 深档全部 ≥5.03（§7 深档规律成立）。
   **tokyo-night faint → `#636c94`**（2.76→3.34，同色相提亮）；**gruvbox agent → `#7fb4b7`**、
   **nord path → `#c19cb9`**（同色相提亮，Δhue 0.5°/1.9°）。
 
-## 4. JSON-vs-实现偏离登记（semantic_roles.json 不改值）
+## 4. JSON-vs-实现偏离登记（**已修订闭环，#333**）
 
-登记簿唯一出处 = `tests/test_semantic_validation.py::TOKEN_DEVIATIONS`（双向核验：未登记偏离即红、
+历史记录（#322 当时）：登记簿唯一出处 = `tests/test_semantic_validation.py::TOKEN_DEVIATIONS`（双向核验：未登记偏离即红、
 登记 stale 即红）；`test_gui_semantic_tokens.py::test_new_tokens_match_spec_values_verbatim` 同受该簿约束。
 共 3 项：dracula.tool、gruvbox.agent、nord.path（理由见 §3(a)/(b) 与登记簿字符串）。
 faint/negative 修订（§3(f)）不在 `gui_token_values` 4 token 内，不构成 JSON 偏离。
+
+**#333 闭环**（契约「实现即真相」）：上述 3 值已直接同步进 `semantic_roles.json` `gui_token_values`——
+dracula.tool `#6272a4`→`#f1fa8c`、gruvbox.agent `#458588`→`#7fb4b7`、nord.path `#b48ead`→`#c19cb9`
+（JSON changelog 键有注记）；规范 §5.2 表同步。`TOKEN_DEVIATIONS` 登记簿**清空**（名字保留，
+供 `test_gui_semantic_tokens.py` 兼容导入；空簿下其 verbatim 契约自动回归全等断言），
+契约断言回归 roles[*] 逐字一致零偏离。JSON ↔ theme.py 7 主题双向核对零偏离（证据见
+`.scratch/evidence-issue-333/`，不入库）。
 
 ## 5. 回归与测试
 
