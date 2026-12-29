@@ -8,7 +8,7 @@
 - goal_id 乐观版本：每次 set 新建记录 id+1；写操作可携带 expected_goal_id
   （= 调用方所知"磁盘上现存记录的 goal_id"，认为无记录时传 0），不匹配 →
   StaleGoalVersion 显式失败（不静默覆盖）。
-- should_continue / continuation_decision 为纯函数；turn 鸭子类型
+- continuation_decision 为纯函数（续跑判定唯一事实源，#302 收口）；turn 鸭子类型
   （.outcome/.tool_calls_count/.last_usage），与 streaming.TurnOutcome 结构兼容但本模块
   不 import streaming。ctx 约定：{"thread_id": str, "plan_mode": bool,
   "pending_interrupt": bool, "empty_turn_count": int}，缺键视为 False/空。
@@ -764,48 +764,8 @@ def goal_max_turns_label(max_turns: int) -> str:
     return "∞" if int(max_turns) == 0 else str(max_turns)
 
 
-def should_continue(goal: Goal | None, turn, ctx: dict | None = None) -> bool:  # noqa: C901
-    """该回合结束后是否自动续跑（全满足才续）：
-
-    goal 非 None 且 status==active 且 turns_used<max_turns（max_turns=0 不限恒过）且
-    tokens_used<token_budget（token_budget=0/None 不限恒过，#24）且
-    不断链：outcome=cancel 断链；outcome=abandon 仅 termination_source≠step-cap（#47 源 B 待审批/旧式轮）时断链，
-    步数封顶落到后续各门 且 空回合容忍未满（3 连空回合才断链，#25）且
-    非 Plan 模式 且 无悬挂 HITL interrupt 且 非 sched-* 线程。
-    turn 鸭子类型（.outcome/.tool_calls_count）；ctx 约定见模块 docstring。
-    """
-    if goal is None:
-        return False
-    if goal.status != GOAL_ACTIVE:
-        return False
-    if goal_turns_exhausted(goal):
-        return False
-    if goal_tokens_exhausted(goal):
-        return False
-    src = getattr(turn, "termination_source", None)
-    if getattr(turn, "outcome", None) == "cancel":
-        return False
-    if getattr(turn, "outcome", None) == "abandon":
-        # #47: 仅源 A（step-cap）落到后续各门；源 B（interrupt-pending）/ 旧式轮不断链
-        if src != "step-cap":
-            return False
-    ctx = ctx or {}
-    if ctx.get("plan_mode"):
-        return False
-    if ctx.get("pending_interrupt"):
-        return False
-    if str(ctx.get("thread_id", "")).startswith("sched-"):
-        return False
-    if (
-        (getattr(turn, "tool_calls_count", 0) or 0) <= 0
-        and ctx.get("empty_turn_count", 0) >= EMPTY_TURN_TOLERANCE
-    ):
-        return False
-    return True
-
-
 def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> ContinuationDecision:  # noqa: C901
-    """should_continue 的富版本：给出 kind + prompt + new_turns_used。"""
+    """续跑判定唯一事实源（#302 D2 收口）：给出 kind + prompt + new_turns_used。"""
     ctx = ctx or {}
     tools = (getattr(turn, "tool_calls_count", 0) or 0)
     if goal is None:
@@ -924,26 +884,48 @@ class AfterTurnResult:
     paused: bool = False
 
 
+def _budget_mark_text(user_input) -> str:
+    """#302 D2 漂移 c：user_input 归一为纯文本再判预算标记前缀。
+
+    提取规则：str 直取（现行路径零变化）；list 元素为 str 直取、dict 取
+    "text" 键（仅当值为 str）、其余忽略，按序拼接；其他类型 → ""（永不命中）。
+    list 路径从「静默跳过」变「显式判定」。
+    """
+    if isinstance(user_input, str):
+        return user_input
+    if isinstance(user_input, list):
+        parts = []
+        for item in user_input:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
 def after_turn(  # noqa: C901
     thread_id: str,
     turn,
     user_input,
     *,
     plan_mode: bool = False,
-    pending_interrupt: bool = False,
     active: bool = True,
 ) -> AfterTurnResult:
     """回合结束后的目标收口序列（CLI/TUI/GUI 单一收口点，纯逻辑不 import 任何前端）。
 
     序列（与各前端收口前手写实现的既有行为等价）：
     1. goal_status → continuation_decision（ctx 由本函数内部构造：
-       thread_id / plan_mode / pending_interrupt / empty_turn_count（#25 内存计数），前端不再手拼 ctx）
+       thread_id / plan_mode / pending_interrupt（#302 D2：由
+       turn.termination_source=="interrupt-pending" 内核推导，前端不再传参）/
+       empty_turn_count（#25 内存计数），前端不再手拼 ctx）
     2. kind ∈ {continuation, budget} 且 active=True → goal_note_turn 记账
        （GoalError 吞没：存储异常时仍出 prompt，续跑链不断）
     2b. #47: 空回合计数口径——cancel / 源 B 待审批 / 旧式 abandon 轮不动计数；
        源 A 步数封顶（outcome=abandon × termination_source=step-cap）做了实际工作，走
        note_turn_activity 可清零/累计
-    3. user_input 以 [目标预算耗尽] 开头 → goal_mark_budget_exhausted 后置终态
+    3. user_input（#302 D2 list 归一，见 _budget_mark_text）以 [目标预算耗尽] 开头 →
+       goal_mark_budget_exhausted 后置终态
        （独立于 kind 门与 active 门；GoalError 吞没——NoGoalError/TerminalGoalError
        同为 GoalError 子类）
     4. #47: 断链留痕分流——kind=none 且 no_stop_mark=True（源 B 待审批）→
@@ -970,6 +952,9 @@ def after_turn(  # noqa: C901
         empty_count = note_turn_activity(
             thread_id, goal.goal_id, (getattr(turn, "tool_calls_count", 0) or 0) > 0
         )
+    # #302 D2 漂移 a：pending_interrupt 内核推导（与原 TUI 传参推导式逐字同源；
+    # GUI/CLI 零传参即修复，abort 分支在 continuation_decision 内仍先于本 ctx 门）
+    pending_interrupt = getattr(turn, "termination_source", None) == "interrupt-pending"
     decision = continuation_decision(
         goal,
         turn,
@@ -988,7 +973,7 @@ def after_turn(  # noqa: C901
             pass
         prompt = decision.prompt
     budget_marked = False
-    if isinstance(user_input, str) and user_input.startswith("[目标预算耗尽 "):
+    if _budget_mark_text(user_input).startswith("[目标预算耗尽 "):
         try:
             goal_mark_budget_exhausted(thread_id=thread_id)
             budget_marked = True

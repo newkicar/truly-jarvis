@@ -1,7 +1,7 @@
 """goal 核心存储/状态机测试（src.goals）。
 
 Seam: goals.py 公开 API（goal_set/pause/resume/clear/status/complete/mark_budget
-/note_turn + should_continue/continuation_decision + 双 prompt + after_turn/AfterTurnResult 收口 + goals.json 存储）
+/note_turn + continuation_decision + 双 prompt + after_turn/AfterTurnResult 收口 + goals.json 存储）
 与 src.config 的 goals.max_turns 解析。全部用例显式传 path 或 monkeypatch，
 绝不碰真实 ~/.jarvis；目录自建 .scratch/goal-test-tmp（禁 tmp_path/tempfile）。
 """
@@ -32,7 +32,7 @@ def _tmp_dir(name="goals"):
 
 
 class _Turn:
-    """should_continue 的鸭子类型 turn（.outcome/.tool_calls_count/.last_usage/.termination_source #47）。"""
+    """continuation_decision/after_turn 的鸭子类型 turn（.outcome/.tool_calls_count/.last_usage/.termination_source #47）。"""
 
     def __init__(self, outcome="ok", tool_calls_count=1, last_usage=None, termination_source=None):
         self.outcome = outcome
@@ -344,43 +344,11 @@ def test_goal_set_max_turns_clamp_and_fallback(goal_dir):
     assert g.goal_set(path=goal_dir, thread_id="m5", objective="o", max_turns=-5).max_turns == 0
 
 
-# ---------------------------------------------------------------- should_continue 全真值表
+# ---------------------------------------------------------------- goal 状态辅助与 turns 耗尽真值表
 
 
 def _goal(status=g.GOAL_ACTIVE, turns=1, max_turns=5):
     return g.Goal("t1", 1, "o", status, turns, max_turns)
-
-
-def test_should_continue_all_true():
-    assert g.should_continue(_goal(), _Turn("ok", 3), CTX) is True
-
-
-def test_should_continue_replay_outcome_still_continues():
-    """replay 快路径不算断链，照常续。"""
-    assert g.should_continue(_goal(), _Turn("replay", 1), CTX) is True
-
-
-def test_should_continue_unlimited_budget():
-    """#23: max_turns=0 不限档，turns_used 再大也恒续。"""
-    assert g.should_continue(_goal(turns=99, max_turns=0), _Turn("ok", 3), CTX) is True
-
-
-@pytest.mark.parametrize("case", [
-    ("none-goal", lambda turn, ctx: g.should_continue(None, turn, ctx), "无 goal"),
-    ("paused", lambda turn, ctx: g.should_continue(_goal(status=g.GOAL_PAUSED), turn, ctx), "非 active"),
-    ("complete", lambda turn, ctx: g.should_continue(_goal(status=g.GOAL_COMPLETE), turn, ctx), "终态"),
-    ("budget-limited", lambda turn, ctx: g.should_continue(_goal(status=g.GOAL_BUDGET_LIMITED), turn, ctx), "终态"),
-    ("turns-exhausted", lambda turn, ctx: g.should_continue(_goal(turns=5, max_turns=5), turn, ctx), "预算耗尽"),
-    ("cancel", lambda turn, ctx: g.should_continue(_goal(), _Turn("cancel", 1), ctx), "cancel 断链"),
-    ("abandon", lambda turn, ctx: g.should_continue(_goal(), _Turn("abandon", 1), ctx), "abandon 断链"),
-    ("empty-turns-3", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 0), {**CTX, "empty_turn_count": 3}), "3 连空回合"),
-    ("plan-mode", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "plan_mode": True}), "Plan 模式"),
-    ("pending-interrupt", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "pending_interrupt": True}), "悬挂 interrupt"),
-    ("sched-thread", lambda turn, ctx: g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "thread_id": "sched-123"}), "定时线程"),
-])
-def test_should_continue_false_table(case):
-    name, fn, _why = case
-    assert fn(_Turn("ok", 1), CTX) is False, name
 
 
 def test_goal_turns_exhausted_table():
@@ -393,15 +361,6 @@ def test_goal_turns_exhausted_table():
 
 
 # ---------------------------------------------------------------- #25 空回合容忍
-
-
-def test_should_continue_empty_turn_tolerance():
-    """#25: 零工具调用 × 空回合计数真值表——3 连才断链。"""
-    for count in (0, 1, 2):
-        assert g.should_continue(_goal(), _Turn("ok", 0), {**CTX, "empty_turn_count": count}) is True, count
-    for count in (3, 4):
-        assert g.should_continue(_goal(), _Turn("ok", 0), {**CTX, "empty_turn_count": count}) is False, count
-    assert g.should_continue(_goal(), _Turn("ok", 1), {**CTX, "empty_turn_count": 3}) is True
 
 
 def test_empty_turn_counter_funcs():
@@ -686,12 +645,29 @@ def test_after_turn_plan_mode_none(goal_dir, _home):
 
 
 def test_after_turn_pending_interrupt_none(goal_dir, _home):
-    """HITL 悬挂中断 -> none，不记账。"""
+    """HITL 悬挂中断 -> none，不记账（#302 D2：终止源推导，不再传参）。"""
     g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
-    r = g.after_turn("t1", _Turn(), "干活", pending_interrupt=True)
+    r = g.after_turn("t1", _Turn(termination_source="interrupt-pending"), "干活")
     assert r.kind == "none"
     assert r.prompt is None
     assert g.goal_status(path=goal_dir, thread_id="t1").turns_used == 0
+
+
+def test_after_turn_derives_pending_interrupt_from_turn(goal_dir, _home, monkeypatch):
+    """#302 D2 漂移 a（GUI 零改动修复钉死）：after_turn 无 pending_interrupt 形参——
+    ctx 字段由内核从 turn.termination_source=="interrupt-pending" 推导
+    （与原 TUI 传参推导式逐字同源）；None → False。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    captured: list = []
+
+    def _capture(goal, turn, ctx):
+        captured.append(dict(ctx))
+        return g.ContinuationDecision("none")
+
+    monkeypatch.setattr(g, "continuation_decision", _capture)
+    g.after_turn("t1", _Turn(termination_source="interrupt-pending"), "干活")
+    g.after_turn("t1", _Turn(), "干活")
+    assert [c["pending_interrupt"] for c in captured] == [True, False]
 
 
 def test_after_turn_inactive_suppresses_but_budget_ungated(goal_dir, _home):
@@ -709,12 +685,36 @@ def test_after_turn_inactive_suppresses_but_budget_ungated(goal_dir, _home):
 
 
 def test_after_turn_non_str_user_input_skips_budget_marker(goal_dir, _home):
-    """user_input 非 str（list）-> 跳过预算标记判定，正常续跑。"""
+    """user_input list 无预算标记前缀（#302 D2 归一后拼接文本无前缀）-> 不标记，正常续跑。"""
     g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
     r = g.after_turn("t1", _Turn(), ["干活", {"type": "image"}])
     assert r.kind == "continuation"
     assert r.prompt is not None
     assert r.budget_marked is False
+
+
+@pytest.mark.parametrize(
+    "user_input,marked",
+    [
+        # dict text 段（多模态 content 形态）→ 提取规则命中前缀 → 标记
+        ([{"type": "text", "text": "[目标预算耗尽 3/5] 收尾"}], True),
+        # 纯文本 list → str 元素直取 → 标记
+        (["[目标预算耗尽 3/5] 收尾"], True),
+        # 混入非文本段（无 text 键 dict / 非 str text 忽略）→ 文本段拼接仍判前缀 → 标记
+        ([{"type": "image"}, {"no_text": 1}, {"type": "text", "text": "[目标预算耗尽 3/5] 收尾"}], True),
+        # 拼接后无预算标记前缀 → 不标记（正常续跑）
+        (["普通消息", {"type": "image"}], False),
+        # 标记不在拼接文本开头 → startswith 不命中（与 str 语义一致）→ 不标记
+        (["前置文本", "[目标预算耗尽 1/1] 收尾"], False),
+    ],
+)
+def test_after_turn_list_user_input_budget_mark(goal_dir, _home, user_input, marked):
+    """#302 D2 漂移 c：list user_input 归一提取规则——str 直取 / dict 取 text 键 / 其余忽略。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    r = g.after_turn("t1", _Turn(), user_input)
+    assert r.budget_marked is marked
+    if marked:
+        assert g.goal_status(path=goal_dir, thread_id="t1").status == g.GOAL_BUDGET_LIMITED
 
 
 def test_after_turn_note_error_swallowed_prompt_kept(goal_dir, _home, monkeypatch):
@@ -819,14 +819,6 @@ def test_goal_tokens_exhausted_table(budget, used, expected):
 
 def test_goal_tokens_exhausted_none_goal():
     assert g.goal_tokens_exhausted(None) is False
-
-
-def test_should_continue_tokens_exhausted():
-    """#24: token 耗尽 should_continue=False；未耗尽（99<100）仍 True。"""
-    exhausted = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, token_budget=100, tokens_used=100)
-    assert g.should_continue(exhausted, _Turn(), CTX) is False
-    alive = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, token_budget=100, tokens_used=99)
-    assert g.should_continue(alive, _Turn(), CTX) is True
 
 
 def test_continuation_decision_tokens_budget():
@@ -1098,7 +1090,7 @@ def test_after_turn_trigger_isolation_and_blocked_flag(goal_dir, _home):
     assert r.kind == "none" and r.blocked is False
     st = g.goal_status(path=goal_dir, thread_id="t1")
     assert st.status == g.GOAL_ACTIVE and st.last_stop_reason == "Plan 模式不续跑"
-    r = g.after_turn("t1", _Turn(tool_calls_count=1), "", pending_interrupt=True)
+    r = g.after_turn("t1", _Turn(tool_calls_count=1, termination_source="interrupt-pending"), "")
     assert r.kind == "none" and r.blocked is False
     st = g.goal_status(path=goal_dir, thread_id="t1")
     assert st.status == g.GOAL_ACTIVE and st.last_stop_reason == "存在悬挂 HITL interrupt"
@@ -1162,25 +1154,6 @@ def test_continuation_decision_step_cap_budget_row():
     assert d.new_turns_used == 5
 
 
-@pytest.mark.parametrize(
-    "outcome,src,tools,ctx_overrides,expected",
-    [
-        ("abandon", "step-cap", 1, {}, True),
-        ("abandon", "step-cap", 0, {}, True),
-        ("abandon", "interrupt-pending", 1, {}, False),
-        ("abandon", None, 1, {}, False),
-        ("cancel", "user-cancel", 0, {}, False),
-        ("abandon", "step-cap", 1, {"plan_mode": True}, False),
-    ],
-)
-def test_should_continue_routing_by_termination_source(outcome, src, tools, ctx_overrides, expected):
-    """#47: should_continue 路由——仅源 A（step-cap）落各门（tools=0 且无空回合计数亦续）；源 B / 旧式 / cancel 断链。"""
-    goal = g.Goal("t47", 1, "o", g.GOAL_ACTIVE, 1, 5)
-    ctx = dict(CTX)
-    ctx.update(ctx_overrides)
-    assert g.should_continue(goal, _ts(outcome, src, tools), ctx) is expected
-
-
 def test_after_turn_step_cap_notes_and_continues(_home):
     """#47 t47a: 源 A 步数封顶轮记账（turns_used+1）+ 自动续跑，不断链不写断链痕。"""
     g.goal_set(thread_id="t47a", objective="o", max_turns=5)
@@ -1230,7 +1203,7 @@ def test_after_turn_interrupt_pending_marks_pending_approval(_home):
     """#47 t47e: 源 B 悬挂审批 → kind=none 但 goal 保持 active + pending_approval=True
     （不写 last_stop_reason 失败痕、turns_used 不涨）；该线程下条消息自动续跑时清标记。"""
     g.goal_set(thread_id="t47e", objective="o", max_turns=5)
-    r = g.after_turn("t47e", _ts("abandon", "interrupt-pending"), "干活", pending_interrupt=True)
+    r = g.after_turn("t47e", _ts("abandon", "interrupt-pending"), "干活")
     st = g.goal_status(thread_id="t47e")
     assert r.kind == "none" and r.blocked is False
     assert st.status == g.GOAL_ACTIVE

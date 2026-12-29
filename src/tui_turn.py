@@ -322,14 +322,16 @@ class TurnPresenter:
             # _release_turn_gate 经 UI 线程重投队首，零新机制）；收尾交接轮跑完才后置
             # budget_limited 终态（过早标记会让收尾轮 complete_goal 抛 TerminalGoalError）。
             if turn is not None:
+                # #302 漂移 e（记录待议）：TUI side 未实现 #119 主线归路由（GUI kick_tid
+                # 收口同款）——side 回合的 goal 记账落在 side tid 上，疑似漂移，先记录。
                 result = goals.after_turn(
                     turn_thread_id,
                     turn,
                     self.user_input,
                     plan_mode=self.start_mode == "plan",
-                    # #47: 悬挂审批轮按终止源路由（interrupt-pending → no_stop_mark 待审批标记）；
-                    # _turn_incomplete_seen 仍驱动 HITL UI notify（on_turn_incomplete），此处不再作续跑门
-                    pending_interrupt=(getattr(turn, "termination_source", None) == "interrupt-pending"),
+                    # #47/#302 D2: 悬挂审批轮按终止源路由（interrupt-pending → no_stop_mark
+                    # 待审批标记）已由 goals.after_turn 内核推导；_turn_incomplete_seen 仍
+                    # 驱动 HITL UI notify（on_turn_incomplete），此处不再作续跑门
                 )
                 if result.prompt:
                     self.app.call_from_thread(self.app._queue.push, turn_thread_id, result.prompt)

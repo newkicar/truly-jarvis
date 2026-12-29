@@ -650,6 +650,10 @@ class GuiPresenter:
             if pre_goal_status is PRE_GOAL_UNSET:
                 pre_goal_status = self._goal_status_snapshot(kick_tid)
             try:
+                # #302 漂移 d（核实结论，不沉默）：TUI 的 filter_pending_interrupts 服务其
+                # modal 世代机制（_resolved_hitl/_hitl_generation 抑制 replay 轮重问已决
+                # interrupt）；GUI 无该机制、审批卡常驻且必经显式操作裁决——replay 重问
+                # 是 fail-safe 方向（重走审批而非静默放行），确认非遗漏，不补过滤。
                 turn = streaming.run_agent_turn(
                     rt.agent,
                     tid,
