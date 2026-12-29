@@ -50,6 +50,7 @@ from src.permissions import (
     merge_permissions_deny_wins,
 )
 from src.plugins import load_plugin_wiring
+from src.proxy_reviewer import PROXY_REVIEW_FALLBACK_MODEL_KEY
 from src.rag import make_semantic_search_tool
 from src.resilience import ToolResultGuardMiddleware
 from src.skill_discovery import manual_only_skill_names
@@ -250,10 +251,24 @@ def _make_proxy_review_model(
 ) -> BaseChatModel | None:
     """#18: 裁决层模型客户端。config.proxy_review.model 空 → 复用主模型客户端
     （main_model）；非空 → _make_model(config, model_id=该值)（同端点/凭据，
-    可含 context_limit profile）。返回 None 时 #19 侧按「未配置客户端」降级。"""
+    可含 context_limit profile）。返回 None 时 #19 侧按「未配置客户端」降级。
+
+    #292: 专用模型构造失败（抛异常）→ 告警 + 回落主模型（main_model），不再让
+    装配炸穿或静默留下不可用客户端；main_model 也为 None 时仍返回 None
+    （#19 侧 fail-closed，D7 语义不变）。"""
     review_id = str((config.proxy_review or {}).get("model") or "").strip()
     if review_id:
-        return _make_model(config, model_id=review_id)
+        try:
+            return _make_model(config, model_id=review_id)
+        except Exception as exc:  # noqa: BLE001 - 构造失败回落主模型，告警可操作
+            logging.warning(
+                "专用裁决模型 %s 构造失败（%s: %s），回落主模型裁决；"
+                "请检查 jarvis.json proxy.review.model 配置",
+                review_id,
+                type(exc).__name__,
+                exc,
+            )
+            return main_model
     return main_model
 
 
@@ -433,10 +448,20 @@ def _resolve_permissions(config, model, permission_state, profile_spec):
         )
     # #18: 裁决层依赖注入共享 permission state（纯 expand；三分支含外部
     # state 都汇到此处，model 在分支前已解析，profile 分支亦正确）。
+    # #292: review_model = 专用裁决模型；未配 / 构造失败 → 已是主模型（同一对象）。
+    review_model = _make_proxy_review_model(config, main_model=model)
     inject_proxy_review_deps(
         permission_state,
         config.proxy_review,
-        _make_proxy_review_model(config, main_model=model),
+        review_model,
+    )
+    # #292: 专用裁决模型运行时不可用的回落引用 = 主模型（proxy_reviewer 在专用
+    # 模型重试全败/输出不可解析时回落主模型 + 一次性告警）；未配专用模型 /
+    # 构造失败已回落主模型 / 无主模型 → None（无回落可用，D7 fail-closed 不变）。
+    permission_state[PROXY_REVIEW_FALLBACK_MODEL_KEY] = (
+        model
+        if review_model is not None and review_model is not model
+        else None
     )
     # #52/#54: 三档判定层用户规则（jarvis.json proxy.safe_rules / danger_rules）
     # 注入共享 permission state（原样透传，None = 仅用 #53 内置两表）
