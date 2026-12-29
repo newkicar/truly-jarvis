@@ -55,7 +55,9 @@ def test_baseline_roundtrip() -> None:
 
 def test_committed_baseline_well_formed() -> None:
     keys = lint_gate.load_baseline(_REPO_ROOT / "lint-baseline" / "c901-baseline.txt")
-    assert len(keys) >= 10
+    # 下限 = 误删 tripwire，随正当还债同批下调：#303 分段重构清偿
+    # scheduler._run_task_body（C=24）后基线 10→9（lint gate diff 仍权威）
+    assert len(keys) >= 9
     # high-debt anchors (not slated for payoff this cycle; gate diff stays authoritative)
     assert "src/scheduler.py::validate_task_data" in keys
     assert "tests/test_sched_panel_editor.py::_make_editor" in keys
