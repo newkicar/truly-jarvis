@@ -2,25 +2,16 @@
 
 researcher / knowledge_keeper（SubAgent dict 形态）。
 researcher 定义见 .scratch/javis-implementation/issues/04-researcher-prompt.md Resolution。
+
+middleware 装配（ADR-0027 / #298）：顺序/成员/状态性单源于 src/middleware_stack.py
+注册表（researcher / knowledge_keeper 角色）；本模块只构造需站点接线的实例
+（keeper 的 vault_guard / inbox_snapshot）→ 组 prepared dict → 调
+build_middleware_stack。缺键或 None 值 = 该槽跳过（deny/media_guard/result_guard
+未注入即不挂）。
 """
 from src.inbox_snapshot_middleware import InboxSnapshotMiddleware
-from src.resilience import (
-    NoProgressGuardMiddleware,
-    StagnationGuardMiddleware,
-    ToolErrorBoundaryMiddleware,
-)
-from src.sanitize_history import SanitizeHistoryMiddleware
-from src.truncation_guard import TruncationGuardMiddleware
+from src.middleware_stack import build_middleware_stack
 from src.vault_guard import VaultWriteGuardMiddleware
-
-_ERROR_BOUNDARY = ToolErrorBoundaryMiddleware()
-# 400 自愈（子代理会话内多轮模型调用同样回传历史 content/tool_calls；
-# 网关脏 id/content part 在子代理内同样会 400，主代理的 sanitize 覆盖不到子代理
-# 子图——每实例独立、无状态，共享安全）。
-_SANITIZE = SanitizeHistoryMiddleware()
-
-# #193: 文件执行边界截断占位符护栏（拒绝 deepagents 压缩占位符重提交；无状态可共享）
-_TRUNCATION_GUARD = TruncationGuardMiddleware()
 
 # #287: 子代理工具白名单说明（config_agents.py 共用同一出处）。
 # 背景：deepagents（graph.py「spec.get("tools") if "tools" in spec else tools」）与
@@ -87,23 +78,22 @@ def build_researcher(search_tools=(), wiki_tools=(), rag_tool=None, deny_middlew
     media_guard: 媒体内容守卫 middleware（文本-only 模型下把 read_file 的
         base64 媒体 block 降级为占位文本，防网关 400；None 不挂）。
     result_guard: #144 工具结果尺寸护栏（L1 read_file 大二进制预拦截 + L2 结果截断；None 不挂）。
+
+    middleware 栈序由 registry "researcher" 角色单源定义（ADR-0027）：
+    boundary → result_guard → sanitize → deny → media_guard → stagnation →
+    no_progress → truncation（成员不变，位置统一取自主代理规范位）。
     """
     tools = [*search_tools, *wiki_tools]
     if rag_tool is not None:
         tools.append(rag_tool)
-    mw = [
-        _ERROR_BOUNDARY,
-        StagnationGuardMiddleware(),
-        NoProgressGuardMiddleware(),
-        _SANITIZE,
-        # #193: 截断占位符护栏放熔断器之后（列表更靠后 = 更内层 = 最终工具执行边界）
-        _TRUNCATION_GUARD,
-    ]
-    # #144: 结果护栏放错误边界内层（先于停滞/无进展指纹器）；None 不挂
-    if result_guard is not None:
-        mw.insert(1, result_guard)
-    if media_guard is not None:
-        mw = [*mw, media_guard]
+    mw = build_middleware_stack(
+        "researcher",
+        {
+            "deny": deny_middleware,
+            "media_guard": media_guard,
+            "result_guard": result_guard,
+        },
+    )
     spec: dict[str, object] = {
         "name": "researcher",
         "description": RESEARCHER_DESCRIPTION,
@@ -111,8 +101,6 @@ def build_researcher(search_tools=(), wiki_tools=(), rag_tool=None, deny_middlew
         "tools": tools,
         "middleware": mw,
     }
-    if deny_middleware is not None:
-        spec["middleware"] = [*mw, deny_middleware]
     return spec  # type: ignore[return-value]
 
 
@@ -156,23 +144,26 @@ def build_knowledge_keeper(deny_middleware=None, project_root=None, vault_path=N
     deny_middleware: 权限 deny 拦截 middleware（命中 deny 的工具不执行）。
     media_guard: 媒体内容守卫 middleware（None 不挂；见 src/media_guard.py）。
     result_guard: #144 工具结果尺寸护栏（L1 read_file 大二进制预拦截 + L2 结果截断；None 不挂）。
+
+    middleware 栈序由 registry "knowledge_keeper" 角色单源定义（ADR-0027）：
+    boundary → result_guard → sanitize → deny → vault_guard → media →
+    truncation → inbox_snapshot（成员不变；vault_guard / inbox_snapshot 为
+    站点接线实例，本函数构造注入 prepared）。
     """
-    middlewares: list = [
-        VaultWriteGuardMiddleware(actor="knowledge_keeper", vault_path=vault_path)
-    ]
-    if project_root is not None and vault_path is not None:
-        middlewares.append(InboxSnapshotMiddleware(project_root, vault_path))
-    middlewares.append(_SANITIZE)
-    # #193: 文件执行边界截断占位符护栏（最终工具执行边界，殿后）
-    middlewares.append(_TRUNCATION_GUARD)
-    if media_guard is not None:
-        middlewares.append(media_guard)
-    if deny_middleware is not None:
-        middlewares.insert(0, deny_middleware)
-    middlewares.insert(0, _ERROR_BOUNDARY)
-    # #144: 结果护栏放错误边界内层；None 不挂
-    if result_guard is not None:
-        middlewares.insert(1, result_guard)
+    middlewares = build_middleware_stack(
+        "knowledge_keeper",
+        {
+            "deny": deny_middleware,
+            "media_guard": media_guard,
+            "result_guard": result_guard,
+            "vault_guard": VaultWriteGuardMiddleware(actor="knowledge_keeper", vault_path=vault_path),
+            "inbox_snapshot": (
+                InboxSnapshotMiddleware(project_root, vault_path)
+                if project_root is not None and vault_path is not None
+                else None
+            ),
+        },
+    )
     spec: dict[str, object] = {
         "name": "knowledge_keeper",
         "description": KNOWLEDGE_KEEPER_DESCRIPTION,
