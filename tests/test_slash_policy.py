@@ -40,10 +40,19 @@ def test_deliberate_fork_rows_encoded():
         assert slash_policy.POLICY[cmd].side == slash_policy.SIDE_ALLOW, cmd
 
 
-def test_drift_rows_marked_for_300():
-    """疑似漂移行必须显式标注（统一归 #300，本票只编码不修）。"""
-    for cmd in ("/replay", "/undo", "/use", "/dream", "/model", "/approve-for-me"):
-        assert "疑似漂移" in slash_policy.POLICY[cmd].note, cmd
+def test_unified_six_gated_commands_316():
+    """#316（#300 方案 A 拍板）：六 gated 命令已统一——note 标「已统一（#300 方案 A）」
+    且解除「疑似漂移」（回合中排队、回合结束后执行）。"""
+    for cmd in ("/replay", "/undo", "/use", "/compact", "/dream", "/model"):
+        note = slash_policy.POLICY[cmd].note
+        assert "已统一（#300 方案 A）" in note, cmd
+        assert "疑似漂移" not in note, cmd
+
+
+def test_approve_for_me_stays_flagged_drift():
+    """/approve-for-me 不在 #300 决策范围（决策摘要第 5 条只覆盖六命令）——保留
+    「疑似漂移」标注（#316 改写措辞、去冻结串，另票跟进）。"""
+    assert "疑似漂移" in slash_policy.POLICY["/approve-for-me"].note
 
 
 def test_unknown_command_returns_defaults():

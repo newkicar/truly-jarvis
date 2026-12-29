@@ -57,6 +57,17 @@ class TurnGate:
         item = self.finish_full(tid)
         return item[0] if item is not None else None
 
+    def release(self, tid: str) -> None:
+        """释门（丢 running 位 + 清取消位）但**保留队列**（#316：TUI YOLO 后台 /
+        stale 分支需要「释门不弹队」语义——队列留待切回会话或作废时再处置）。
+
+        与 finish_full 的区别：不弹出队首；与 clear_queue 的区别：不动队列内容。
+        GUI 不消费此方法（其收尾恒走 finish_full 弹头重投）。
+        """
+        with self._lock:
+            self._running.discard(tid)
+            self._cancel[tid] = False
+
     # ---- 队列观测
     def queued_count(self, tid: str) -> int:
         with self._lock:

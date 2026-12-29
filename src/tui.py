@@ -66,6 +66,7 @@ from src.tui_format import (
 from src.tui_log import CopyableRichLog
 from src.tui_punct import ime_hint_line, is_conhost_like
 from src.tui_turn import TurnPresenter
+from src.turn_gate import TurnGate
 
 # Esc 取消/撤回与 Ctrl+C 退出缓冲窗口（秒）：窗口内第二次按下才生效（工单 07；tui-ux15 三段化）。
 ESC_UNDO_WINDOW = 1.5
@@ -1479,7 +1480,9 @@ class JarvisApp(App):
         self._esc_machine = EscPhaseMachine(ESC_UNDO_WINDOW)
         self._quit_primed_at = 0.0
         self._ime_drift_notified = False  # tui-ux13 L1: IME 漂移一次性 notify 标记
-        self._turn_gate_threads: set[str] = set()  # tui-ux7 #02: 回合门（执行/收尾中的 thread 集合）
+        # #316（#300 方案 A）：回合门 + gated 命令 FIFO 单一事实源（GUI 同源 TurnGate）。
+        # 普通消息插队仍走 _queue（registry 注入通道）——双通道各表其义。
+        self._turn_gate = TurnGate()
         self._focus_pane = "main"  # tui-ux22 02/03: 焦点 pane 字段（03 切换/视觉标记逻辑）
         # tui-ux14 #04: 插队消息缓存区（单一事实源 JumpInRegistry，与主代理 before_model 注入共享）
         self._queue = jump_in_registry or JumpInRegistry()
@@ -1838,25 +1841,34 @@ class JarvisApp(App):
         spinner.update("[dim]已取消（进行中的命令已立即终止）[/dim]")
 
     def _release_turn_gate(self, tid: str) -> None:
-        """tui-ux7 #02: 释放 tid 的回合门并重投排队队首（UI 线程；由 worker 终结经 call_from_thread 回调）。
+        """tui-ux7 #02 / #316: 释放 tid 的回合门并重投排队队首（UI 线程；由 worker 终结经 call_from_thread 回调）。
 
-        YOLO 后台回合（tid in _bg_turns）→ 静默保留该 thread 队列（不作废、不 notify）；
-        会话已切走（tid != 当前）→ 旧会话排队消息作废 + 提示；否则弹出 tid 队首重入
+        #316（#300 方案 A）双通道：gated 命令队列（TurnGate，重发语义）优先重投，
+        其后才是普通消息缓存（registry，注入语义）队首。
+        YOLO 后台回合（tid in _bg_turns）→ 静默保留两通道队列（release 只释门不弹队）；
+        会话已切走（tid != 当前）→ 两通道队列作废 + 提示；否则弹出命令队首重入
         _handle_user_message（重入时门已空 → 获取门并启动下一轮，FIFO 保守）。
         """
         # tui-ux15: 门释放——只清 Esc 取消 prime（CANCEL_PRIMED），撤回 prime
         # （UNDO_PRIMED）保留不动，使「门占用期保留 prime、门开后单 Esc 即撤回」成立。
         if self._esc_machine.phase == EscPhaseMachine.CANCEL_PRIMED:
             self._esc_machine.reset()
-        self._turn_gate_threads.discard(tid)
         if tid in self._bg_turns:
             # tui-ux14 #03: YOLO 会话切走但回合仍在后台跑——队列属于该会话，静默保留
             self._bg_turns.discard(tid)
+            self._turn_gate.release(tid)  # #316: 释门但保留两通道队列
             return
         if tid != self.thread_id:
-            stale_n = self._queue.clear(tid)
+            # #316: stale 分支——两通道队列（命令队列 + 插队缓存）整个作废
+            self._turn_gate.release(tid)
+            stale_n = self._turn_gate.clear_queue(tid) + self._queue.clear(tid)
             if stale_n:
                 self.notify(f"会话 {tid} 有 {stale_n} 条排队消息因会话切换未发送", timeout=3)
+            return
+        # #316: 正常分支——命令队首优先重投（重发语义），其后插队缓存队首（FIFO 保守）
+        item = self._turn_gate.finish_full(tid)
+        if item is not None:
+            self._handle_user_message(item[0])
             return
         raw = self._queue.pop_first(tid)
         if raw is not None:
@@ -2052,12 +2064,24 @@ class JarvisApp(App):
         turn_message = (not is_slash_cmd) or (
             slash_policy.classify(text.split()[0]).tui == slash_policy.TUI_GATE
         )
-        if turn_message and tid in self._turn_gate_threads:
-            n = self._queue.push(tid, text)
-            self.notify(
-                f"任务执行中，已放入消息缓存 {n} 条，当前步骤完成后自动发送；左键点击可撤回编辑",
-                timeout=2,
-            )
+        if turn_message and self._turn_gate.is_running(tid):
+            # #316（#300 方案 A）双通道：gated 命令 → 独立回合队列（TurnGate 命令
+            # FIFO，重发语义——回合结束后重投执行，不进插队缓存）；普通消息 →
+            # 插队缓存（registry 注入语义，before_model drain 进当前回合，零变化）。
+            if is_slash_cmd:
+                # 门持有判定刚过 → try_start 恒 'queued'（文本仅排队分支消费）
+                self._turn_gate.try_start(tid, text)
+                n = self._turn_gate.queued_count(tid)
+                self.notify(
+                    f"任务执行中，命令已排队（第 {n} 条），回合结束后自动执行",
+                    timeout=2,
+                )
+            else:
+                n = self._queue.push(tid, text)
+                self.notify(
+                    f"任务执行中，已放入消息缓存 {n} 条，当前步骤完成后自动发送；左键点击可撤回编辑",
+                    timeout=2,
+                )
             return
         # side-bugfixes 01: 按提交端清对应输入框（主线 #input / 侧框 #side_input）
         input_widget = self.query_one("#input" if thread_id is None else "#side_input", JarvisTextArea)
@@ -2096,7 +2120,7 @@ class JarvisApp(App):
                     return
                 log.write(system_message_markup(f"正在重跑 checkpoint {parts[1]}…"))
                 self._show_spinner()
-                self._turn_gate_threads.add(self.thread_id)
+                self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(
                     partial(self._stream_agent, checkpoint_id=full_id)
                 )
@@ -2107,7 +2131,7 @@ class JarvisApp(App):
                     return
                 log.write(system_message_markup("正在撤回 1 条消息…"))
                 self._show_spinner()
-                self._turn_gate_threads.add(self.thread_id)
+                self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(
                     partial(self._undo_worker, 1)
                 )
@@ -2120,7 +2144,7 @@ class JarvisApp(App):
                     return
                 log.write(f"使用 skill「{parts[1]}」…")
                 self._show_spinner()
-                self._turn_gate_threads.add(self.thread_id)
+                self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(
                     partial(self._stream_agent, user_input=msg)
                 )
@@ -2129,7 +2153,7 @@ class JarvisApp(App):
                 # tui-ux15/#111: /compact、/dream、/model 门控（模型调用可阻塞；完成后释放回合门）
                 log.write(system_message_markup(f"正在执行 {parts[0]}…"))
                 self._show_spinner()
-                self._turn_gate_threads.add(self.thread_id)
+                self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(partial(self._gate_command_worker, text))
                 return
             if parts[0] == "/doctor":
@@ -2154,7 +2178,7 @@ class JarvisApp(App):
                 image_fallback = image_fallback_text(text, self._image_attachments)
             self._clear_image_attachments()
         self._show_spinner()
-        self._turn_gate_threads.add(tid)
+        self._turn_gate.try_start(tid, text)
         self._spawn_turn_worker(
             partial(
                 self._stream_agent,
@@ -2313,7 +2337,7 @@ class JarvisApp(App):
         返回是否实际启动撤回（False = 门占用被拒绝，调用方保留 prime 待门释放）。
         """
         # tui-ux7 #02: 收尾中撤回被拒绝（不排队——撤销操作不能隔回重放）
-        if self.thread_id in self._turn_gate_threads:
+        if self._turn_gate.is_running(self.thread_id):
             self.notify("上一轮取消收尾中，请等待收尾结束后再撤回", timeout=2)
             return False
         self._mark_hitl_resolved(self.thread_id, set(self._pending_hitl_keys))
@@ -2322,7 +2346,8 @@ class JarvisApp(App):
         log = self.query_one("#messages", RichLog)
         log.write(system_message_markup("正在撤回 1 条消息…"))
         self._show_spinner()
-        self._turn_gate_threads.add(self.thread_id)
+        # #316: 标门（隐式撤回直接起 worker，不经命令队列；门刚判空闲 → 恒 'started'）
+        self._turn_gate.try_start(self.thread_id, "/undo")
         self._spawn_turn_worker(partial(self._undo_worker, 1))
         return True
 
@@ -2462,10 +2487,15 @@ class JarvisApp(App):
         # （bg 回合仍在收尾则门仍持有，此处不重投，由门释放路径处理）。
         # 切回必须 discard bg 标记——否则门释放时 bg 分支会静默吞掉队列。
         self._bg_turns.discard(thread_id)
-        if thread_id not in self._turn_gate_threads:
-            raw = self._queue.pop_first(thread_id)
-            if raw is not None:
-                self._handle_user_message(raw)
+        if not self._turn_gate.is_running(thread_id):
+            # #316: 切回会话重投——命令队首优先（重发语义），其后插队缓存队首
+            item = self._turn_gate.finish_full(thread_id)
+            if item is not None:
+                self._handle_user_message(item[0])
+            else:
+                raw = self._queue.pop_first(thread_id)
+                if raw is not None:
+                    self._handle_user_message(raw)
         self._refresh_message_queue()  # tui-ux14 #04: 切会话后按新 thread 重绘缓存面板（bg 静默保留路径无 on_change 触发）
         self._refresh_split_layout()  # tui-ux22 02: 孤儿 side 切走主线自动隐藏、切回再现
 

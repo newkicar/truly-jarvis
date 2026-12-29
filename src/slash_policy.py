@@ -10,11 +10,13 @@
 - GUI 运行中拒绝（ADR-0014 /compact）与 side 槽白名单（#120）：
   ``gui == "reject_running"`` / ``side == "allow"``。
 
-有意分叉（编码不改）vs 疑似漂移（只编码+注记，统一归讨论票 #300）：
+有意分叉（编码不改）vs 已统一 vs 疑似漂移：
 - 有意：/compact GUI 运行中拒绝 = ADR-0014；side 白名单 = #120；
   只读/内存开关 8 条即时 = Issue #70（GUI tid 收敛主线等前端细节不入表）。
-- 疑似漂移：/dream /model /replay /undo /use（TUI 回合门排队 vs GUI 锁等待+chip）、
-  /approve-for-me（TUI 立即分发 vs GUI 锁等待；且不在 SLASH_COMMANDS 补全表——顺带记录）。
+- 已统一（#316，#300 方案 A 拍板）：/replay /undo /use /compact /dream /model 六命令
+  「回合中排队、回合结束后执行」（TUI 独立回合队列重投 / GUI lock_wait 观察对齐）。
+- 疑似漂移（#300 决策范围外，另票跟进）：/approve-for-me（TUI 立即分发 vs GUI 锁等待；
+  且不在 SLASH_COMMANDS 补全表——顺带记录）。
 
 明确不入表的维度（留前端，表只管「路由」一维）：GUI 对话框特判（/help 对话框、
 /doctor 自检对话框）、/goal 后置处理（status/kick）、/side close 参数级判定、
@@ -42,7 +44,7 @@ class SlashPolicy:
     tui: str  # "gate" | "immediate"
     gui: str  # "immediate" | "lock_wait" | "reject_running"
     side: str | None  # "allow" | None（None = 拒绝+指引，#120 默认）
-    note: str  # 理由/ADR 引用；疑似漂移行显式标「疑似漂移待统一（#300）」
+    note: str  # 理由/ADR 引用；已统一行标「已统一（#300 方案 A）」、疑似漂移行标「疑似漂移」（#316）
 
     @property
     def gui_immediate(self) -> bool:
@@ -59,34 +61,34 @@ UNKNOWN_DEFAULT = SlashPolicy(
     note="未知命令兜底：分发层照旧报「未知命令」（路由值仅兜底）",
 )
 
-# 疑似漂移注记（#300 统一前冻结，契约测试防漂移）
-_DRIFT = "疑似漂移待统一（#300）"
+# 已统一注记（#316，#300 方案 A 拍板：回合中排队、回合结束后执行；契约测试防漂移）
+_UNIFIED_300 = "已统一（#300 方案 A）：回合中排队、回合结束后执行"
 
 POLICY: dict[str, SlashPolicy] = {
     # ---- TUI 回合门排队组（转录自 tui.py 旧内联 gate 集；GUI 侧锁等待+chip）----
     "/replay": SlashPolicy(
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
-        note=f"TUI 回合门排队（tui.py 旧内联集）；GUI 锁等待+chip——{_DRIFT}",
+        note=f"TUI 回合门排队；GUI 锁等待+chip——{_UNIFIED_300}",
     ),
     "/undo": SlashPolicy(
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
-        note=f"TUI 回合门排队；GUI 锁等待+chip——{_DRIFT}；side 有专属拒绝指引（#120）",
+        note=f"TUI 回合门排队；GUI 锁等待+chip——{_UNIFIED_300}；side 有专属拒绝指引（#120）",
     ),
     "/use": SlashPolicy(
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=SIDE_ALLOW,
-        note=f"TUI 回合门排队；GUI 锁等待+chip——{_DRIFT}；side 放行 = #120 白名单",
+        note=f"TUI 回合门排队；GUI 锁等待+chip——{_UNIFIED_300}；side 放行 = #120 白名单",
     ),
     "/compact": SlashPolicy(
         tui=TUI_GATE, gui=GUI_REJECT_RUNNING, side=None,
-        note="GUI 运行中拒绝 = ADR-0014 有意（压缩边界不确定）；TUI 排队——疑似漂移待统一（#300）",
+        note=f"GUI 运行中拒绝 = ADR-0014 有意（压缩边界不确定）；TUI 排队——{_UNIFIED_300}",
     ),
     "/dream": SlashPolicy(
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
-        note=f"TUI 回合门排队（梦境沉淀写记忆目录）；GUI 锁等待+chip——{_DRIFT}",
+        note=f"TUI 回合门排队（梦境沉淀写记忆目录）；GUI 锁等待+chip——{_UNIFIED_300}",
     ),
     "/model": SlashPolicy(
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
-        note=f"TUI 回合门排队（运行中切模型）；GUI 锁等待+chip——{_DRIFT}",
+        note=f"TUI 回合门排队（运行中切模型）；GUI 锁等待+chip——{_UNIFIED_300}",
     ),
     # ---- GUI 无锁即时组（转录自 main_window.py 旧 IMMEDIATE_SLASH，Issue #70）----
     "/skills": SlashPolicy(
@@ -124,7 +126,7 @@ POLICY: dict[str, SlashPolicy] = {
     # ---- 特殊：不在 SLASH_COMMANDS 补全表（#301 顺带记录；契约测试显式覆盖）----
     "/approve-for-me": SlashPolicy(
         tui=TUI_IMMEDIATE, gui=GUI_LOCK_WAIT, side=None,
-        note="TUI 立即分发 vs GUI 锁等待+tid 收敛主线——疑似漂移待统一（#300）；且不在 SLASH_COMMANDS 补全表（记录）",
+        note="TUI 立即分发 vs GUI 锁等待+tid 收敛主线——疑似漂移（#300 决策范围外，另票跟进）；且不在 SLASH_COMMANDS 补全表（记录）",
     ),
     # ---- 其余命令（逐条转录自现行代码：TUI 立即分发 / GUI 锁等待 / side #120 白名单）----
     "/help": SlashPolicy(

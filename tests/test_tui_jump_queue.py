@@ -51,7 +51,7 @@ async def test_gate_held_enqueue_no_rush():
         await _enter_gate(app, agent, pilot)
         tid = app.thread_id
         await _type_and_enter(pilot, "第二条")
-        assert tid in app._turn_gate_threads
+        assert app._turn_gate.is_running(tid)
         assert app._queue.count(tid) == 1
         assert app._queued_messages == [(tid, "第二条")]
         assert agent._calls == 1, "第二条抢跑"
@@ -159,7 +159,7 @@ async def test_stale_release_clears_cache():
         await _type_and_enter(pilot, "第二条")
         assert app._queue.count(old_tid) == 1
         app.action_new_session()
-        await _poll(pilot, lambda: old_tid not in app._turn_gate_threads, msg="旧 thread 门未释放")
+        await _poll(pilot, lambda: not app._turn_gate.is_running(old_tid), msg="旧 thread 门未释放")
         await pilot.pause()
         assert app._queue.count(old_tid) == 0, "stale 释放应 clear 旧缓存"
         assert app._queued_messages == []
