@@ -31,14 +31,14 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
-from src import commands, goals, ime_shim, shell_backend, tui_format
-from src.esc_phase import EscPhaseMachine
+from src import commands, goals, ime_shim, shell_backend, slash_policy, tui_format
 from src.clipboard_image import (
     build_multimodal_content,
     image_fallback_text,
     looks_like_image_path,
     try_copy_clipboard_image,
 )
+from src.esc_phase import EscPhaseMachine
 from src.jump_in_queue import JumpInRegistry
 from src.skill_discovery import discover_skill_catalog
 from src.tui_completion import (
@@ -2041,12 +2041,11 @@ class JarvisApp(App):
             return
         vpmapping = commands.virtual_path_mappings(self.config)
         # tui-ux7 #02: 回合串行化门——收尾期新消息排队而非并发启动（不清输入、不写日志，不重复）。
-        # 入门类型 = 普通消息（含虚拟路径引用）+ /replay + /use + /undo + /compact + /dream；
-        # 读类 slash（/exit、/help、/copy、其他命令）不入门。
+        # 入门类型 = 普通消息（含虚拟路径引用）+ slash_policy 表 tui=="gate" 的命令
+        # （#301：原内联六命令集合删除，路由口径单源化）；其余 slash 立即分发。
         is_slash_cmd = text.startswith("/") and not commands.is_virtual_path_reference(text, vpmapping)
-        turn_message = (
-            (not is_slash_cmd)
-            or text.split()[0] in ("/replay", "/undo", "/use", "/compact", "/dream", "/model")
+        turn_message = (not is_slash_cmd) or (
+            slash_policy.classify(text.split()[0]).tui == slash_policy.TUI_GATE
         )
         if turn_message and tid in self._turn_gate_threads:
             n = self._queue.push(tid, text)

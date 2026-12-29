@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src import clipboard_image, commands
+from src import clipboard_image, commands, slash_policy
 from src.esc_phase import EscPhaseMachine
 from src.gui.completion import CompletionPopup, accept_suggestion, resolve_for_input
 from src.gui.events import UiBridge
@@ -49,16 +49,14 @@ _TID_ROLE = Qt.ItemDataRole.UserRole + 101
 # 被 switch_session note / notify 覆盖过的槽不清）
 SIDE_OPEN_PENDING = "开侧边会话（后台处理中…）"
 
-# Issue #70：非锁敏感命令族 → 无锁即时路径（presenter.run_command_now，不等 per-tid 回合锁）
-# 只读档：/skills /history /snapshots /sessions /diff /usage —— 配置/checkpoint 快照读，输出不随延迟漂移
-# 内存开关档：/yolo /proxy —— 共享 permission_state 单键写（线程级 set 增删，GIL 原子），
-# 与回合边界无关；_run 内既有 b.sync_modes.emit() 使徽标即时刷新
-# 锁敏感命令（/undo /fork /replay /rollback /delete-session /compact /side /dream …）
-# 不在表内 → 继续 run_command 等回合锁（checkpoint/消息层改写与回合并发会产生不一致）
-IMMEDIATE_SLASH = frozenset({
-    "/skills", "/history", "/snapshots", "/sessions", "/diff",
-    "/yolo", "/proxy", "/usage",
-})
+# #301 D2：路由口径单源化——即时族 = slash_policy.POLICY 中 gui=="immediate" 的行
+# （Issue #70 只读档 /skills /history /snapshots /sessions /diff /usage + 内存开关档
+# /yolo /proxy /usage；原 frozenset 硬编码清单删除，单一事实源 = POLICY 表）。
+# 本常量仅为兼容导出面（tests/test_gui_slash_immediate.py 消费族表断言），
+# 生产路由一律走 slash_policy.classify()。
+IMMEDIATE_SLASH = frozenset(
+    name for name, policy in slash_policy.POLICY.items() if policy.gui_immediate
+)
 
 
 # ---- #141：MCP 菜单动态重填 + 逐 server 连通性探测（内核 src/mcps.py；线程先例 wizard.py）
@@ -720,8 +718,11 @@ class MainWindow(QMainWindow):
 
         def _run() -> str:  # noqa: C901
             # ADR-0014: 会话正在执行中禁止手动 /compact（压缩会覆盖历史，
-            # 并发回合会丢失压缩边界）——直接拒绝并提示
-            if first == "/compact" and self.presenter.gate.is_running(tid):
+            # 并发回合会丢失压缩边界）——直接拒绝并提示（#301：判定消费 slash_policy 表）
+            if (
+                slash_policy.classify(first).gui == slash_policy.GUI_REJECT_RUNNING
+                and self.presenter.gate.is_running(tid)
+            ):
                 return "本会话正在执行中，请等回合结束后再 /compact（或先停止当前回合）"
             # ADR-0014: /compact 前快照压缩前历史记录（压缩后展示基线）
             pre = []
@@ -769,8 +770,8 @@ class MainWindow(QMainWindow):
             return text or ""
 
         # Issue #70：非锁敏感命令族走无锁即时路径（回合中不排队）；
-        # 锁敏感命令保持 run_command（取 per-tid 回合锁）
-        if first in IMMEDIATE_SLASH:
+        # 锁敏感命令保持 run_command（取 per-tid 回合锁）——#301：消费 slash_policy 表
+        if slash_policy.classify(first).gui_immediate:
             self.presenter.run_command_now(_run, tid)
             return
         # Issue #71：回合运行中提交须等锁命令 → 立即出「已排队」chip（纯显示层；
@@ -2214,10 +2215,11 @@ class MainWindow(QMainWindow):
         first = stripped.split(None, 1)[0]
         tid = self._slot_tid(slot)
         # #120 侧栏命令白名单：side 槽仅 /help /use /doctor /side close，其余命令拒绝并指引
+        # （#301：白名单消费 slash_policy 表；/side close 参数级例外留前端）
         if slot == "side" and tid is not None:
             _parts = stripped.split(None, 1)
             _arg = _parts[1] if len(_parts) > 1 else ""
-            _side_allowed = first in ("/help", "/use", "/doctor") or (
+            _side_allowed = slash_policy.classify(first).side == slash_policy.SIDE_ALLOW or (
                 first == "/side" and _arg.strip().lower() == "close"
             )
             if not _side_allowed:
