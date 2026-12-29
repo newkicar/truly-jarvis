@@ -14,7 +14,6 @@ from deepagents.backends import (
     FilesystemBackend,
     LocalShellBackend,
 )
-from langchain.agents.middleware import TodoListMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -22,11 +21,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 from pydantic import SecretStr
-
-try:
-    from langchain_quickjs import CodeInterpreterMiddleware
-except ImportError:  # 便携版剥离 JS 代码解释器（Nuitka 主动排除时 stub 抛 ImportError，非 ModuleNotFoundError）
-    CodeInterpreterMiddleware = None
 
 from src import model_switch
 from src.config import Config, load_config
@@ -720,10 +714,13 @@ def _flagged_skills(config, profile_spec):
     return _flagged
 
 
-def _apply_compaction_middleware(middleware, model, backend, config):
-    """#194 上下文压缩：仅非默认配置（keep_first / auto_compaction > 0）时插入 index 2。
+def _build_compaction_middleware(model, backend, config):
+    """#194 上下文压缩：仅非默认配置（keep_first / auto_compaction > 0）时构造钉头版。
 
-    原地 mutate middleware 列表；环境不可用时 warning 跳过、不影响启动。
+    返回构造好的实例（注入 registry compaction 槽）或 None（默认配置 / 环境
+    不可用 → warning 跳过、不影响启动）。同名 "SummarizationMiddleware" 经
+    deepagents `_apply_custom_middleware` 原地替换原生压缩层（位置无关），
+    不产生双层并存。
     """
     # dotdir: 上下文压缩改走 deepagents 自带 summarizer（被裁历史外置 .jarvis/conversation_history/ + ContextOverflowError 自愈）
     # keep-first：压缩时开头 keep_first_messages（默认 0）条消息逐字钉进 summary，
@@ -742,17 +739,15 @@ def _apply_compaction_middleware(middleware, model, backend, config):
         try:
             from src.context_compaction import build_compaction_middleware
 
-            middleware.insert(
-                2,
-                build_compaction_middleware(
-                    model,
-                    backend,
-                    keep_first=_keep_first,
-                    auto_compaction=_auto_compaction,
-                ),
+            return build_compaction_middleware(
+                model,
+                backend,
+                keep_first=_keep_first,
+                auto_compaction=_auto_compaction,
             )
         except Exception as exc:  # noqa: BLE001 环境不可用时跳过压缩，不影响启动
             logging.warning("上下文压缩中间件不可用，跳过: %s", exc)
+    return None
 
 
 def _build_middleware_stack(
@@ -766,88 +761,70 @@ def _build_middleware_stack(
     skills,
     jump_in_registry,
 ):
-    """装配主代理中间件栈（顺序即兼容契约，见 #181 形状测试）。"""
-    # #08 Plan/Act 模式闸门（与 deny_middleware 共享同一 permission_state 引用）
+    """装配主代理中间件栈（ADR-0027 / #298：顺序契约单源化）。
+
+    顺序/成员/状态性/条件 inclusion 全部收在 src/middleware_stack.py 注册表；
+    本函数只做薄 adapter：构造需站点接线的实例 → 组 prepared dict → 调
+    `build_middleware_stack("main", prepared)`。缺键 = 该槽跳过（guards 里的
+    media_guard/inbox_snapshot None 值同此语义）。
+    """
+    from src.middleware_stack import build_middleware_stack
     from src.plan_mode import PlanModeMiddleware
+    from src.resilience import DoomLoopMiddleware, StepBudgetMiddleware
 
-    # 执行韧性（对标 codex/opencode harness，见 .scratch/javis-execution-resilience/）
-    from src.resilience import (
-        DoomLoopMiddleware,
-        NoProgressGuardMiddleware,
-        StagnationGuardMiddleware,
-        StepBudgetMiddleware,
-        ToolErrorBoundaryMiddleware,
-    )
-
-    # 异常兜底放最外层：任何工具/内层中间件的异常都转成错误数据，不炸穿整轮。
-    # 400 自愈：每次模型调用前清洗历史里的畸形工具调用（invalid_tool_calls）及其引用
-    # ToolMessage（见 src/sanitize_history.py，拼在 core 中间件之后运行）
-    from src.sanitize_history import SanitizeHistoryMiddleware
-
-    # #144: 结果护栏放错误边界内层（第一个看到工具结果的层，先于 NoProgress/Stagnation 指纹器）。
-    middleware: list = [ToolErrorBoundaryMiddleware(), guards["result_guard"]]
-    middleware.extend(
-        [
-            SanitizeHistoryMiddleware(),
-            *([CodeInterpreterMiddleware(subagents=True)] if CodeInterpreterMiddleware is not None else []),
-            TodoListMiddleware(),
-            deny_middleware,
-            PlanModeMiddleware(permission_state),
-            SideTaskGuardMiddleware(permission_state),
-            guards["deprecated_guard"],
-            guards["system_context_enforcer"],
-            guards["vault_guard"],
-        ]
-    )
-    if guards["media_guard"] is not None:
-        middleware.append(guards["media_guard"])
-    # ticket 05: profile workspace_only confines file tools to the profile workspace
-    if profile_spec is not None and profile_spec.workspace_only:
-        from src.file_guard import WorkspaceFileGuardMiddleware
-
-        middleware.append(WorkspaceFileGuardMiddleware(Path(profile_spec.workspace), block_read=True))
-    _apply_compaction_middleware(middleware, model, backend, config)
-    middleware.append(StepBudgetMiddleware(config.execution_max_steps))
-    # 停滞防御（近似成功循环：第 4 次起软引导，不拦截），放在 DoomLoop 之外（DoomLoop 仍最内层）；实例有状态，不共享。
-    middleware.append(StagnationGuardMiddleware())
-    # 无进展守卫（结果级：第 10 次起软引导，不拦截），实例有状态，不共享。
-    middleware.append(NoProgressGuardMiddleware())
-    middleware.append(
-        DoomLoopMiddleware(
+    prepared: dict = {
+        # #08 Plan/Act 模式闸门（与 deny_middleware 共享同一 permission_state 引用）
+        "deny": deny_middleware,
+        "plan_mode": PlanModeMiddleware(permission_state),
+        "side_task_guard": SideTaskGuardMiddleware(permission_state),
+        "step_budget": StepBudgetMiddleware(config.execution_max_steps),
+        "doom_loop": DoomLoopMiddleware(
             on_streak=_goal_execute_failure_watch(),
             # #66: 拦截信号（同名同参精确命中连击 8）-> 目标自动暂停 pending flag
             on_block=_goal_doom_pause_watch(),
-        )
-    )
-    # #193: 文件执行边界截断占位符护栏（最终工具执行边界，DoomLoop/NoProgress 之后；#192 RCA）
-    from src.truncation_guard import TruncationGuardMiddleware
+        ),
+        # #08: manual-only skill（disable-model-invocation）不进模型上下文；仅主代理挂
+        "jarvis_skills": _build_skills_middleware(backend, config, profile_spec, skills),
+        "compaction": _build_compaction_middleware(model, backend, config),
+        # ticket 05: profile workspace_only confines file tools to the profile workspace
+        **({} if profile_spec is None or not profile_spec.workspace_only else {
+            "workspace_file_guard": _build_workspace_file_guard(profile_spec),
+        }),
+        # tui-ux14 #04: 插队消息缓存——before_model 整批注入当前 thread 的排队消息（仅主代理）
+        **({} if jump_in_registry is None else {
+            "message_queue_jump_in": _build_jump_in_middleware(jump_in_registry, permission_state),
+        }),
+        # guards dict 六件（#181 诚实 seam，_build_guard_middlewares 原样）：
+        # result_guard / media_guard / inbox_snapshot / deprecated_guard /
+        # system_context_enforcer / vault_guard（None 值 = 该槽跳过）
+        **guards,
+    }
+    return build_middleware_stack("main", prepared)
 
-    middleware.append(TruncationGuardMiddleware())
 
-    # #08: manual-only skill（disable-model-invocation）不进模型上下文；仅主代理挂 skills 中间件
+def _build_skills_middleware(backend, config, profile_spec, skills):
+    """JarvisSkills 实例（backend+sources+flagged 站点接线；#08/ADR-0007）。"""
     from src.jarvis_skills import JarvisSkillsMiddleware
 
-    _flagged = _flagged_skills(config, profile_spec)
-    middleware.append(
-        JarvisSkillsMiddleware(
-            backend=backend,
-            sources=skills,
-            flagged=_flagged,
-        )
+    return JarvisSkillsMiddleware(
+        backend=backend,
+        sources=skills,
+        flagged=_flagged_skills(config, profile_spec),
     )
-    if guards["inbox_snapshot"] is not None:
-        middleware.append(guards["inbox_snapshot"])
-    # tui-ux14 #04: 插队消息缓存——before_model 整批注入当前 thread 的排队消息（仅主代理）
-    if jump_in_registry is not None:
-        from src.jump_in_queue import MessageQueueJumpInMiddleware
 
-        middleware.append(MessageQueueJumpInMiddleware(jump_in_registry, permission_state))
-    # 400 自愈（双 System 硬规则，殿后最内层）：历史里散落的 SystemMessage
-    #（side 边界 / compact 摘要）在模型调用时合并进唯一 system 头，不写历史
-    from src.system_head import SystemHeadMiddleware
 
-    middleware.append(SystemHeadMiddleware())
-    return middleware
+def _build_workspace_file_guard(profile_spec):
+    """ticket 05: profile workspace_only 文件工具围栏实例。"""
+    from src.file_guard import WorkspaceFileGuardMiddleware
+
+    return WorkspaceFileGuardMiddleware(Path(profile_spec.workspace), block_read=True)
+
+
+def _build_jump_in_middleware(jump_in_registry, permission_state):
+    """tui-ux14 #04: 插队消息缓存中间件实例（仅主代理）。"""
+    from src.jump_in_queue import MessageQueueJumpInMiddleware
+
+    return MessageQueueJumpInMiddleware(jump_in_registry, permission_state)
 
 
 def _build_system_prompt(config, profile_spec):
