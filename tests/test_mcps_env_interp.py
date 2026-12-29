@@ -165,3 +165,66 @@ class TestEnabledServersWiring:
         )
         assert servers["demo"]["env"] == {"API_TOKEN": "tok-from-file"}
         assert servers["demo"]["headers"] == {"X-Token": "tok-from-file"}
+
+
+class TestListInterpolation:
+    """#285：list 元素内 ${ENV} 插值（此前 list 原样透传、缺键无告警）。"""
+
+    def test_list_elements_interpolated(self, interp_env, monkeypatch):
+        # OpenCode 风格 command list：元素内 ${ENV} 必须被替换
+        monkeypatch.setenv("JARVIS_INTERP_PKG", "pkg-from-process")
+        out = _interpolate_config(
+            {"command": ["uvx", "--with", "${JARVIS_INTERP_PKG}", "mcp-server"]},
+            _dotenv_fallback(),
+        )
+        assert out == {
+            "command": ["uvx", "--with", "pkg-from-process", "mcp-server"]
+        }
+
+    def test_nested_dict_list_interpolated(self, interp_env):
+        # 嵌套 dict 内的 list 同样递归（.env 回落值生效）
+        out = _interpolate_config(
+            {"outer": {"command": ["run", "${JARVIS_INTERP_URL}"]}},
+            _dotenv_fallback(),
+        )
+        assert out == {"outer": {"command": ["run", "http://127.0.0.1:9/from-file"]}}
+
+    def test_missing_key_in_list_kept_literal_and_warns(self, interp_env, caplog):
+        # 缺键告警与 dict 路径一致（#285：不再静默）
+        missing = "JARVIS_INTERP_DEFINITELY_MISSING_X9"
+        with caplog.at_level(logging.WARNING):
+            out = _interpolate_config(
+                {"command": [f"${{{missing}}}", "x"]}, _dotenv_fallback()
+            )
+        assert out == {"command": [f"${{{missing}}}", "x"]}
+        messages = [rec.getMessage() for rec in caplog.records]
+        assert any(missing in m for m in messages), f"list 内缺键应告警，实际: {messages}"
+
+    def test_non_string_list_elements_untouched(self, interp_env):
+        # 非字符串元素（数字/布尔/null）原样保留，不被 str() 化
+        raw = {"args": [1, 2.5, True, None]}
+        assert _interpolate_config(raw) == raw
+
+    def test_command_list_interpolated_via_enabled_servers(self, interp_env):
+        # 接线层：_enabled_servers 输出的 command list 已插值（#278 缓存键随之感知环境变化）
+        servers = _enabled_servers(
+            {
+                "servers": {
+                    "demo": {
+                        "type": "local",
+                        "command": [
+                            "uvx",
+                            "--with",
+                            "${JARVIS_INTERP_TOKEN}",
+                            "mcp-server",
+                        ],
+                    }
+                }
+            }
+        )
+        assert servers["demo"]["command"] == [
+            "uvx",
+            "--with",
+            "tok-from-file",
+            "mcp-server",
+        ]

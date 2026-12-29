@@ -124,16 +124,25 @@ def _interpolate_env(
 def _interpolate_config(
     raw: dict, fallback: Mapping[str, str] | None = None
 ) -> dict:
-    """递归替换配置 dict 中所有字符串值的 ${ENV_VAR}（url/headers/env 同覆盖）。"""
-    result = {}
-    for k, v in raw.items():
-        if isinstance(v, str):
-            result[k] = _interpolate_env(v, fallback)
-        elif isinstance(v, dict):
-            result[k] = _interpolate_config(v, fallback)
-        else:
-            result[k] = v
-    return result
+    """递归替换配置 dict 中所有字符串值的 ${ENV_VAR}（url/headers/env 同覆盖）。
+
+    #285：list 元素同样递归——此前 list 原样透传，OpenCode 风格配置
+    {"command": ["uvx", "--with", "${PKG}", "mcp-server"]} 的 ${ENV} 保留
+    字面量交给 server（启动失败且排查方向被误导）、缺键也无告警。现在
+    list 内字符串走 _interpolate_env（缺键告警与 dict 路径一致）、嵌套
+    dict/list 继续递归；非字符串元素（数字/布尔/null）原样保留。
+    """
+
+    def _walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return _interpolate_env(value, fallback)
+        if isinstance(value, dict):
+            return _interpolate_config(value, fallback)
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        return value
+
+    return {k: _walk(v) for k, v in raw.items()}
 
 
 def _parse_server_config(raw: dict) -> Connection:
