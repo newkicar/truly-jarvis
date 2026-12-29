@@ -4,10 +4,12 @@ Seam: src.scheduler.load_schedules / resolve_save_path / _run_task / make_schedu
 验证：JSON 配置读取（含 disabled 过滤）、save_path 前缀解析、任务执行写文件、
 make_scheduler 注册 job。用 fake agent 不触网。
 """
+import gc
 import json
 import os
 import shutil
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -486,3 +488,53 @@ def test_reload_schedules_bad_cron_file_isolated():
         assert "cron" in msg
     finally:
         _shutdown_quietly(sched)
+
+
+# ---------------------------------------------------------------- #290 _LIVE_SCHEDULERS 弱引用逐出
+
+def test_live_schedulers_evicts_after_strong_ref_dropped():
+    """#290：make_scheduler 登记的实例在强引用消失后自动逐出 _LIVE_SCHEDULERS
+    （weakref.WeakSet）；旧 list 实现只增不减 → GUI 多项目切换慢泄漏。"""
+    base = _new_sandbox()
+    cfg = make_fake_config(base)
+    _write_schedule(cfg.schedules_dir, "w.json", {"id": "w", "task": "t", "cron": "0 8 * * *"})
+    n0 = len(scheduler._LIVE_SCHEDULERS)
+    sched = scheduler.make_scheduler(object(), cfg)
+    assert any(m is sched for m in scheduler._LIVE_SCHEDULERS)
+    assert len(scheduler._LIVE_SCHEDULERS) == n0 + 1
+    ref = weakref.ref(sched)
+    del sched
+    gc.collect()
+    assert ref() is None, "调度器无强引用后应被回收（WeakSet 仅持弱引用 ⇒ 必已逐出）"
+    assert len(scheduler._LIVE_SCHEDULERS) <= n0  # 未登记残留（<= 容忍其他用例实例同期被回收）
+
+
+def test_archive_at_task_tolerates_evicted_scheduler():
+    """#290：archive_at_task 遍历 _LIVE_SCHEDULERS 容忍逐出——已回收实例不留
+    残影不炸遍历，活实例的 at/cron job 照常移除、文件照常归档。"""
+    base = _new_sandbox()
+    cfg = make_fake_config(base)
+    _write_schedule(
+        cfg.schedules_dir,
+        "ARC.json",
+        {"id": "ARC", "task": "t", "cron": "0 8 * * *", "at": "2099-01-01T08:00:00", "save_path": "vault:Inbox/"},
+    )
+    task = {"id": "ARC", "task": "t", "cron": "0 8 * * *", "at": "2099-01-01T08:00:00", "save_path": "vault:Inbox/"}
+    live = BackgroundScheduler()
+    gone = BackgroundScheduler()
+    scheduler._LIVE_SCHEDULERS.add(live)
+    scheduler._LIVE_SCHEDULERS.add(gone)
+    try:
+        assert scheduler.register_at_jobs(live, object(), cfg)
+        assert live.get_job("javis-at-ARC") is not None
+        gone_ref = weakref.ref(gone)
+        del gone
+        gc.collect()
+        assert gone_ref() is None  # 前置确认：该实例确已逐出
+        scheduler.archive_at_task(cfg, task)  # 遍历不炸（陈旧条目已不在集合）
+        assert live.get_job("javis-at-ARC") is None
+        saved = json.loads((cfg.schedules_dir / "ARC.json").read_text(encoding="utf-8"))
+        assert saved["enabled"] is False  # 文件归档照常
+        assert task["enabled"] is False  # dict 同步照常
+    finally:
+        _shutdown_quietly(live)

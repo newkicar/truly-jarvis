@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -69,7 +70,10 @@ IDLE_MAX_WAIT_S = 30 * 60  # 工单 06：门控最长等待（超时放弃本次
 CATCH_UP_WINDOW_HOURS = 24.0  # 工单 06：catch-up 补跑回看窗口
 JOB_LOCK_STALE_S = 2 * 3600  # 工单 06：跨进程锁陈旧判定阈值（宁可多判新，误判=重复跑）
 
-_LIVE_SCHEDULERS: list[BackgroundScheduler] = []  # 工单 06：at 归档需移除进程内 job
+# 工单 06：at 归档需移除进程内 job；#290：弱引用集合——调度器 shutdown/弃置
+# （无强引用）后自动逐出，不再被登记列表钉住（旧 list 实现只增不减 → 慢泄漏：
+# GUI 每项目各建一个 scheduler，旧实例连同 job store / executor 引用被永久保留）。
+_LIVE_SCHEDULERS: weakref.WeakSet = weakref.WeakSet()
 _PROC_JOB_LOCKS: dict = {}
 _PROC_JOB_LOCKS_GUARD = threading.Lock()
 
@@ -673,6 +677,8 @@ def archive_at_task(config: Config, task: dict) -> None:
     if target.exists():
         set_task_enabled(target, False)
         task["enabled"] = False
+    # #290：list() 快照迭代——WeakSet 遍历中实例被逐出（GC）不影响快照；
+    # 快照持强引用，遍历期间实例不会被回收，remove_job 容错已兜住陈旧条目。
     for live in list(_LIVE_SCHEDULERS):
         for job_id in (f"javis-at-{task_id}", f"javis-{task_id}"):
             try:
@@ -1539,8 +1545,7 @@ def make_scheduler(agent, config: Config, on_done=None) -> BackgroundScheduler:
     from src import sched_meta
 
     sched_meta.register_meta_job(scheduler, config)
-    if scheduler not in _LIVE_SCHEDULERS:
-        _LIVE_SCHEDULERS.append(scheduler)
+    _LIVE_SCHEDULERS.add(scheduler)  # #290：WeakSet.add 幂等；弱引用，弃置自动逐出
     run_catch_ups(agent, config, on_done=on_done)
     return scheduler
 

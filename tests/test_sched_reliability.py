@@ -349,7 +349,7 @@ def test_archive_at_task_full_cycle(monkeypatch):
     cfg = make_fake_config(base)
     task = _write_task(base, "ATA1", at="2099-01-01T08:00:00")
     sched = _fresh_scheduler()
-    scheduler._LIVE_SCHEDULERS.append(sched)
+    scheduler._LIVE_SCHEDULERS.add(sched)  # #290：WeakSet（旧 list.append 已废）
     try:
         assert scheduler.register_at_jobs(sched, RetryAgent(0), cfg)
         assert sched.get_job("javis-at-ATA1") is not None
