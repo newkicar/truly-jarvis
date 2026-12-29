@@ -103,6 +103,68 @@ def describe_cron(cron: str) -> str:
     return cron
 
 
+class _FileSkipped(Exception):
+    """#286：单文件跳过信号（_load_schedule_data / _validate_schedule_task 抛出）。
+
+    reason=None → 静默跳过（strict 的 JSON 解析失败 / disabled 任务）；
+    reason 为告警行 → 由 _load_schedule_files 收进 skipped 列表。
+    """
+
+    def __init__(self, reason: str | None = None) -> None:
+        super().__init__(reason or "")
+        self.reason = reason
+
+
+def _load_schedule_data(path: Path, strict: bool) -> dict:
+    """读取单个任务文件并做基础校验（#286，自 _load_schedule_files 拆出）。
+
+    返回解析后的 JSON 对象；失败抛 _FileSkipped（JSON 解析失败：strict 静默、
+    隔离路径带告警行）/ 非对象 JSON（strict 抛 ScheduleConfigError，隔离路径带
+    告警行）/ disabled 任务（两模式均静默）。
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as e:
+        if strict:
+            raise _FileSkipped() from e  # strict：JSON 解析失败照旧静默跳过
+        raise _FileSkipped(f"{path.name}: JSON 解析失败（{e}），已跳过") from e
+    if not isinstance(data, dict):
+        if strict:
+            raise ScheduleConfigError(f"{path.name}: 内容不是 JSON 对象")
+        raise _FileSkipped(f"{path.name}: 内容不是 JSON 对象，已跳过")
+    if not data.get("enabled", True):
+        raise _FileSkipped()  # disabled 任务静默跳过
+    return data
+
+
+def _validate_schedule_task(path: Path, data: dict, strict: bool) -> dict:
+    """单个任务文件的字段校验（#286，自 _load_schedule_files 拆出）。
+
+    缺 id/task / save_path 非法 / cron 无法构建触发器（仅隔离路径预检）→
+    strict 抛 ScheduleConfigError（fail-fast），隔离路径抛 _FileSkipped（告警行）；
+    成功返回带 file 名的任务 dict。
+    """
+    if not data.get("id") or not data.get("task"):
+        if strict:
+            raise ScheduleConfigError(f"{path.name}: 缺少 id 或 task")
+        raise _FileSkipped(f"{path.name}: 缺少 id 或 task，已跳过")
+    try:
+        validate_schedule_save_path(str(data.get("save_path", "vault:Inbox/")))
+    except ScheduleConfigError as e:
+        if strict:
+            raise ScheduleConfigError(f"{path.name}: {e}") from e
+        raise _FileSkipped(f"{path.name}: {e}，已跳过") from e
+    if not strict:
+        # #286：register_jobs 会以 cron 构建 CronTrigger——隔离路径预检拦截，
+        # 坏 cron 文件不再在移除全部 job 之后才炸（str() 归一非字符串 cron，
+        # 与 register_jobs 的 task.get("cron", 默认) 取值口径一致）。
+        try:
+            CronTrigger.from_crontab(str(data.get("cron", "0 8 * * *")))
+        except (ValueError, TypeError) as e:
+            raise _FileSkipped(f"{path.name}: cron 表达式无效（{e}），已跳过") from e
+    return {"file": path.name, **data}
+
+
 def _load_schedule_files(schedules_dir: Path, strict: bool) -> tuple[list[dict], list[str]]:
     """schedules/*.json 逐文件加载内核（#286）。
 
@@ -125,40 +187,11 @@ def _load_schedule_files(schedules_dir: Path, strict: bool) -> tuple[list[dict],
         if ".example." in path.name:
             continue  # 跳过示例模板（*.example.json）
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as e:
-            if not strict:
-                skipped.append(f"{path.name}: JSON 解析失败（{e}），已跳过")
-            continue
-        if not isinstance(data, dict):
-            if strict:
-                raise ScheduleConfigError(f"{path.name}: 内容不是 JSON 对象")
-            skipped.append(f"{path.name}: 内容不是 JSON 对象，已跳过")
-            continue
-        if not data.get("enabled", True):
-            continue
-        if not data.get("id") or not data.get("task"):
-            if strict:
-                raise ScheduleConfigError(f"{path.name}: 缺少 id 或 task")
-            skipped.append(f"{path.name}: 缺少 id 或 task，已跳过")
-            continue
-        try:
-            validate_schedule_save_path(str(data.get("save_path", "vault:Inbox/")))
-        except ScheduleConfigError as e:
-            if strict:
-                raise ScheduleConfigError(f"{path.name}: {e}") from e
-            skipped.append(f"{path.name}: {e}，已跳过")
-            continue
-        if not strict:
-            # #286：register_jobs 会以 cron 构建 CronTrigger——隔离路径预检拦截，
-            # 坏 cron 文件不再在移除全部 job 之后才炸（str() 归一非字符串 cron，
-            # 与 register_jobs 的 task.get("cron", 默认) 取值口径一致）。
-            try:
-                CronTrigger.from_crontab(str(data.get("cron", "0 8 * * *")))
-            except (ValueError, TypeError) as e:
-                skipped.append(f"{path.name}: cron 表达式无效（{e}），已跳过")
-                continue
-        tasks.append({"file": path.name, **data})
+            data = _load_schedule_data(path, strict)
+            tasks.append(_validate_schedule_task(path, data, strict))
+        except _FileSkipped as s:
+            if s.reason:
+                skipped.append(s.reason)
     return tasks, skipped
 
 

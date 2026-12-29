@@ -494,19 +494,21 @@ def test_reload_schedules_bad_cron_file_isolated():
 
 def test_live_schedulers_evicts_after_strong_ref_dropped():
     """#290：make_scheduler 登记的实例在强引用消失后自动逐出 _LIVE_SCHEDULERS
-    （weakref.WeakSet）；旧 list 实现只增不减 → GUI 多项目切换慢泄漏。"""
+    （weakref.WeakSet）；旧 list 实现只增不减 → GUI 多项目切换慢泄漏。
+
+    只断言成员资格与弱引用生死：WeakSet + 全量单进程下绝对计数非确定（其他
+    用例登记的 scheduler 实例可被 GC 同期逐出），计数断言不可靠；「无登记
+    残留」由 ref() is None 覆盖（WeakSet 仅持弱引用，实例回收即必已逐出）。
+    """
     base = _new_sandbox()
     cfg = make_fake_config(base)
     _write_schedule(cfg.schedules_dir, "w.json", {"id": "w", "task": "t", "cron": "0 8 * * *"})
-    n0 = len(scheduler._LIVE_SCHEDULERS)
     sched = scheduler.make_scheduler(object(), cfg)
-    assert any(m is sched for m in scheduler._LIVE_SCHEDULERS)
-    assert len(scheduler._LIVE_SCHEDULERS) == n0 + 1
+    assert any(m is sched for m in scheduler._LIVE_SCHEDULERS)  # 登记成功
     ref = weakref.ref(sched)
     del sched
     gc.collect()
     assert ref() is None, "调度器无强引用后应被回收（WeakSet 仅持弱引用 ⇒ 必已逐出）"
-    assert len(scheduler._LIVE_SCHEDULERS) <= n0  # 未登记残留（<= 容忍其他用例实例同期被回收）
 
 
 def test_archive_at_task_tolerates_evicted_scheduler():
