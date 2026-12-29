@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "spec": "docs/specs/2026-12-29-semantic-visual-system.md",
+  "stability": "只增键不改键、不改 role id；#322 断言：roles[*].gui_tokens 必须存在于全部 themes 的 TOKENS；gui_token_values 覆盖全部 themes；tui_style 非空且仅含标准命名色/属性（见 spec §4.1）",
+  "themes": ["dark", "light", "tokyo-night", "nord", "gruvbox", "dracula", "catppuccin"],
+  "gui_tokens_new": ["agent", "user", "tool", "path"],
+  "gui_token_values": {
+    "agent": {
+      "dark": "#4cb3f0",
+      "light": "#2f6f9f",
+      "tokyo-night": "#7aa2f7",
+      "nord": "#81a1c1",
+      "gruvbox": "#458588",
+      "dracula": "#bd93f9",
+      "catppuccin": "#89b4fa"
+    },
+    "user": {
+      "dark": "#56c1d3",
+      "light": "#0e7490",
+      "tokyo-night": "#7dcfff",
+      "nord": "#88c0d0",
+      "gruvbox": "#83a598",
+      "dracula": "#8be9fd",
+      "catppuccin": "#89dceb"
+    },
+    "tool": {
+      "dark": "#45c2ae",
+      "light": "#0f766e",
+      "tokyo-night": "#73daca",
+      "nord": "#8fbcbb",
+      "gruvbox": "#8ec07c",
+      "dracula": "#6272a4",
+      "catppuccin": "#94e2d5"
+    },
+    "path": {
+      "dark": "#a78bfa",
+      "light": "#6f42c1",
+      "tokyo-night": "#bb9af7",
+      "nord": "#b48ead",
+      "gruvbox": "#d3869b",
+      "dracula": "#ff79c6",
+      "catppuccin": "#cba6f7"
+    }
+  },
+  "roles": [
+    {
+      "id": "agent",
+      "meaning": "JARVIS/代理身份与激活态",
+      "tui_style": "blue",
+      "gui_tokens": ["agent"],
+      "symbols": ["▌", "JARVIS", "[Act]"]
+    },
+    {
+      "id": "user",
+      "meaning": "用户创作的消息",
+      "tui_style": "cyan",
+      "gui_tokens": ["user"],
+      "symbols": ["▌", "你", "[你]"]
+    },
+    {
+      "id": "tool",
+      "meaning": "工具名与调用行为身份",
+      "tui_style": "bright_cyan",
+      "gui_tokens": ["tool"],
+      "symbols": ["name(args)", "✓", "✗"]
+    },
+    {
+      "id": "success",
+      "meaning": "完成、通过、正向结果",
+      "tui_style": "green",
+      "gui_tokens": ["positive"],
+      "symbols": ["✓"]
+    },
+    {
+      "id": "warning",
+      "meaning": "需留意、待审批、活跃但需克制",
+      "tui_style": "yellow",
+      "gui_tokens": ["warning"],
+      "symbols": ["⚠", "⋯", "[Plan]", "[SIDE]"]
+    },
+    {
+      "id": "error",
+      "meaning": "失败、阻断、异常、危险态",
+      "tui_style": "red",
+      "gui_tokens": ["negative"],
+      "symbols": ["✗", "[YOLO]"]
+    },
+    {
+      "id": "info",
+      "meaning": "中性系统信息（状态变化通知，非请求动作）；D2：不独立上色",
+      "tui_style": "bold",
+      "gui_tokens": ["muted"],
+      "symbols": []
+    },
+    {
+      "id": "path",
+      "meaning": "文件路径与资源引用",
+      "tui_style": "magenta",
+      "gui_tokens": ["path"],
+      "symbols": []
+    },
+    {
+      "id": "code",
+      "meaning": "代码、参数、字面量；GUI 为结构差异化（deep 底+等宽），不加色相（D5）",
+      "tui_style": "bold bright_yellow on grey15",
+      "gui_tokens": ["deep"],
+      "symbols": []
+    },
+    {
+      "id": "muted",
+      "meaning": "次级元数据：时间戳、截断注、低优先细节；禁用于重要内容",
+      "tui_style": "dim",
+      "gui_tokens": ["muted", "faint"],
+      "symbols": []
+    },
+    {
+      "id": "foreground",
+      "meaning": "主内容与工具输出正文（层级角色）",
+      "tui_style": "default",
+      "gui_tokens": ["text"],
+      "symbols": []
+    },
+    {
+      "id": "surface",
+      "meaning": "背景层级栈（层级角色）；禁在大面积表面铺语义色",
+      "tui_style": "default",
+      "gui_tokens": ["ground", "surface", "raised", "deep", "active"],
+      "symbols": []
+    }
+  ],
+  "token_reuse_note": "success/warning/error/info/muted/foreground/surface 角色映射到既有 token（positive/warning/negative/muted+faint/text/表面栈）；ok 为工具成功遗留别名（D4：不得新增消费点，工具成功用 positive）；accent=链接/导航，不等于 agent（spec §5.1）"
+}
