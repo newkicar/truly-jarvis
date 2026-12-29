@@ -40,6 +40,7 @@ from src.gui.queue_strip import QueueStrip
 from src.gui.runtime import GuiPresenter
 from src.gui.runtime_registry import normalize_root_key
 from src.gui.status_view import StatusView
+from src.gui.tree_delegate import MARK_ROLE, TreeMarkDelegate, mark_span
 from src.gui.workspace_controller import StaticWorkspace
 
 _PROJ_ROLE = Qt.ItemDataRole.UserRole + 100
@@ -281,6 +282,8 @@ class MainWindow(QMainWindow):
         self.project_tree.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
         self.project_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.project_tree.customContextMenuRequested.connect(self._on_tree_context)
+        # #332：●/✗ 任务完成标记语义染色（覆盖式 delegate，base 渲染全保留）
+        self.project_tree.setItemDelegate(TreeMarkDelegate())
         ll.addWidget(self.project_tree, stretch=1)
         self._empty_hint = QLabel("还没有项目（用「打开项目 / 新建项目」开始）")
         self._empty_hint.setObjectName("hint-note")
@@ -1657,6 +1660,15 @@ class MainWindow(QMainWindow):
         ) else ""
         return f"{mark}{done_mark}{side}{pin}{arch}{compact_mark}{self.presenter.session_label(tid)}{run}"
 
+    def _set_tree_mark(self, item, label: str, status: str, glyph_at: int) -> None:
+        """#332：把 ●/✗ 语义染色 span 写到树项（MARK_ROLE）；无标记不做任何事。
+
+        `glyph_at` 为字形在该项 label 中的下标（由调用点按拼接结构给出，见 mark_span）。
+        """
+        span = mark_span(label, status, glyph_at)
+        if span is not None:
+            item.setData(0, MARK_ROLE, span)
+
     def refresh_tree(self) -> None:
         """重建项目→会话树（活动项目=live 会话，非活动项目=只读会话名）。保留已展开项。"""
         tree = self.project_tree
@@ -1674,29 +1686,39 @@ class MainWindow(QMainWindow):
         for root, name, pinned in self._workspace.projects():
             r = str(Path(root))
             rp_norm = normalize_root_key(root)
-            proj_mark = {"ok": " ●", "fail": " ✗"}.get(self._proj_done.get(rp_norm), "")
-            pitem = QTreeWidgetItem([f"{'★ ' if pinned else ''}{name}{proj_mark}"])
+            p_status = self._proj_done.get(rp_norm, "")
+            proj_mark = {"ok": " ●", "fail": " ✗"}.get(p_status, "")
+            p_label = f"{'★ ' if pinned else ''}{name}{proj_mark}"
+            pitem = QTreeWidgetItem([p_label])
             pitem.setData(0, _PROJ_ROLE, r)
             pitem.setToolTip(0, r)
+            self._set_tree_mark(pitem, p_label, p_status, len(p_label) - 1)  # #332：字形在尾字符
             tree.addTopLevelItem(pitem)
             is_active = active_norm is not None and r == active_norm
             if is_active:
                 for tid, is_act in self._active_session_rows():
-                    s_mark = {"ok": "● ", "fail": "✗ "}.get(
-                        self._sess_done.get((active_rn, tid), "") if active_rn is not None else "", ""
+                    s_status = (
+                        self._sess_done.get((active_rn, tid), "") if active_rn is not None else ""
                     )
-                    leaf = QTreeWidgetItem([self._session_row_label(tid, is_act, reg, gate, done_mark=s_mark)])
+                    s_mark = {"ok": "● ", "fail": "✗ "}.get(s_status, "")
+                    s_label = self._session_row_label(tid, is_act, reg, gate, done_mark=s_mark)
+                    leaf = QTreeWidgetItem([s_label])
                     leaf.setData(0, _TID_ROLE, tid)
                     leaf.setToolTip(0, tid)
+                    # #332：done_mark 字形紧随活动前缀（活动 "▸ " 2 字符 / 非活动 "   " 3 空格）
+                    self._set_tree_mark(leaf, s_label, s_status, 2 if is_act else 3)
                     pitem.addChild(leaf)
             else:
                 running = set(self._workspace.running_sessions(root))
                 for tid, name in self._workspace.sessions_for(root):
-                    s_mark = {"ok": "● ", "fail": "✗ "}.get(self._sess_done.get((rp_norm, tid), ""), "")
+                    s_status = self._sess_done.get((rp_norm, tid), "")
+                    s_mark = {"ok": "● ", "fail": "✗ "}.get(s_status, "")
                     run = " ⚡" if tid in running else ""
-                    leaf = QTreeWidgetItem([f"{s_mark}{name}{run}"])
+                    s_label = f"{s_mark}{name}{run}"
+                    leaf = QTreeWidgetItem([s_label])
                     leaf.setData(0, _TID_ROLE, tid)
                     leaf.setToolTip(0, tid)
+                    self._set_tree_mark(leaf, s_label, s_status, 0)  # #332：字形在首字符
                     pitem.addChild(leaf)
             pitem.setExpanded(is_active or r in prev_expanded)
         self._select_active_leaf()
