@@ -113,3 +113,37 @@ def test_build_agent_appends_config_subagents(tmp_path, monkeypatch):
     names = {s.get("name") for s in captured.get("subagents", [])}
     assert "reviewer" in names
     assert {"researcher", "knowledge_keeper"} <= names
+
+
+# ---- #287 显式工具白名单（收口 goal/MCP 工具继承泄漏） ----
+
+
+def test_config_subagent_spec_declares_explicit_empty_tools(deny_mw):
+    """#287: 自定义子代理 spec 必须显式声明 tools=[]（文件工具由 FilesystemMiddleware
+    后端默认供给）；缺 tools 键 = deepagents 继承主代理全量工具（goal/MCP/quick_search
+    越权泄漏）。JSON 里的 tools 键一律忽略——AGENTS.md：不可在 JSON 里开放任意
+    tools 列表。"""
+    specs = build_config_subagents(
+        {
+            "reviewer": {
+                "description": "只读代码审查",
+                "system_prompt": "你是审查员。",
+                "tools": ["execute", "create_goal"],  # JSON 内工具声明必须被忽略
+            }
+        },
+        default_deny_middleware=deny_mw,
+    )
+    assert len(specs) == 1
+    assert "tools" in specs[0], "缺 tools 键 = 继承主代理全量工具（#287 泄漏根因）"
+    assert specs[0]["tools"] == []
+
+
+def test_config_subagent_permissions_branch_also_declares_tools(deny_mw):
+    """#287: permissions 分支（interrupt_on + per-agent deny middleware）的 spec
+    同样携带显式空白名单。"""
+    specs = build_config_subagents(
+        {"reviewer": {"description": "d", "system_prompt": "p", "permissions": {"execute": "deny"}}},
+        default_deny_middleware=deny_mw,
+    )
+    assert "tools" in specs[0]
+    assert specs[0]["tools"] == []

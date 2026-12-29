@@ -269,7 +269,7 @@ class TestAgentBuilderFloor:
             default_deny_middleware=self._DENY,
         )
         assert len(specs) == 1
-        assert "tools" not in specs[0]  # 插件 agent 不可开放任意 tools 列表
+        assert specs[0]["tools"] == []  # #287 任意 tools 列表不可经 JSON 开放——显式空白名单即安全地板（原「无键=继承」语义已收紧）
         assert self._DENY in specs[0]["middleware"]  # HITL 默认地板（deny middleware）随源注入
 
     def test_error_boundary_and_sanitize_middleware_injected(self):

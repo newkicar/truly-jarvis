@@ -64,7 +64,13 @@ def build_config_subagents(
     media_guard=None,
     result_guard=None,
 ) -> list[dict]:
-    """把 javis.json agents 段转为 deepagents SubAgent dict 列表（仅追加）。"""
+    """把 javis.json agents 段转为 deepagents SubAgent dict 列表（仅追加）。
+
+    #287: 每个 spec 显式声明空 tools 白名单（SUBAGENT_TOOLS_WHITELIST_NOTE）——
+    自定义子代理工具 = 后端默认文件工具（FilesystemMiddleware 供给），goal/MCP/
+    quick_search 等 main-only 工具不随「缺 tools 键 = 继承全量」语义越权进入；
+    JSON 配置里的 tools 键一律忽略（AGENTS.md：不可在 JSON 里开放任意 tools 列表）。
+    """
     if not isinstance(agents_config, dict):
         return []
 
@@ -91,6 +97,9 @@ def build_config_subagents(
             "name": name,
             "description": description,
             "system_prompt": system_prompt,
+            # #287: SUBAGENT_TOOLS_WHITELIST_NOTE——显式空白名单，阻断主代理工具继承；
+            # JSON 里的 tools 键不读取（上方 raw.get 无 tools），任意工具列表不可经配置开放
+            "tools": [],
             "middleware": middleware,
         }
 

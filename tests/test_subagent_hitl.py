@@ -23,6 +23,7 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command
+from pydantic import Field
 from PySide6.QtWidgets import QLabel
 
 from src.checkpoint_router import RoutingCheckpointer
@@ -336,3 +337,95 @@ def test_fingerprint_has_no_requester_param():
     from src.proxy_reviewer import _fingerprint
 
     assert "requester" not in inspect.signature(_fingerprint).parameters
+
+
+# ---- #287 运行时工具白名单：goal/MCP 工具不得泄漏进子代理 ----
+
+
+@tool
+def git_get_file(path: str) -> str:
+    """MCP server 工具替身（main-only 注入位，#287）。"""
+    return "mcp"
+
+
+@tool
+def quick_search(query: str) -> str:
+    """quick_search 替身（_build_main_tools 注入位，#287）。"""
+    return "qs"
+
+
+class _RecordingModel(BaseChatModel):
+    """#287: 记录每次 bind_tools 的工具清单（= 运行时模型实际可见工具面）。"""
+
+    name: str = "rec287"
+    recorded: list = Field(default_factory=list)
+
+    def _generate(self, messages, stop=None, run_manager=None, **kw):
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+    def bind_tools(self, tools, **kw):
+        self.recorded.append([getattr(t, "name", str(t)) for t in tools])
+        return self
+
+    @property
+    def _llm_type(self):
+        return "rec287"
+
+
+def test_runtime_tools_exclude_goal_and_mcp_tools():
+    """#287: knowledge_keeper / config 自定义子代理经 wrap_subagents_with_hitl
+    （生产路径，issue 复现同款）运行时绑定的工具只含后端默认文件工具，不含
+    goal×4 / MCP / quick_search。
+
+    复现（issue #287）：default_tools 注入主代理全量工具（_build_main_tools 产物
+    形态）；修前 spec 缺 tools 键 → 全量继承（goal 工具可被子代理自主
+    create/complete，MCP 突破 main-only 边界）；修后显式空白名单在装配层收口。
+    """
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from src.config_agents import build_config_subagents
+    from src.goal_tools import build_goal_tools
+    from src.permissions import (
+        build_permission_deny_middleware,
+        build_permission_interrupts,
+    )
+    from src.subagents import build_knowledge_keeper
+
+    _, state = build_permission_interrupts({})
+    deny_mw = build_permission_deny_middleware(state)
+    main_tools = [*build_goal_tools({}), git_get_file, quick_search]
+    specs = [
+        build_knowledge_keeper(),
+        *build_config_subagents(
+            {"my_agent": {"description": "d", "system_prompt": "p"}},
+            default_deny_middleware=deny_mw,
+        ),
+    ]
+    rec = _RecordingModel()
+    out = wrap_subagents_with_hitl(
+        model=rec,
+        specs=specs,
+        interrupt_on=None,
+        checkpointer=InMemorySaver(),
+        default_tools=main_tools,
+        backend=None,
+    )
+    banned = {"create_goal", "complete_goal", "get_goal", "update_goal", "git_get_file", "quick_search"}
+    seen: set[str] = set()
+    for entry in out:
+        if entry["name"] == "general-purpose":
+            continue  # GP 按设计继承主工具（wrap_subagents_with_hitl docstring），非 #287 范围
+        mark = len(rec.recorded)
+        entry["runnable"].invoke(
+            {"messages": [HumanMessage("go")]},
+            {"configurable": {"thread_id": f"t287-{entry['name']}"}},
+        )
+        assert len(rec.recorded) > mark, f"{entry['name']} 未到达模型调用"
+        bound: set[str] = set()
+        for batch in rec.recorded[mark:]:
+            bound.update(batch)
+        seen.add(entry["name"])
+        assert not (bound & banned), f"{entry['name']} 运行时工具泄漏（main-only）: {sorted(bound & banned)}"
+        # 白名单语义 = 仅后端默认文件工具（非零工具）：write_file 仍须在场（kk 写 Inbox 依赖）
+        assert "write_file" in bound, f"{entry['name']} 应保留后端默认文件工具"
+    assert seen == {"knowledge_keeper", "my_agent"}

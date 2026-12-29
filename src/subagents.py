@@ -22,6 +22,21 @@ _SANITIZE = SanitizeHistoryMiddleware()
 # #193: 文件执行边界截断占位符护栏（拒绝 deepagents 压缩占位符重提交；无状态可共享）
 _TRUNCATION_GUARD = TruncationGuardMiddleware()
 
+# #287: 子代理工具白名单说明（config_agents.py 共用同一出处）。
+# 背景：deepagents（graph.py「spec.get("tools") if "tools" in spec else tools」）与
+# src/subagent_hitl._build_inner 的选择语义相同——spec **缺 tools 键 = 继承主代理
+# 全量工具**。主代理工具含 goal×4 / MCP / quick_search（_build_main_tools 注入位注释
+# 均为「仅主代理」），继承即越权泄漏（#287）。
+# 白名单内容决策：文件工具（ls/read_file/write_file/edit_file/delete/glob/grep，
+# 后端提供时含 execute）由 deepagents FilesystemMiddleware 无条件供给子代理
+# middleware 栈（后端默认，与 tools 列表无关）——故「仅后端默认文件工具」的
+# 显式白名单 = 空列表；显式声明键本身即收口继承。
+SUBAGENT_TOOLS_WHITELIST_NOTE = (
+    "#287: 显式空 tools 白名单——文件工具由 FilesystemMiddleware（后端默认）供给；"
+    "显式声明 tools 键以阻断 deepagents「缺键 = 继承主代理全量工具」语义"
+    "（goal/MCP/quick_search 为 main-only，不得越权进子代理）。"
+)
+
 RESEARCHER_PROMPT = """你是 JARVIS 的 researcher，负责「搜索互联网 + 检索本地知识库 → 过滤无用信息 → 带来源总结」。
 
 ## 检索流程（按序执行，WIKI 导航式 + 语义增强）
@@ -134,7 +149,10 @@ KNOWLEDGE_KEEPER_DESCRIPTION = (
 def build_knowledge_keeper(deny_middleware=None, project_root=None, vault_path=None, media_guard=None, result_guard=None):
     """构造 knowledge_keeper 子代理（SubAgent dict 形态）。
 
-    工具继承主代理后端默认的 write_file（可写 /vault/Inbox/），无需显式声明。
+    工具 = 后端默认文件工具（write_file 可写 /vault/Inbox/，由 deepagents
+    FilesystemMiddleware 无条件提供）；spec 显式声明空 tools 列表收口继承
+    （#287：deepagents 语义「缺 tools 键 = 继承主代理全量工具」会让
+    goal/MCP/quick_search 等 main-only 工具越权进子代理，见 SUBAGENT_TOOLS_WHITELIST_NOTE）。
     deny_middleware: 权限 deny 拦截 middleware（命中 deny 的工具不执行）。
     media_guard: 媒体内容守卫 middleware（None 不挂；见 src/media_guard.py）。
     result_guard: #144 工具结果尺寸护栏（L1 read_file 大二进制预拦截 + L2 结果截断；None 不挂）。
@@ -159,6 +177,8 @@ def build_knowledge_keeper(deny_middleware=None, project_root=None, vault_path=N
         "name": "knowledge_keeper",
         "description": KNOWLEDGE_KEEPER_DESCRIPTION,
         "system_prompt": KNOWLEDGE_KEEPER_PROMPT,
+        # #287: SUBAGENT_TOOLS_WHITELIST_NOTE——显式空白名单，阻断主代理工具继承
+        "tools": [],
         "middleware": middlewares,
     }
     return spec  # type: ignore[return-value]

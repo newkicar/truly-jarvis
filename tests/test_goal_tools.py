@@ -136,14 +136,14 @@ def test_subagent_specs_exclude_goal_tools(goals_env):
     assert not _GOAL_TOOL_NAMES & {getattr(t, "name", "") for t in r["tools"]}
 
     k = build_knowledge_keeper()
-    assert "tools" not in k  # 继承主代理后端默认工具，无显式 tools 键
+    assert k["tools"] == []  # #287 显式空白名单：工具=后端默认文件工具（FilesystemMiddleware 供给），不继承主代理工具面
 
     specs = build_config_subagents(
         {"my_agent": {"description": "d", "system_prompt": "s"}},
         default_deny_middleware=None,
     )
     assert len(specs) == 1
-    assert "tools" not in specs[0]
+    assert specs[0]["tools"] == []  # #287 显式空白名单（同上）
 
 
 # ⑨ build_agent 注入契约：主代理 tools 含 4 个 goal 工具（MCP 同款位）
