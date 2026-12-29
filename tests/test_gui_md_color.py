@@ -6,6 +6,9 @@ D1 配色映射（全部经 theme.current_tokens()，零新增 hex）：
 - 行内代码 + 代码块 deep 底（代码块 Consolas 串，死正则修复后复活）
 - 表格 <td> raised 底（Qt 不输出 <th>，整表可辨识）
 
+D3 主题切换重渲染：ChatPane.rerender_markdown 换色生效 + 停车审批卡存活
+（不复用 rebuild_from_records——重建会销毁停车卡）。
+
 D2 死正则回归：Qt 6.x 实际输出 <pre style="...">（带属性），旧正则字面 <pre> 永不命中
 → 代码块底色承诺早已失效。首条断言在修复前必红（issue 背景 §3 实证，先红后绿钉死）。
 
@@ -14,6 +17,7 @@ D2 死正则回归：Qt 6.x 实际输出 <pre style="...">（带属性），旧�
 import html as html_lib
 import os
 import re
+import types
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -179,3 +183,50 @@ def test_text_conservation(qapp):
     plain = _plain_body(final)
     for frag in ("Title", "code", "link", "ls -la", "if a < b && c:", "k", "v", "a", "b"):
         assert frag in plain, f"文本丢失: {frag!r}"
+
+
+# ---- D3 主题切换重渲染（ChatPane.rerender_markdown）--------------------------------
+def test_rerender_markdown_follows_theme(qapp, qtbot, monkeypatch):
+    """换 token → rerender_markdown → AI 气泡即时取新色板（不换 source/不重建）。"""
+    from src.gui import pane
+
+    theme.apply_theme(qapp, "dark")
+    p = pane.ChatPane("t-md304")
+    qtbot.addWidget(p)
+    p.append_fallback("# Heading\n\nbody `code`\n")
+    lab = next(
+        x for x in p.findChildren(pane.ReflowLabel) if x.objectName() == "bub-ai"
+    )
+    dark = theme.current_tokens()
+    assert dark["accent"] in lab.text()
+    monkeypatch.setattr(theme, "_applied", "light")
+    light = theme.current_tokens()
+    assert light != dark
+    p.rerender_markdown()
+    assert light["accent"] in lab.text()
+    assert dark["accent"] not in lab.text()
+
+
+def test_rerender_markdown_keeps_approval_card(qapp, qtbot, monkeypatch):
+    """停车审批卡存活钉（对照 D3-3）：rerender 不走 rebuild_from_records——
+    _clear_content 会销毁卡片（setParent(None)+deleteLater），轻量重渲必须零副作用。"""
+    from src.gui import cards, pane
+
+    theme.apply_theme(qapp, "dark")
+    p = pane.ChatPane("t-card304")
+    qtbot.addWidget(p)
+    p.append_fallback("# H\n")
+    inv = types.SimpleNamespace(name="execute", path=r"C:\x", args={"command": "git status"})
+    card = cards.ApprovalCard(inv, "prev", lambda r: None, lambda: None)
+    qtbot.addWidget(card)
+    p.append_card(card)
+    monkeypatch.setattr(theme, "_applied", "light")
+    p.rerender_markdown()
+    # 卡片存活：未脱离父部件、仍在布局中
+    assert card.parent() is not None
+    assert p._vbox.indexOf(card) >= 0
+    # AI 气泡仍完成换色重渲
+    lab = next(
+        x for x in p.findChildren(pane.ReflowLabel) if x.objectName() == "bub-ai"
+    )
+    assert theme.current_tokens()["accent"] in lab.text()
