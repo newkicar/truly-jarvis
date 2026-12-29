@@ -52,6 +52,21 @@ def test_md_to_qt_html_wraps_long_lines(qapp):
     assert all(len(s) <= 200 for s in text_segs), [s[:60] for s in text_segs if len(s) > 200]
 
 
+def test_md_to_qt_html_strips_head_style(qapp):
+    """md_to_qt_html 只产 body 片段：head/<style> 必须被剥掉。
+
+    回归钉死：soft_break_html 按 (<[^>]*>) 切段会把 <style> 内 CSS 当文本
+    插入 <br>（li.unchecked::marker → li.unchec<br>ked::marker），破坏 CSS →
+    真机 QLabel 拖选复制 text/plain 开头吐换行。提取 body 后 CSS 不被触碰。
+    """
+    theme.apply_theme(qapp, "dark")
+    html = md_render.md_to_qt_html("# 标题\n正文")
+    assert "<!DOCTYPE" not in html and "<!doctype" not in html
+    assert "<style" not in html
+    assert "<html>" not in html
+    assert "标题" in html and "正文" in html
+
+
 def test_detail_html_wraps_args_and_output(qapp):
     theme.apply_theme(qapp, "dark")
     html = _detail_html("A" * 300, "B" * 300, False, 0)

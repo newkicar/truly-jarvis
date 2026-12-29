@@ -175,10 +175,22 @@ def md_to_qt_html(md: str, every: int = 80) -> str:
     #304：语义色注入按 D1 固定装配序：代码块 → 行内代码 → 标题 → 链接 → 表格；
     色值在调用时经 theme.current_tokens() 读取（主题切换 + pane.rerender_markdown
     重渲自动跟随新色板）。soft_break_html 恒为最后一步（标签原样透传，绝不切入
-    注入属性）。全部纯字符串操作，不构造 QTextDocument 等重对象（流式合批预算）。"""
+    注入属性）。toHtml 后先剥 <head>/<style> 只留 body 内容再进注入管线（见下方
+    注释）。全部纯字符串操作，不构造 QTextDocument 等重对象（流式合批预算）。"""
     doc = QTextDocument()
     doc.setMarkdown(md or "")
     html = doc.toHtml()
+
+    # toHtml() 返回完整 HTML 文档（含 <head>/<style> 里的 Qt 默认 CSS）。
+    # soft_break_html 按 (<[^>]*>) 切段处理，会把 <style> 内的 CSS 当普通文本
+    # 插入 <br>（实测：li.unchecked::marker 被切成 li.unchec<br>ked::marker），
+    # CSS 被破坏后 QLabel(RichText) 解析异常——真机 Windows 拖选复制时
+    # text/plain 开头吐出一个换行（offscreen 简化剪贴板不复现）。
+    # 只保留 <body> 内容：CSS 不被触碰，复制产物干净；#304 的语义色注入同样
+    # 受益——_LINK_BLUE_RE 等按 CSS 值匹配的正则只作用于 body，不被默认 CSS 干扰。
+    body_m = re.search(r"<body[^>]*>(.*)</body>", html, re.S)
+    if body_m:
+        html = body_m.group(1)
 
     tok = theme.current_tokens()
     html = _style_code_blocks(html, every)
