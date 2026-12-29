@@ -1424,6 +1424,8 @@ async def test_yolo_badge_text_color_follows_theme_error():
         app._update_sub_title()
         await pilot.pause()
         assert badge.content.plain == "YOLO Mode"  # Text 富文本（bold red 内嵌 style），.plain 比对纯文本内容
+        # #319/D6: YOLO=error 族（bold red，Text 内嵌命名色——真彩 hex 空框史坑规避）
+        assert badge.content.style == "bold red"
         color = badge.styles.color
         assert color is not None
         assert color.r > color.g and color.r > color.b  # 红色系（主题 $error）
@@ -1742,6 +1744,8 @@ async def test_side_badge_reflects_state():
         await pilot.pause()
         assert badge.has_class("-active")
         assert "SIDE" in badge.content
+        # #319/D6: SIDE=warning 族（bold yellow，Text 内嵌命名色，yolo 同族模式）
+        assert badge.content.style == "bold yellow"
         assert badge.size.height >= 1  # 内容区不塌 0（yolo 徽章同族回归）
         assert "[SIDE]" in app.sub_title
         side_close(app.permission_state, "tside")
