@@ -26,6 +26,22 @@ def run(label: str, cmd: list[str]) -> int:
     return result.returncode
 
 
+def planned_checks(full: bool, tests: list[str]) -> list[tuple[str, list[str]]]:
+    checker = ROOT / ".engineering-kit" / "python-style"
+    ruff_cmd = ([sys.executable, str(checker)] if checker.is_file()
+                else [sys.executable, "-m", "ruff", "check", "."])
+    checks = [("ruff", ruff_cmd)]
+    gate = ROOT / "scripts" / "lint_gate.py"
+    if gate.is_file():
+        checks.append(("complexity-gate", [sys.executable, str(gate)]))
+    if full:
+        checks.append(("pytest-full", [sys.executable, "-m", "pytest", "tests/", "-q"]))
+    elif tests:
+        checks.append(("pytest-targeted",
+                       [sys.executable, "-m", "pytest", *tests, "-q"]))
+    return checks
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the project's unified checks")
     mode = parser.add_mutually_exclusive_group()
@@ -35,27 +51,8 @@ def main() -> int:
     args = parser.parse_args()
     full = args.full or not args.fast
 
-    failures: list[str] = []
-
-    checker = ROOT / ".engineering-kit" / "python-style"
-    if checker.is_file():
-        if run("ruff", [sys.executable, str(checker)]) != 0:
-            failures.append("ruff")
-    else:
-        if run("ruff", [sys.executable, "-m", "ruff", "check", "."]) != 0:
-            failures.append("ruff")
-
-    gate = ROOT / "scripts" / "lint_gate.py"
-    if gate.is_file():
-        if run("complexity-gate", [sys.executable, str(gate)]) != 0:
-            failures.append("complexity-gate")
-
-    if full:
-        if run("pytest-full", [sys.executable, "-m", "pytest", "tests/", "-q"]) != 0:
-            failures.append("pytest-full")
-    elif args.tests:
-        if run("pytest-targeted", [sys.executable, "-m", "pytest", *args.tests, "-q"]) != 0:
-            failures.append("pytest-targeted")
+    failures = [name for name, cmd in planned_checks(full, args.tests)
+                if run(name, cmd) != 0]
 
     if failures:
         print(f"\n[check] FAILED: {', '.join(failures)}")
