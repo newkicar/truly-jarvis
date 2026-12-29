@@ -28,24 +28,43 @@ LEGACY_BAD_THEMES = frozenset({"ansi-light"})
 # 链接键注意（rich 15.0.0 源码实证）：hyperlinks=True（默认）时链接标签的实际生效键是
 # markdown.link_url（+ link meta），markdown.link 仅 hyperlinks=False 回落路径用（标签渲染成
 # 「label (url)」文本）——两键同取 cyan+下划线，保证验收「链接 cyan+下划线」在默认路径成立。
+#
+# #337 内容层级增强（#334 方向决策）：用户真机反馈「仅能看出来标题级别的文本变色了」——
+# 强化非标题元素可感知性。全部走 markdown.* 语义键（零渲染对象层改动、消费点零改动）；
+# 命名色+属性 only（§4.1-1），零新增色相（仅既有结构青族/品红族内部重组）。
+# 机制前提（rich 15.0.0 源码实证）：Theme(inherit=True) 以 DEFAULT_STYLES 为底座、按键覆盖——
+# 未覆盖键回落 rich 内置默认（bullet=bold 无色 / number=cyan 无 bold / table.border=cyan /
+# table.header=cyan+bold=False）；rich 内置默认本身即「标题属性梯度 + 列表标记着色」范式，
+# 本增强与之一脉相承（先例：opencode TUI markdownListItem/markdownListEnumeration 独立 token、
+# issue #15141 标题分级修复、PR #64009 表格边框主题化）。
 JARVIS_MARKDOWN_THEME = Theme(
     {
         "markdown.h1": "bold bright_magenta",
         "markdown.h2": "bold magenta",
+        # #337：h3–h6 字重梯度层级——终端无法变字号，以 bold→常规→dim 作层级通道
+        # （rich 内置默认同思路：h3 bold→h4 italic→h5 常规→h6 dim；CJK 假斜体观感差，
+        # 不取 italic 中档）：h3 bold cyan → h4 cyan → h5 dim cyan → h6 dim。
         "markdown.h3": "bold cyan",
-        "markdown.h4": "bold cyan",
-        "markdown.h5": "bold cyan",
-        "markdown.h6": "bold cyan",
+        "markdown.h4": "cyan",
+        "markdown.h5": "dim cyan",
+        "markdown.h6": "dim",
         "markdown.link": "bold cyan underline",
         "markdown.link_url": "bold cyan underline",
         "markdown.block_quote": "dim italic",
         "markdown.hr": "dim",
         "markdown.kbd": "bold green",
         "markdown.code": "bold bright_yellow on grey15",
-        # D3 best-effort：rich 15 消费 markdown.table.header（heading.stylize）与
-        # markdown.table.border；表头只加属性级 bold 强调（不上色，避免与青族语义冲突），
-        # 边框留 rich 默认。
-        "markdown.table.header": "bold",
+        # #337：列表标记 = 结构青族 + bold 双通道。现状（继承 rich 默认）：bullet=bold
+        # 无色、number=cyan 无 bold——单通道感知弱；统一后「•」/「1.」字重+色相双有，
+        # 与 h3/链接同读作「结构青族」（标记字形+位置与链接下划线结构性区分）。
+        "markdown.item.bullet": "bold cyan",
+        "markdown.item.number": "bold cyan",
+        # #337：表头 bold cyan——#305 D3 的「bold」实际剥掉了 rich 默认 cyan（默认
+        # bold=False），弱于 rich 默认；恢复 cyan 与边框同族（markdown.table.border
+        # rich 默认即 cyan，此处显式声明防上游默认漂移）。表头底色 = 用户敏感项，
+        # 不实施（待拍板项见 PR）。
+        "markdown.table.header": "bold cyan",
+        "markdown.table.border": "cyan",
     }
 )
 

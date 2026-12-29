@@ -1,0 +1,2 @@
+[lint-gate] OK：基线 9 项 C901，无新增违规
+lint_gate exit: 0
