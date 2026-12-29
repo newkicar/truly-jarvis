@@ -28,6 +28,17 @@ load_dotenv(override=False) 默认语义：文件不覆盖已存在的进程环�
   DEFAULT_STARTUP_TIMEOUT / mcp_types.rs per-server 配置项）：等待预算耗尽 →
   跳过该 server + 警告，不挂住启动（沿用「跳过+警告不阻断」语义）。
 
+工具目录缓存（#278，对标 codex-rs tool_catalog_cache.rs）：
+- load_mcp_tools 每 server 握手前先查缓存：key = sha1(server 名 + 规范化
+  resolved config，剔除 enabled/startup_timeout_sec 黑名单）；命中 → 直接复用
+  工具列表（零握手、零子进程），切回已加载过的项目 MCP 加载 ~30s → <3s。
+- 安全性依据：langchain-mcp-adapters >=0.3.2 每次工具调用自动开新 session、无
+  长期生命周期——缓存目录不持有任何连接，不存在「缓存了死连接」问题；只缓存
+  成功加载（失败/超时下次加载重试）；配置变 → key 变 → 自动 miss 重载（无 TTL，
+  比 codex 的 30min TTL + LRU cap 32 更简单且不会过期脏读）。
+- 缓存条目同时记录产出工具的 client 类：client 类不同视为 miss（测试以 fake
+  类注入，类变即 hermetic；语义上不同 client 实现同配置可产不同工具）。
+
 动态工具权限注册（#254）：load_mcp_tools 加载的工具在 main.py 装配时经
 permissions.register_dynamic_tools 注册进共享权限 state；plan/side 门对注册名
 硬拦（第三方自报只读 annotations 不受信任），deny 规则与 interrupt_on 拦截面
@@ -35,12 +46,14 @@ permissions.register_dynamic_tools 注册进共享权限 state；plan/side 门�
 """
 import asyncio
 import functools
+import hashlib
 import json
 import logging
 import math
 import os
 import re
 import sys
+import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -519,6 +532,83 @@ def _build_budget_warning(
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------- #278 工具目录缓存
+
+_CATALOG_EXCLUDE_KEYS = frozenset({"enabled", "startup_timeout_sec"})
+"""缓存键剔除键：enabled 只决定「加载与否」（_enabled_servers 已过滤，不影响
+工具内容）；startup_timeout_sec 只影响等待预算、不影响目录内容。其余键
+（type/command/args/url/headers/env…）变化 → key 变 → miss 重载。"""
+
+_CATALOG_CACHE: dict[str, tuple[type, list]] = {}
+"""key sha1 → (产出工具的 client 类, 工具列表)。模块级、进程内无 TTL（codex-rs
+tool_catalog_cache.rs 为 30min TTL + LRU cap 32；jarvis 以配置哈希为准——更简单
+且不会过期脏读）；只缓存成功加载，失败/超时不入缓存（下次加载重试）。"""
+
+_CATALOG_LOCK = threading.Lock()
+"""守护 _CATALOG_CACHE 读写（切项目/后台续跑并发 load_mcp_tools）。握手在锁外
+执行——锁只保护 dict 本身、不串行化 I/O；同 server 并发 miss 可能重复握手
+（check-then-act 竞态，结果等价、后写覆盖，无正确性问题）。"""
+
+
+def _catalog_key(name: str, raw_cfg: dict) -> str:
+    """缓存键：sha1(server 名 + 剔除黑名单键后的规范化 resolved config)。
+
+    sort_keys=True 键序无关；default=str 保证非 JSON 原生值（Path 等）可序列化。
+    未来新增配置键自然参与哈希 → 加键即 miss 重载（fail-safe 不脏读）。raw_cfg
+    必须是 _enabled_servers 输出的 resolved config（#276 已插值 ${ENV} → 环境
+    变量变化 = 配置变化 = miss）。
+    """
+    payload = {k: v for k, v in raw_cfg.items() if k not in _CATALOG_EXCLUDE_KEYS}
+    blob = json.dumps(
+        {"server": name, "config": payload},
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+def _catalog_lookup(key: str, client_cls: type) -> list | None:
+    """查缓存；miss / client 类不匹配返回 None；命中返回工具列表**浅拷贝**。
+
+    浅拷贝：调用方对返回列表的变更（extend/append）不污染缓存；工具对象本身
+    共享（无状态、每次调用新开 session，跨调用共享安全，AGENTS.md 已定案）。
+    """
+    with _CATALOG_LOCK:
+        entry = _CATALOG_CACHE.get(key)
+        if entry is None or entry[0] is not client_cls:
+            return None
+        return list(entry[1])
+
+
+def _catalog_put(key: str, client_cls: type, tools: list) -> None:
+    """记录成功加载结果（浅拷贝，隔离调用方后续对列表的变更）。"""
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE[key] = (client_cls, list(tools))
+
+
+def _clear_catalog_cache() -> None:
+    """清空目录缓存（测试缝；未来配置热重载入口可复用）。"""
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE.clear()
+
+
+def _collect_server_results(servers: dict, results: dict, hits: set) -> list:
+    """按 server 配置序收集结果（#278：命中 + miss 统一），输出顺序确定。
+
+    命中行带「目录缓存命中，免握手」尾注（子串兼容既有「已加载 server 'X'」
+    断言）；失败/超时跳过的 server 不在 results 中，自然跳过。
+    """
+    tools: list = []
+    for name in servers:
+        if name not in results:
+            continue
+        tools.extend(results[name])
+        suffix = "（目录缓存命中，免握手）" if name in hits else ""
+        print(f"[MCP] 已加载 server '{name}'{suffix}")
+    return tools
+
+
 def load_mcp_tools(mcps_config: dict) -> list:
     """同步加载所有启用的 MCP server 工具（线程池并行，#275）。
 
@@ -527,6 +617,9 @@ def load_mcp_tools(mcps_config: dict) -> list:
       总耗时 ≈ 最慢单 server）；结果按 server 配置序收集，输出顺序确定。
     - per-server 启动超时：startup_timeout_sec（缺省 15s）→ 超时跳过 + 警告，
       不挂住启动（#275 验收：死/慢 server 被跳过并警告）。
+    - 工具目录缓存（#278）：per-server 配置哈希键，命中直接复用工具列表零握手
+      （切回已加载过的项目 <3s）；配置变自动 miss 重载；只缓存成功加载；消费方
+      零改动（预算守卫在调用方侧，缓存命中时照常执行，与缓存正交）。
     - 单个 server 加载失败 → 跳过并打印警告，不影响其他 server。
     - mcps_config 为 javis.json 的 mcps 段（OpenCode 风格 {"servers": {...}}）。
     - async-only 工具自动补同步桥 func（_with_sync_bridge，#164）。
@@ -541,20 +634,34 @@ def load_mcp_tools(mcps_config: dict) -> list:
     if not servers:
         return []
 
-    pool = ThreadPoolExecutor(
-        max_workers=min(len(servers), _MCP_LOAD_MAX_WORKERS),
-        thread_name_prefix="mcp-load",
-    )
-    tools: list = []
+    # #278：缓存条目记录产出工具的 client 类——测试 monkeypatch 注入 fake 时类变
+    # 即自动 miss（hermetic）；生产恒为真实类，正常命中。
+    client_cls = MultiServerMCPClient
+    results: dict[str, list] = {}
+    hits: set[str] = set()
+    pool: ThreadPoolExecutor | None = None
     try:
         start = time.monotonic()
         prepared: list[tuple[str, dict, Any, float]] = []
         for name, raw_cfg in servers.items():
+            # #278：缓存命中 → 直接复用工具目录，零握手（「切回已加载项目 <3s」路径）
+            key = _catalog_key(name, raw_cfg)
+            cached = _catalog_lookup(key, client_cls)
+            if cached is not None:
+                results[name] = cached
+                hits.add(name)
+                continue
             try:
                 handshake = _prepare_server_handshake(name, raw_cfg)
             except Exception as exc:  # noqa: BLE001 —— 配置错/client 构造失败
                 _warn_server_failure(name, raw_cfg, exc)
                 continue
+            if pool is None:
+                # 懒建池：全命中路径零线程池开销
+                pool = ThreadPoolExecutor(
+                    max_workers=min(len(servers), _MCP_LOAD_MAX_WORKERS),
+                    thread_name_prefix="mcp-load",
+                )
             prepared.append(
                 (
                     name,
@@ -567,12 +674,15 @@ def load_mcp_tools(mcps_config: dict) -> list:
             loaded = _await_handshake(name, raw_cfg, fut, deadline, start)
             if loaded is _SKIPPED_SERVER:
                 continue
-            tools.extend(_with_sync_bridge(loaded))
-            print(f"[MCP] 已加载 server '{name}'")
+            bridged = _with_sync_bridge(loaded)
+            results[name] = bridged
+            # 只缓存成功加载（失败/超时已在上方跳过 → 下次加载重试）
+            _catalog_put(_catalog_key(name, raw_cfg), client_cls, bridged)
     finally:
         # 死掉的 stdio worker 线程无法强杀；不 join，避免挂住调用方（同 probe）
-        pool.shutdown(wait=False)
-    return tools
+        if pool is not None:
+            pool.shutdown(wait=False)
+    return _collect_server_results(servers, results, hits)
 
 
 def guard_mcp_tool_budget(
