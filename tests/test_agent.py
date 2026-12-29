@@ -6,6 +6,7 @@ Seam: src.agent.build_agent（输入 config → 输出可调用的 deep agent）
 """
 import dataclasses
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -20,6 +21,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from src import goals as g
+from src import jump_in_queue as jq
 from src.agent import (
     JARVIS_HARNESS_SUFFIX,
     _goal_execute_failure_watch,
@@ -29,8 +31,11 @@ from src.agent import (
 from src.permissions import (
     PROXY_REVIEW_KEY,
     PROXY_REVIEW_MODEL_KEY,
+    _action_for_args,
     build_permission_interrupts,
+    proxy_on,
 )
+from src.proxy_reviewer import PROXY_REVIEW_FALLBACK_MODEL_KEY
 from src.skill_paths import USER_SKILLS_VPATH
 from src.subagents import build_knowledge_keeper
 from tests.conftest import make_fake_config
@@ -630,6 +635,124 @@ def test_agent18_make_proxy_review_model_helper(monkeypatch):
     monkeypatch.setattr(agent_mod, "_make_model", fake_make_model)
     assert agent_mod._make_proxy_review_model(_CfgStub({"model": "reviewer-x"}), main_model=main) is sentinel
     assert calls == ["reviewer-x"]
+
+
+# ---------- #292: 裁决模型缺省回落（未配 → 主模型裁决；专用不可用 → 回落引用注入） ----------
+
+_SAFE_VERDICT_292 = (
+    '{"verdict": "safe", "reasoning": "只读操作", "confidence": "high", "risk_class": ""}'
+)
+# N 档命令（与 tests/test_proxy_pipeline.py 同形：无 safe/danger 规则命中、无地板、非结构）
+_N_CMD_292 = "curl http://example.com"
+
+
+class _ReviewCountingFake(ToolCapableFake):
+    """ToolCapableFake + _generate 调用计数（e2e 验证主模型实际参与裁决）。"""
+
+    review_calls: int = 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        self.review_calls += 1
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def test_agent292_e2e_unset_dedicated_main_model_adjudicates(monkeypatch):
+    """#292 验收 1（端到端）：build_agent 装配 + 未配 proxy.review.model → N 档命令
+    经门链路（_action_for_args）由主模型裁决 allow（非 deny 非 ask）。"""
+    base = _agent18_base()
+    try:
+        monkeypatch.setenv("JARVIS_HOME", str(base / "jh"))
+        cfg = dataclasses.replace(make_fake_config(base), proxy_review={"enabled": True})
+        state = build_permission_interrupts(cfg.permissions)[1]
+        model = _ReviewCountingFake(reply=_SAFE_VERDICT_292)
+        build_agent(cfg, model=model, permission_state=state)
+        tid = "t292e2e"
+        jq.set_current_thread_id(tid)
+        try:
+            proxy_on(state, tid)
+            # 注入层契约：裁决模型 = 主模型（未配复用），无回落引用（不自回落）
+            assert state[PROXY_REVIEW_MODEL_KEY] is model
+            assert state.get(PROXY_REVIEW_FALLBACK_MODEL_KEY) is None
+            # 门链路端到端：N 档命令 → 主模型裁决 safe → allow（非 deny 非 ask）
+            assert _action_for_args(state, "execute", {"command": _N_CMD_292}) == "allow"
+            assert model.review_calls >= 1  # 主模型实际参与裁决
+        finally:
+            jq.set_current_thread_id(None)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_agent292_fallback_reference_injected_when_dedicated(monkeypatch):
+    """#292 验收 2（注入层）：配了专用裁决模型 → state 持主模型回落引用
+    （proxy_reviewer 运行时不可用回落 seam）。"""
+    import src.agent as agent_mod
+
+    base = _agent18_base()
+    try:
+        monkeypatch.setenv("JARVIS_HOME", str(base / "jh"))
+        cfg = dataclasses.replace(
+            make_fake_config(base),
+            proxy_review={"enabled": True, "model": "reviewer-x"},
+        )
+        state = build_permission_interrupts(cfg.permissions)[1]
+        main_model = ToolCapableFake(reply="ok")
+        sentinel = object()
+        monkeypatch.setattr(
+            agent_mod, "_make_model", lambda config, model_id=None: sentinel
+        )
+        build_agent(cfg, model=main_model, permission_state=state)
+        assert state[PROXY_REVIEW_MODEL_KEY] is sentinel  # 专用模型为裁决模型
+        assert state[PROXY_REVIEW_FALLBACK_MODEL_KEY] is main_model  # 主模型 = 回落引用
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_agent292_no_fallback_reference_when_dedicated_unset(monkeypatch):
+    """#292：未配专用裁决模型 → 裁决模型 = 主模型、回落引用 None（无自回落）。"""
+    base = _agent18_base()
+    try:
+        monkeypatch.setenv("JARVIS_HOME", str(base / "jh"))
+        cfg = dataclasses.replace(make_fake_config(base), proxy_review={"enabled": True})
+        state = build_permission_interrupts(cfg.permissions)[1]
+        main_model = ToolCapableFake(reply="ok")
+        build_agent(cfg, model=main_model, permission_state=state)
+        assert state[PROXY_REVIEW_MODEL_KEY] is main_model
+        assert state.get(PROXY_REVIEW_FALLBACK_MODEL_KEY) is None
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_agent292_dedicated_construction_failure_falls_back_to_main(monkeypatch, caplog):
+    """#292 验收 2：专用模型构造抛异常 → 告警（指向 proxy.review.model）+ 裁决模型
+    回落主模型（装配不炸、不静默全 deny）。"""
+    import src.agent as agent_mod
+
+    base = _agent18_base()
+    try:
+        monkeypatch.setenv("JARVIS_HOME", str(base / "jh"))
+        cfg = dataclasses.replace(
+            make_fake_config(base),
+            proxy_review={"enabled": True, "model": "reviewer-x"},
+        )
+        state = build_permission_interrupts(cfg.permissions)[1]
+        main_model = ToolCapableFake(reply="ok")
+
+        def fake_make_model(config, model_id=None):
+            if model_id == "reviewer-x":
+                raise RuntimeError("model id not found")
+            return ToolCapableFake(reply="ok")
+
+        monkeypatch.setattr(agent_mod, "_make_model", fake_make_model)
+        with caplog.at_level(logging.WARNING):
+            build_agent(cfg, model=main_model, permission_state=state)
+        # 裁决模型回落主模型；已是主模型 → 无需再持回落引用
+        assert state[PROXY_REVIEW_MODEL_KEY] is main_model
+        assert state.get(PROXY_REVIEW_FALLBACK_MODEL_KEY) is None
+        # 告警可操作：点出专用模型 ID + 配置项位置
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("reviewer-x" in m and "proxy.review.model" in m for m in msgs)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 # ---------- #27: _goal_execute_failure_watch（goal 触发源 3） ----------

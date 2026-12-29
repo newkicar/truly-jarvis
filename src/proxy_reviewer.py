@@ -41,11 +41,20 @@ reasoning-blind（缺省 True）：prompt 可信来源 = 最后用户消息（�
 （脚本档）自动读目标脚本（≤8000 字）注入「被审脚本」段；读失败 / 超限保守判
 narrow=False。scope_is_narrow 分档化：T0/T1/T2→True，T3→脚本可读，T4/无档→False。
 断路器 3 连拒 / 50 窗口 10 拒、OVERRIDE_CAP=10、审计 jsonl 语义不变。
+
+#292 裁决模型缺省回落：未配专用 proxy.review.model 时装配层（agent.py）直接
+注入主模型为裁决模型（构造失败同样回落主模型 + 告警）；配了专用模型但运行时
+不可用（调用重试全败 / 输出不可解析）且 state 带主模型回落引用
+（PROXY_REVIEW_FALLBACK_MODEL_KEY，agent.py 注入）时，回落主模型裁决——
+一次性告警 + 审计注记「使用主模型回落裁决」，不再静默全 deny。无任何回落
+模型可用时 D7 fail-closed 语义不变（重试全败仍 deny）。专用模型给出真实
+裁决（含真实 deny）永不触发回落。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
 from datetime import datetime, timezone
@@ -84,6 +93,8 @@ from src.proxy_decide import (
 from src.proxy_policy import TIER_N, TIER_S, judge_command_full
 from src.tool_call import arg_value, command
 
+logger = logging.getLogger(__name__)
+
 _REVIEW_CACHE: dict[str, dict] = {}
 _CACHE_LIMIT = 1000
 # #21: 一次性覆盖每线程上限（同任务 10 条；第 11 次 deny 回落 ask、不再提供覆盖入口）
@@ -93,6 +104,12 @@ _VERDICT_ENUM = ("safe", "risky", "dangerous")
 _CONFIDENCE_ENUM = ("high", "medium", "low")
 # #149 工单 02: state 内 N 档流水线裁决缓存桶（tid -> sig -> record，纯内存）
 _PIPELINE_DECISIONS_KEY = "proxy_pipeline_decisions"
+# #292: 专用裁决模型运行时不可用时的回落引用（主模型客户端），由 agent.py 装配层
+# 写入（仅「配了专用模型且与主模型不同」时注入）；None / 缺失 = 无回落可用
+# （D7 fail-closed 语义不变：重试全败仍 deny，test_llm_unavailable_fail_closed_deny 零回归）。
+PROXY_REVIEW_FALLBACK_MODEL_KEY = "proxy_review_fallback_model"
+# #292: 回落一次性告警的 state 内去重旗标（防日志刷屏；state 隔离 = 每次 app 运行一次）
+_FALLBACK_WARNED_KEY = "proxy_review_fallback_warned"
 _GLOB_CHARS = frozenset("*?[")
 _USER_ROLES = frozenset({"human", "user"})
 _TOOL_ROLES = frozenset({"tool"})
@@ -887,6 +904,50 @@ def _decide_verdict(cfg: dict, model: object, prompt: str) -> tuple[dict, str]:
     return verdict, ""
 
 
+def _model_label(model: object) -> str:
+    """#292: 模型客户端的可读标识（告警用）：model_name/model/name 属性优先，缺省类名。"""
+    for attr in ("model_name", "model", "name"):
+        val = getattr(model, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return type(model).__name__
+
+
+def _decide_with_fallback(
+    cfg: dict, model: object, prompt: str, fallback: object, state: dict
+) -> tuple[dict, str]:
+    """#292: 专用裁决模型拿不到可用裁决 → 回落主模型裁决（一次性告警 + 审计注记）。
+
+    触发条件（同时满足）：存在回落模型 且 与专用模型非同一对象 且 专用模型裁决
+    为空（调用重试全败 或 输出不可解析 = 专用模型未配好/配错/不可用）。任一
+    不满足 → 原样返回 verdict/note：D7 fail-closed 语义不变（无回落模型时
+    重试全败仍 deny，tests/test_proxy_pipeline.py::test_llm_unavailable_fail_closed_deny
+    钉的就是该边界，零回归）。
+
+    告警每 state 一次（_FALLBACK_WARNED_KEY 去重，防日志刷屏）；回落成功时
+    note 标注「使用主模型回落裁决」随审计行落盘（验收 4：用户可感知）。
+    专用模型给出真实裁决（safe/risky/dangerous，含真实 deny）不触发回落——
+    回落只针对「模型不可用」，不推翻模型的真实判断。
+    """
+    verdict, note = _decide_verdict(cfg, model, prompt)
+    if verdict or fallback is None or fallback is model:
+        return verdict, note
+    already_warned = isinstance(state, dict) and bool(state.get(_FALLBACK_WARNED_KEY))
+    if not already_warned:
+        if isinstance(state, dict):
+            state[_FALLBACK_WARNED_KEY] = True
+        logger.warning(
+            "专用裁决模型 %s 不可用（%s），使用主模型回落裁决；"
+            "请检查 jarvis.json proxy.review.model 的模型 ID / 鉴权配置",
+            _model_label(model),
+            note,
+        )
+    fb_verdict, _fb_note = _decide_verdict(cfg, fallback, prompt)
+    if fb_verdict:
+        return fb_verdict, "使用主模型回落裁决（专用裁决模型不可用：%s）" % note
+    return {}, note + "；主模型回落亦失败，fail-closed 拒绝"
+
+
 def proxy_neutral_pipeline(
     state: dict,
     args: dict,
@@ -1024,7 +1085,10 @@ def proxy_neutral_pipeline(
             task_id=task_id, task_context=task_context,
             requester=requester, script_text=script_text,
         )
-        verdict, note = _decide_verdict(cfg, model, prompt)
+        verdict, note = _decide_with_fallback(
+            cfg, model, prompt,
+            state.get(PROXY_REVIEW_FALLBACK_MODEL_KEY), state,
+        )
     vf = verdict_fields(verdict)
     if hits:
         outcome = "ask"  # 地板命中 = 唯一问人路径

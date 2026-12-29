@@ -11,6 +11,7 @@ neutral_as 旋钮（n/s/s-no-structural，S/D 档不动 D6）、裁决缓存去�
 """
 
 import json
+import logging
 import os
 import shutil
 import uuid
@@ -512,4 +513,99 @@ def test_file_cache_signature_tool_isolation(env):
     res = pr.proxy_neutral_pipeline(state, args, tool="write_file")
     assert res["cache_hit"] is True
     assert model.calls == 2
+
+
+# ---------- #292: 专用裁决模型不可用 → 主模型回落（告别静默全 deny） ----------
+# 边界裁量（与 D7 / test_llm_unavailable_fail_closed_deny 的关系）：
+# - 无回落模型（fallback 键缺失/None/与专用模型同对象）→ 重试全败仍 deny，
+#   D7 fail-closed 语义不变（上方 test_llm_unavailable_fail_closed_deny 原样绿）；
+# - 有回落模型且专用模型拿不到可用裁决（重试全败/输出不可解析）→ 回落主模型；
+# - 专用模型给出真实裁决（safe/risky/dangerous）→ 永不回落（不推翻真实判断）。
+
+
+def test_292_dedicated_unavailable_falls_back_to_main(env, caplog):
+    """验收 2：专用模型重试全败 → 回落主模型裁决（allow），审计注记 + 一次性告警。"""
+    broken = FakeModel(content="", error=RuntimeError("boom"))
+    main = FakeModel(SAFE_JSON)
+    io, state = _make_state(env, broken, retries=3, audit="audit_292fb.jsonl")
+    state[pr.PROXY_REVIEW_FALLBACK_MODEL_KEY] = main
+    with caplog.at_level(logging.WARNING, logger="src.proxy_reviewer"):
+        res = _run(state, N_CMD)
+    assert res["outcome"] == "allow"  # 主模型裁决 safe → allow（非 deny 非 ask）
+    assert res["ai_used"] is True
+    assert broken.calls == 3  # 专用模型重试全败（既有重试语义不变）
+    assert main.calls == 1  # 主模型回落裁决一次
+    assert res["record"]["verdict"] == "safe"  # 审计字段取自主模型裁决
+    assert "使用主模型回落裁决" in res["record"]["note"]
+    lines = _audit_lines(Path(env.tmp) / "audit_292fb.jsonl")
+    assert len(lines) == 1
+    assert lines[0]["outcome"] == "allow" and lines[0]["verdict"] == "safe"
+    assert "使用主模型回落裁决" in lines[0]["note"]  # 验收 4：审计可感知
+    warns = [r for r in caplog.records if "使用主模型回落裁决" in r.getMessage()]
+    assert len(warns) == 1
+
+
+def test_292_fallback_warning_once_per_state(env, caplog):
+    """验收 4：同 state 多次回落 → 告警仅一次（防日志刷屏），裁决均走主模型。"""
+    broken = FakeModel(content="", error=RuntimeError("boom"))
+    main = FakeModel(SAFE_JSON)
+    io, state = _make_state(env, broken, audit="audit_292once.jsonl")
+    state[pr.PROXY_REVIEW_FALLBACK_MODEL_KEY] = main
+    with caplog.at_level(logging.WARNING, logger="src.proxy_reviewer"):
+        r1 = _run(state, "curl http://a.example")
+        r2 = _run(state, "curl http://b.example")
+    assert r1["outcome"] == "allow" and r2["outcome"] == "allow"
+    assert main.calls == 2  # 每条命令都实际由主模型裁决
+    warns = [r for r in caplog.records if "使用主模型回落裁决" in r.getMessage()]
+    assert len(warns) == 1
+
+
+def test_292_fallback_also_unavailable_still_deny(env):
+    """验收 3 / D7 地板：主模型回落亦失败 → 仍 deny（无任何可用模型时 fail-closed）。"""
+    broken = FakeModel(content="", error=RuntimeError("boom"))
+    broken_fb = FakeModel(content="", error=RuntimeError("boom2"))
+    io, state = _make_state(env, broken, retries=3, audit="audit_292both.jsonl")
+    state[pr.PROXY_REVIEW_FALLBACK_MODEL_KEY] = broken_fb
+    res = _run(state, N_CMD)
+    assert res["outcome"] == "deny"
+    assert res["record"]["verdict"] == ""
+    assert "fail-closed" in res["record"]["note"]
+    assert "主模型回落亦失败" in res["record"]["note"]
+    assert broken.calls == 3 and broken_fb.calls == 3
+
+
+def test_292_real_verdict_not_overridden_by_fallback(env):
+    """验收 3：专用模型给出真实裁决（risky → deny）→ 不回落（真实 deny 非「不可用」）。"""
+    dedicated = FakeModel(RISKY_JSON)
+    main = FakeModel(SAFE_JSON)
+    io, state = _make_state(env, dedicated, audit="audit_292real.jsonl")
+    state[pr.PROXY_REVIEW_FALLBACK_MODEL_KEY] = main
+    res = _run(state, N_CMD)
+    assert res["outcome"] == "deny"
+    assert res["record"]["verdict"] == "risky"
+    assert main.calls == 0  # 有真实裁决 → 回落不触发
+
+
+def test_292_parse_failure_also_falls_back(env):
+    """验收 2：专用模型输出不可解析（配错模型常表现为非 JSON 输出）→ 同样回落主模型。"""
+    garbage = FakeModel(content="抱歉，我只会聊天，不会输出 JSON。")
+    main = FakeModel(SAFE_JSON)
+    io, state = _make_state(env, garbage, audit="audit_292parse.jsonl")
+    state[pr.PROXY_REVIEW_FALLBACK_MODEL_KEY] = main
+    res = _run(state, N_CMD)
+    assert res["outcome"] == "allow"
+    assert garbage.calls == 1  # 解析失败不重试（有输出但不可解析）
+    assert main.calls == 1
+    assert "使用主模型回落裁决" in res["record"]["note"]
+
+
+def test_292_fallback_same_object_as_model_no_self_loop(env):
+    """防御：回落键 == 专用模型自身（装配层误注入）→ 不自回落，行为 = 无回落。"""
+    broken = FakeModel(content="", error=RuntimeError("boom"))
+    io, state = _make_state(env, broken, retries=3, audit="audit_292self.jsonl")
+    state[pr.PROXY_REVIEW_FALLBACK_MODEL_KEY] = broken  # 同对象
+    res = _run(state, N_CMD)
+    assert res["outcome"] == "deny"
+    assert broken.calls == 3  # 无额外调用（不自回落）
+    assert "使用主模型回落裁决" not in res["record"]["note"]
 
