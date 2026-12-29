@@ -56,3 +56,69 @@ def test_subagent_specs_carry_sanitize_middleware():
         default_deny_middleware=object(),
     )
     assert any(isinstance(mw, SanitizeHistoryMiddleware) for mw in perms_agent[0]["middleware"])
+
+
+# ---- #287 子代理显式工具白名单（收口 goal/MCP 工具继承泄漏） ----
+
+GOAL_TOOL_NAMES = frozenset({"create_goal", "complete_goal", "get_goal", "update_goal"})
+# main-only 工具代表名（agent.py _build_main_tools 注入位：quick_search + MCP + goal×4）
+MAIN_ONLY_NAMES = GOAL_TOOL_NAMES | {"quick_search", "git_get_file"}
+
+
+def _fake_tool(name: str):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(name=name)
+
+
+def _spec_tool_names(spec) -> set:
+    return {getattr(t, "name", str(t)) for t in spec.get("tools", [])}
+
+
+def test_knowledge_keeper_spec_declares_explicit_empty_tools():
+    """#287: knowledge_keeper 必须显式声明 tools 键且白名单为空（文件工具由
+    FilesystemMiddleware 后端默认供给）。deepagents/subagent_hitl 选择语义：
+    缺 tools 键 = 继承主代理全量工具 → goal/MCP/quick_search 越权进子代理。"""
+    from src.subagents import build_knowledge_keeper
+
+    spec = build_knowledge_keeper()
+    assert "tools" in spec, "缺 tools 键 = 继承主代理全量工具（#287 泄漏根因）"
+    assert spec["tools"] == []
+    assert not (_spec_tool_names(spec) & MAIN_ONLY_NAMES)
+
+
+def test_researcher_spec_tools_are_explicit_whitelist():
+    """#287 回归钉：researcher 的 tools 为显式列表（search+wiki+rag 形态），
+    只含传入工具，不含 goal/MCP 工具。"""
+    from src.subagents import build_researcher
+
+    spec = build_researcher(
+        search_tools=[_fake_tool("search_a")],
+        wiki_tools=[_fake_tool("vault_links")],
+    )
+    assert _spec_tool_names(spec) == {"search_a", "vault_links"}
+    assert not (_spec_tool_names(spec) & MAIN_ONLY_NAMES)
+
+
+def test_subagent_tool_selection_excludes_main_only_tools():
+    """#287 验收口径：按 deepagents 选择语义（有 tools 键 → 用 spec 的；否则继承
+    主工具，graph.py:728 同款），researcher / knowledge_keeper / config 自定义
+    三类子代理选出的工具集均不含 goal/MCP 工具。"""
+    from src.config_agents import build_config_subagents
+    from src.subagents import build_knowledge_keeper, build_researcher
+
+    main_tools = [_fake_tool(n) for n in sorted(MAIN_ONLY_NAMES)]
+    specs = [
+        build_researcher(search_tools=[_fake_tool("search_a")]),
+        build_knowledge_keeper(),
+        *build_config_subagents(
+            {"my_agent": {"description": "d", "system_prompt": "p"}},
+            default_deny_middleware=object(),
+        ),
+    ]
+    for spec in specs:
+        tools = spec["tools"] if "tools" in spec else main_tools
+        names = {getattr(t, "name", str(t)) for t in tools}
+        assert not (names & MAIN_ONLY_NAMES), (
+            f"{spec['name']} 选出 main-only 工具: {sorted(names & MAIN_ONLY_NAMES)}"
+        )
