@@ -1,0 +1,10 @@
+........................................................................ [ 66%]
+....................................                                     [100%]
+============================== warnings summary ===============================
+..\..\..\python_env\Lib\site-packages\google\genai\types.py:42
+  D:\python_env\Lib\site-packages\google\genai\types.py:42: DeprecationWarning: '_UnionGenericAlias' is deprecated and slated for removal in Python 3.17
+    VersionedUnionType = Union[builtin_types.UnionType, _UnionGenericAlias]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+108 passed, 1 warning in 53.35s
+pytest exit: 0

@@ -1,0 +1,108 @@
+
+[check] ruff: D:\python_env\python.exe D:\Python Project\jarvis-worktrees\issue-337\.engineering-kit\python-style
+C901 `build_doctor_report` is too complex (11 > 10)
+  --> src\gui\doctor.py:38:5
+   |
+38 | def build_doctor_report(
+   |     ^^^^^^^^^^^^^^^^^^^
+39 |     config: Config,
+40 |     *,
+   |
+
+C901 `_turn_worker` is too complex (11 > 10)
+   --> src\gui\runtime.py:624:9
+    |
+623 |     # ---- worker（worker 线程；只 emit 信号 + 调 runtime，不碰 widget）
+624 |     def _turn_worker(
+    |         ^^^^^^^^^^^^
+625 |         self,
+626 |         tid: str,
+    |
+
+C901 `_build_row` is too complex (13 > 10)
+   --> src\gui\scheduler_panel.py:304:9
+    |
+302 |         self._refresh_proposals()
+303 |
+304 |     def _build_row(self, row: dict) -> QWidget:
+    |         ^^^^^^^^^^
+305 |         """两行布局：上 = 勾选 + 名称/cron + 按钮；下（工单 05）= 历史列 dim 小字（tooltip 全量）。"""
+306 |         w = QWidget()
+    |
+
+C901 `_proxy_action` is too complex (13 > 10)
+   --> src\permissions.py:555:5
+    |
+555 | def _proxy_action(
+    |     ^^^^^^^^^^^^^
+556 |     state: dict, tool: str, value, action: str, args: dict | None = None,
+557 |     request: object = None,
+    |
+
+C901 `_record_proxy_decision` is too complex (11 > 10)
+    --> src\permissions.py:1213:9
+     |
+1211 |         )
+1212 |
+1213 |     def _record_proxy_decision(self, view: ToolCallView, action: str) -> None:
+     |         ^^^^^^^^^^^^^^^^^^^^^^
+1214 |         """#55: S/D 落账单一 choke point——block() 在工具执行时运行。
+     |
+
+C901 `floor_hits` is too complex (11 > 10)
+  --> src\proxy_decide.py:83:5
+   |
+83 | def floor_hits(
+   |     ^^^^^^^^^^
+84 |     tool: str,
+85 |     args: object,
+   |
+
+C901 `proxy_neutral_pipeline` is too complex (18 > 10)
+   --> src\proxy_reviewer.py:951:5
+    |
+951 | def proxy_neutral_pipeline(
+    |     ^^^^^^^^^^^^^^^^^^^^^^
+952 |     state: dict,
+953 |     args: dict,
+    |
+
+C901 `validate_task_data` is too complex (23 > 10)
+   --> src\scheduler.py:328:5
+    |
+328 | def validate_task_data(
+    |     ^^^^^^^^^^^^^^^^^^
+329 |     data: dict,
+330 |     schedules_dir=None,
+    |
+
+C901 `_make_editor` is too complex (11 > 10)
+   --> tests\test_sched_panel_editor.py:242:5
+    |
+242 | def _make_editor(monkeypatch, preset):
+    |     ^^^^^^^^^^^^
+243 |     '''TaskEditorDialog 子类：exec 接缝 = 按 preset 填框 + save；成功返回
+244 |     QDialog.Accepted，校验失败返回 0（框保持打开，错误行显红字可断言）。'''
+    |
+
+Found 9 errors.
+[check] ruff: exit 1
+
+[check] complexity-gate: D:\python_env\python.exe D:\Python Project\jarvis-worktrees\issue-337\scripts\lint_gate.py
+[lint-gate] OK：基线 9 项 C901，无新增违规
+[check] complexity-gate: exit 0
+
+[check] pytest-targeted: D:\python_env\python.exe -m pytest tests/test_tui_format.py tests/test_tui.py tests/test_tui_content_hierarchy.py tests/test_tui_markdown_theme.py -q
+........................................................................ [ 66%]
+....................................                                     [100%]
+============================== warnings summary ===============================
+..\..\..\python_env\Lib\site-packages\google\genai\types.py:42
+  D:\python_env\Lib\site-packages\google\genai\types.py:42: DeprecationWarning: '_UnionGenericAlias' is deprecated and slated for removal in Python 3.17
+    VersionedUnionType = Union[builtin_types.UnionType, _UnionGenericAlias]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+108 passed, 1 warning in 53.30s
+[check] pytest-targeted: exit 0
+
+[check] FAILED: ruff
+check exit: 1
