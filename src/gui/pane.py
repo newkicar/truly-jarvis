@@ -483,6 +483,19 @@ class ChatPane(QScrollArea):
         self.stick = True
         self.snap_to_bottom()
 
+    def rerender_markdown(self) -> None:
+        """#304：主题切换轻量重渲——遍历布局内 ReflowLabel 重跑 source 闭包
+        （md_to_qt_html 按当前 token 重取色，内联样式 HTML 跟随新色板）。
+
+        明确不复用 rebuild_from_records：重建会销毁停车审批卡（_clear_content
+        全清）并清空流式缓冲（_ai_buf），主题切换是纯换色场景，轻量重渲零副作用。
+        用户气泡/子代理行同为 ReflowLabel，重渲幂等无害；占位/思考块/工具行
+        （非 ReflowLabel 直子）不受影响。"""
+        for i in range(self._vbox.count() - 1):  # 末位 spacer 恒排除
+            w = self._vbox.itemAt(i).widget()
+            if w is not None and isinstance(w, ReflowLabel):
+                w.render()
+
     # ---- 粘底状态机
     def _at_bottom(self, tol: int = 4) -> bool:
         sb = self.verticalScrollBar()

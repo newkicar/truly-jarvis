@@ -1109,6 +1109,16 @@ class MainWindow(QMainWindow):
         for t, act in self._theme_items.items():
             act.setChecked(t == theme)
 
+        # #304：切主题后气泡即时重渲染——内联样式 HTML（语义色注入 + 代码块 deep/text）
+        # 停留旧色板，遍历 panes 调 rerender_markdown 按新 token 重取色。
+        # 单 pane try/except 隔离照抄 _apply_font_scale 先例（重渲是增强，失败不阻塞）；
+        # 明确不复用 rebuild_from_records——重建会销毁停车审批卡（D3-3）。
+        for p in list(self.panes.values()):
+            try:
+                p.rerender_markdown()
+            except Exception:  # noqa: BLE001 — 重渲是增强，单 pane 失败不阻塞整体
+                pass
+
         self._refresh_mode_badges()
         self._apply_running_badge(self._running_badge_state)
 
