@@ -84,7 +84,7 @@ async def test_queue_serializes_turns_during_drain():
         await pilot.pause()
         await _type_and_enter(pilot, "第二条")
         # 此刻门必须仍被持有（drain 未结束），第二条只能排队
-        assert app.thread_id in app._turn_gate_threads, "第二条入口时门已释放"
+        assert app._turn_gate.is_running(app.thread_id), "第二条入口时门已释放"
         assert _queued(app, app.thread_id) == ["第二条"], "第二条未入 FIFO 队列"
         assert agent._calls == 1, "第二条抢跑"
         # 门释放（drain 完成）→ FIFO 重投递
@@ -111,7 +111,7 @@ async def test_double_esc_during_drain_no_implicit_undo():
         await pilot.pause()
         # drain 结束后也无迟到的撤回（撤回只可能由 action_cancel 空闲路径触发；
         # prime 保留但无第四次按下 → 不产生撤回）
-        await _poll(pilot, lambda: not app._turn_gate_threads, msg="门未释放")
+        await _poll(pilot, lambda: not app._turn_gate.running_threads(), msg="门未释放")
         await pilot.pause()
         log = pilot.app.query_one(CopyableRichLog)
         assert "正在撤回" not in _joined(log)
@@ -130,12 +130,12 @@ async def test_new_session_drops_queued_message():
         app.action_cancel()  # Esc#2 实际取消（drain 收尾）
         await pilot.pause()
         await _type_and_enter(pilot, "第二条")
-        assert app.thread_id in app._turn_gate_threads, "第二条入口时门已释放"
+        assert app._turn_gate.is_running(app.thread_id), "第二条入口时门已释放"
         old_tid = app.thread_id
         assert _queued(app, old_tid) == ["第二条"], "第二条未入 FIFO 队列"
         app.action_new_session()
         # 旧 thread 的门在旧 TurnPresenter finally 释放 → 排队消息作废
-        await _poll(pilot, lambda: old_tid not in app._turn_gate_threads, msg="旧 thread 门未释放")
+        await _poll(pilot, lambda: not app._turn_gate.is_running(old_tid), msg="旧 thread 门未释放")
         await pilot.pause()
         assert agent._calls == 1, "旧 thread 排队消息被重投递"
 
@@ -191,12 +191,12 @@ async def test_yolo_background_gate_release_keeps_queue():
         app.action_cancel()  # Esc#2 实际取消（drain 收尾）
         await pilot.pause()
         await _type_and_enter(pilot, "第二条")
-        assert "tyolo" in app._turn_gate_threads, "第二条入口时门已释放"
+        assert app._turn_gate.is_running("tyolo"), "第二条入口时门已释放"
         assert _queued(app, "tyolo") == ["第二条"], "第二条未入 FIFO 队列"
         app.action_new_session()
         await _poll(
             pilot,
-            lambda: "tyolo" not in app._turn_gate_threads and "tyolo" not in app._bg_turns,
+            lambda: not app._turn_gate.is_running("tyolo") and "tyolo" not in app._bg_turns,
             msg="门/bg 标记未释放",
         )
         await pilot.pause()
@@ -220,7 +220,7 @@ async def test_switch_back_to_yolo_session_redelivers_queue():
         app.action_new_session()
         await _poll(
             pilot,
-            lambda: "tyolo" not in app._turn_gate_threads and "tyolo" not in app._bg_turns,
+            lambda: not app._turn_gate.is_running("tyolo") and "tyolo" not in app._bg_turns,
             msg="门未释放",
         )
         app._switch_session("tyolo")
@@ -238,17 +238,20 @@ class _ModelStub:
 
 @pytest.mark.asyncio
 async def test_model_command_queues_when_gate_held():
-    """#111/tui-ux7: /model 属回合门命令集——门持有时 FIFO 排队（不 dispatch、不启动流式）。"""
+    """#111/#316: /model 属回合门命令集——门持有时入独立命令队列（重发语义，
+    回合结束后重投执行），不进插队缓存 registry（#300 方案 A 双通道）。"""
     app = JarvisApp(None, FakeAgent(), {"default": "ask", "tools": {}})
     tid = app.thread_id
-    app._turn_gate_threads.add(tid)
+    app._turn_gate.try_start(tid, "placeholder")  # 持门禁（不起 worker，仅占门）
     try:
         async with app.run_test() as pilot:
             await _type_and_enter(pilot, "/model")
             await pilot.pause()
-            assert _queued(app, tid) == ["/model"]
+            # #316 双通道：gated 命令 → 命令队列；不进插队缓存 registry
+            assert app._turn_gate.queued_texts(tid) == ["/model"]
+            assert app._queue.count(tid) == 0, "gated 命令不得进插队缓存 registry"
     finally:
-        app._turn_gate_threads.discard(tid)
+        app._turn_gate.release(tid)
     assert app.agent._calls == 0, "门持有时不应触发流式/分发"
 
 

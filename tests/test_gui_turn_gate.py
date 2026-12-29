@@ -1,5 +1,5 @@
 """工单 01 — 每 thread 回合门 + FIFO 队列（纯逻辑）。"""
-from src.gui.turn_gate import TurnGate
+from src.turn_gate import TurnGate
 
 
 def test_start_when_idle_admits():

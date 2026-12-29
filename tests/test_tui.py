@@ -1568,10 +1568,10 @@ async def test_esc_three_fast_primes_undo_survives_gate_release():
         app.action_cancel()  # Esc#3 门占用 → 撤回被拒，prime 保留
         # 门释放（drain 收尾 finally 释门，清阶段位、保留 prime）
         deadline = time.monotonic() + 15
-        while app.thread_id in app._turn_gate_threads and time.monotonic() < deadline:
+        while app._turn_gate.is_running(app.thread_id) and time.monotonic() < deadline:
             await pilot.pause()
             await asyncio.sleep(0.05)
-        assert app.thread_id not in app._turn_gate_threads, "drain 收尾未释门"
+        assert not app._turn_gate.is_running(app.thread_id), "drain 收尾未释门"
         app.action_cancel()  # 门开后单 Esc：隐式撤回上一轮
         joined = await _wait_for_text(pilot, "已撤回")
         assert "已撤回 1 条消息" in joined
@@ -1662,16 +1662,16 @@ async def test_compact_gated_in_tui():
     async with app.run_test() as pilot:
         await _type_and_enter(pilot, "/compact")
         deadline = time.monotonic() + 15
-        while app.thread_id not in app._turn_gate_threads and time.monotonic() < deadline:
+        while not app._turn_gate.is_running(app.thread_id) and time.monotonic() < deadline:
             await pilot.pause()
             await asyncio.sleep(0.05)
-        assert app.thread_id in app._turn_gate_threads, "/compact 应立即加门"
+        assert app._turn_gate.is_running(app.thread_id), "/compact 应立即加门"
         agent._release.set()
         deadline = time.monotonic() + 15
-        while app.thread_id in app._turn_gate_threads and time.monotonic() < deadline:
+        while app._turn_gate.is_running(app.thread_id) and time.monotonic() < deadline:
             await pilot.pause()
             await asyncio.sleep(0.05)
-        assert app.thread_id not in app._turn_gate_threads, "门应在 /compact 完成后释放"
+        assert not app._turn_gate.is_running(app.thread_id), "门应在 /compact 完成后释放"
         assert agent.updated is not None, "compact 成功应写回状态"
         joined = "".join(ln.text for ln in pilot.app.query_one(CopyableRichLog).lines)
         assert "已压缩上下文" in joined
