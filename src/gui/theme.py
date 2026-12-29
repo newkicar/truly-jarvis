@@ -33,6 +33,12 @@ _FONT_SIZE_RE = re.compile(r"font-size: (\d+)px")
 # 键即 QSS 模板里的 $占位。色值来自 taste-skill library/app.json 两风格
 # （true-black-flat / framed-sheet），按 JARVIS 面（冷底 + 天空蓝）微调；
 # 两主题共享同一 accent 色系（暗侧亮、明侧深）保证「一个产品一张脸」。
+#
+# #320 语义角色 token（规范 docs/specs/2026-12-29-semantic-visual-system.md §5.2，
+# 值逐字取表勿改；机器可读契约 docs/specs/semantic_roles.json gui_token_values）：
+# - agent=代理身份（≠accent：语义独立，Primer fg.link/fg.accent 先例；6/7 主题同值属巧合）
+# - user=用户身份 / tool=工具调用身份 / path=路径与文件
+# - ok 收敛为遗留别名（D4）：工具成功符号一律用 positive，ok 不得新增消费点。
 TOKENS: dict[str, dict] = {
     "dark": {
         "ground": "#0c0d0f",      # 冷近黑（监视器/代理温度）
@@ -50,7 +56,11 @@ TOKENS: dict[str, dict] = {
         "positive": "#4fc386",
         "negative": "#e5566f",
         "warning": "#e5a93b",
-        "ok": "#6fbf8f",         # 工具成功
+        "ok": "#6fbf8f",         # 遗留别名（D4 收敛）：成功符号用 positive
+        "agent": "#4cb3f0",      # 代理身份（§5.2）
+        "user": "#56c1d3",       # 用户身份
+        "tool": "#45c2ae",       # 工具调用身份
+        "path": "#a78bfa",       # 路径/文件
         "user_bg": "#16232e",    # 冷蓝步进（「你」气泡）
         "ai_bg": "#15171a",       # （= surface，「代理」气泡）
         "primary_bg": "#e8e8e8",  # 反相主按钮（move）
@@ -77,6 +87,10 @@ TOKENS: dict[str, dict] = {
         "negative": "#c4242a",
         "warning": "#92400e",
         "ok": "#2e7d5b",
+        "agent": "#2f6f9f",      # 深一档保对比（§7 light 规则）
+        "user": "#0e7490",
+        "tool": "#0f766e",
+        "path": "#6f42c1",
         "user_bg": "#e8f0f6",
         "ai_bg": "#ffffff",
         "primary_bg": "#1a1a1a",  # 近黑主按钮（move 的明侧）
@@ -104,6 +118,10 @@ TOKENS: dict[str, dict] = {
         "negative": "#f7768e",
         "warning": "#e0af68",
         "ok": "#4fd6be",
+        "agent": "#7aa2f7",      # 原生 palette：blue / cyan / teal / magenta
+        "user": "#7dcfff",
+        "tool": "#73daca",
+        "path": "#bb9af7",
         "user_bg": "#28345e",
         "ai_bg": "#24283b",
         "primary_bg": "#c0caf5",
@@ -130,6 +148,10 @@ TOKENS: dict[str, dict] = {
         "negative": "#bf616a",
         "warning": "#d8a657",
         "ok": "#87c7c1",
+        "agent": "#81a1c1",      # 原生 frost 族（D3：亮度阶梯，身份靠结构）
+        "user": "#88c0d0",
+        "tool": "#8fbcbb",
+        "path": "#b48ead",
         "user_bg": "#353f52",
         "ai_bg": "#3b4252",
         "primary_bg": "#d8dee9",
@@ -156,6 +178,10 @@ TOKENS: dict[str, dict] = {
         "negative": "#cc241c",
         "warning": "#d79921",
         "ok": "#8ec07c",
+        "agent": "#458588",      # 暖调无青成员（D3）：bright_blue 代 user、bright_aqua 代 tool
+        "user": "#83a598",
+        "tool": "#8ec07c",
+        "path": "#d3869b",
         "user_bg": "#243134",
         "ai_bg": "#282828",
         "primary_bg": "#ebdbb4",
@@ -182,6 +208,10 @@ TOKENS: dict[str, dict] = {
         "negative": "#ff5555",
         "warning": "#ffb86c",
         "ok": "#8be9fd",
+        "agent": "#bd93f9",      # 原 palette 无蓝/teal（D3）：紫=身份槽、cyan=user
+        "user": "#8be9fd",
+        "tool": "#6272a4",       # 妥协位（备选 #f1fa8c，#322 实测把关）
+        "path": "#ff79c6",
         "user_bg": "#363a54",
         "ai_bg": "#343743",
         "primary_bg": "#f8f8f2",
@@ -208,6 +238,10 @@ TOKENS: dict[str, dict] = {
         "negative": "#f38ba8",
         "warning": "#fab387",
         "ok": "#94e2d5",
+        "agent": "#89b4fa",      # 原生 Mocha：blue / sky / teal / mauve
+        "user": "#89dceb",
+        "tool": "#94e2d5",       # D4 陷阱：与 ok 同值——成功符号必须用 positive
+        "path": "#cba6f7",
         "user_bg": "#2a2b45",
         "ai_bg": "#313244",
         "primary_bg": "#cdd6f4",
@@ -247,7 +281,9 @@ QLabel#report-label { color: $text; font-size: 12px; }
 QLabel#bub-user { background-color: $user_bg; color: $text; border-radius: 8px; padding: 6px; }
 QLabel#bub-ai { background-color: $ai_bg; color: $text; border-radius: 8px; padding: 6px; }
 QLabel#line-sub { color: $warning; font-size: 12px; }
-QLabel#tool-line { color: $ok; font-size: 12px; }
+/* #320：工具行缺省色 = tool 身份 token（原 ok 遗留，D4 收敛）；
+   摘要行内部拆色（✓/✗/名/args/输出）走内联 token HTML（md_render #304 同法）。 */
+QLabel#tool-line { color: $tool; font-size: 12px; }
 QLabel#tool-line[err="true"] { color: $negative; }
 QLabel#tool-detail { color: $muted; font-size: 12px; }
 QLabel#thinking-body { color: $faint; font-size: 11px; }

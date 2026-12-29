@@ -62,10 +62,9 @@ IMMEDIATE_SLASH = frozenset(
 # ---- #141：MCP 菜单动态重填 + 逐 server 连通性探测（内核 src/mcps.py；线程先例 wizard.py）
 _MCP_PROBE_TTL = 30.0          # 新鲜缓存秒数：TTL 内重开菜单零 I/O
 _MCP_PROBE_TIMEOUT = 5.0      # 单 server 探测超时（秒）
-_MCP_STATUS_COLORS = {"ok": "#2ea043", "error": "#d1242f", "timeout": "#d1242f",
-                      "disabled": "#8b949e"}
-_MCP_NOT_INJECTED_COLOR = "#d29922"  # ○ 已配置、未加载进 agent（#160 起：mcp_enabled=false 配置关闭态）
-_MCP_PENDING_COLOR = "#8b949e"       # 探测中…
+# #320：状态色迁移到主题 token（原硬编码 hex 字典删除，规范 §5.3）——
+# ok→positive · error/timeout→negative · disabled/探测中→muted · 未加载进 agent→warning。
+# 取色一律在调用时经 theme.current_tokens()（_mcp_row_state 内），模块级常量会冻结主题。
 
 
 class _McpProbeEvents(QObject):
@@ -822,22 +821,27 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _mcp_row_state(raw, result, injected: bool):
-        """五态映射：(mark, color, suffix, tool_rows, tooltip)。"""
+        """五态映射：(mark, color, suffix, tool_rows, tooltip)。
+
+        #320：色值取当前主题 token（调用时读取，切主题/重开菜单即跟随新色板）。"""
+        from src.gui import theme as _theme_mod
+
+        tok = _theme_mod.current_tokens()
         enabled_flag = raw.get("enabled", True) if isinstance(raw, dict) else True
         if not enabled_flag or (result is not None and result.status == "disabled"):
-            return ("⊘", _MCP_PENDING_COLOR, "（已停用）", ["（已停用）"], "")
+            return ("⊘", tok["muted"], "（已停用）", ["（已停用）"], "")
         if not injected:
-            return ("○", _MCP_NOT_INJECTED_COLOR, "（已配置，未加载进 agent）", ["（未加载进 agent）"], "")
+            return ("○", tok["warning"], "（已配置，未加载进 agent）", ["（未加载进 agent）"], "")
         if result is None:
-            return ("○", _MCP_PENDING_COLOR, "（探测中…）", ["（探测中…）"], "")
+            return ("○", tok["muted"], "（探测中…）", ["（探测中…）"], "")
         if result.status == "ok":
             n = len(result.tool_names)
             suffix = f"（可用 · {n} 工具）" if n else "（可用）"
             rows = [f"✓ {t}" for t in result.tool_names] or ["（无工具）"]
-            return ("●", _MCP_STATUS_COLORS["ok"], suffix, rows, "")
+            return ("●", tok["positive"], suffix, rows, "")
         if result.status == "timeout":
             tip = result.error or f"探测超时（{_MCP_PROBE_TIMEOUT:g}s）"
-            return ("✗", _MCP_STATUS_COLORS["timeout"], f"（超时 {_MCP_PROBE_TIMEOUT:g}s）",
+            return ("✗", tok["negative"], f"（超时 {_MCP_PROBE_TIMEOUT:g}s）",
                     ["✗ （工具列表不可用）"], tip)
         first = ""
         for line in (result.error or "").splitlines():
@@ -848,7 +852,7 @@ class MainWindow(QMainWindow):
         if len(first) > 60:
             first = first[:60] + "…"
         suffix = f"（不可用：{first}）" if first else "（不可用）"
-        return ("✗", _MCP_STATUS_COLORS["error"], suffix, ["✗ （工具列表不可用）"], result.error or "")
+        return ("✗", tok["negative"], suffix, ["✗ （工具列表不可用）"], result.error or "")
 
     def _populate_mcp_menu(self, menu) -> None:
         menu.clear()
@@ -1293,17 +1297,23 @@ class MainWindow(QMainWindow):
         from src.gui import theme as _theme_mod
 
         tok = _theme_mod.current_tokens()
-        html = f'<span style="color: {tok["ok"]}; font-weight: bold;">[{"Plan" if mode == "plan" else "Act"}]</span>'
+        # #320 / D6 徽章拆色（对齐 TUI）：[Act]=agent 身份族、[Plan]=warning 族
+        # （原共用 ok 绿，与 TUI Plan=yellow/Act=blue 不一致）；[YOLO]=negative 保留。
+        mode_key = "warning" if mode == "plan" else "agent"
+        html = f'<span style="color: {tok[mode_key]}; font-weight: bold;">[{"Plan" if mode == "plan" else "Act"}]</span>'
         if yolo:
             html += f' <span style="color: {tok["negative"]}; font-weight: bold;">[YOLO]</span>'
         if proxy:
-            html += f' <span style="color: {tok["ok"]}; font-weight: bold;">[PROXY]</span>'
+            # [PROXY] 规范未点名（D6 只裁 Plan/Act/YOLO/GOAL）：取 warning 族
+            # （§3 角色表「活跃但需克制」），同时清掉最后一处徽标 ok 消费点（D4 收敛）。
+            html += f' <span style="color: {tok["warning"]}; font-weight: bold;">[PROXY]</span>'
         # #goal：goal 标签+状态徽标（thread 级存储）；#119 改为 _mode_tid() 主线 tid 查询，与 Plan/YOLO/PROXY 侧边隔离一致
         # （side 会话强制只读不写 goal 记录，徽标显主线 goal 状态；空状态 tid=""与旧行为一致）
         from src import goals as _goals
         g = _goals.goal_status(thread_id=tid)
         if g is not None:
-            html += (f' <span style="color: {tok["ok"]}; font-weight: bold;">'
+            # #320 / D6：goal 徽章 = positive（成功/完成族；原 ok 遗留）
+            html += (f' <span style="color: {tok["positive"]}; font-weight: bold;">'
                      f'[GOAL] {g.turns_used}/{g.max_turns} {_goals.GOAL_STATUS_CN.get(g.status, g.status)}</span>')
         self.mode_badge.setText(html)
         # 菜单勾选态与真实状态同步（#92 线程分片：随 _mode_tid() 主线会话读分片，缺失回落全局；
@@ -1318,9 +1328,11 @@ class MainWindow(QMainWindow):
         self.proxy_action.setChecked(proxy)
         self.proxy_action.blockSignals(False)
 
+    # #320：running 从 ok 对齐到 warning（§3 角色表 busy/running=warning 族；
+    # QSS #badge-running 本就用 $warning，原内联 ok 覆盖与之相悖——顺手归一）
     _BADGE_STATES: dict = {
         "awaiting": ("等待审批…", "warning"),
-        "running": ("工作中…", "ok"),
+        "running": ("工作中…", "warning"),
         "stopped": ("已停止", "negative"),
         "idle": ("", ""),
     }
