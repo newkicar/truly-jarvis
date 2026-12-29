@@ -102,7 +102,15 @@ def _detail_html(args_text: str, output_text: str, err: bool, depth: int, every:
     gui-ux21：断行字数 every 参数化（调用方按控件宽度 wrap_every 计算）；
     afa23e7 起误写的 <>br（应为 <br>，旧 regex 测试无该断言故漏网）一并修复。
     #320 语义分级（规范 §5.3）：err=负色 / 正常正文=text（重要内容不压 muted）、
-    args/output 标签=muted、截断注=muted（§3 角色表）。"""
+    args/output 标签=muted、截断注=muted（§3 角色表）。
+    #330 escape-first（安全相关：渲染注入面加固）：args/output 是不可信工具材料
+    （代码片段 / HTML / diff 常含 `<`、`>`、`&`、引号），全部内容段先转义再拼
+    markup——复用摘要行 `_esc`（#320 同款纪律）。`_esc` 只覆盖 `& < >` 不含引号：
+    当前内容全部落文本节点（属性值只有主题 token 与字号常量），但按 issue 要求
+    在本函数内补全引号转义作纵深防御——防未来重构把内容挪进属性值时引号截断属性。
+    顺序钉死：soft_break（纯文本断行）→ 转义 → `\n` 换 `<br>`；反序会坏——
+    先转义再断行会被硬切劈开 `&lt;` 实体，先转换再转义会把自造 `<br>` 吞成
+    `&lt;br&gt;`。"""
     out = str(output_text or "")
     truncated = ""
     if len(out) > _DETAIL_OUTPUT_CAP:
@@ -112,9 +120,20 @@ def _detail_html(args_text: str, output_text: str, err: bool, depth: int, every:
     body = tok["negative"] if err else tok["text"]
     label = tok["negative"] if err else tok["muted"]
     pad = "&nbsp;" * depth * 2
-    args_soft = md_render.soft_break(str(args_text), every).replace("\n", "<br>")
-    out_soft = md_render.soft_break(out, every).replace("\n", "<br>")
-    trunc_html = f'<span style="color:{tok["muted"]};">{truncated}</span>' if truncated else ""
+    # #330 转义链：_esc(&<>) → 引号补全（" 与 '）→ \n 换 <br>（顺序理由见 docstring）
+    args_soft = (
+        _esc(md_render.soft_break(str(args_text), every))
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+        .replace("\n", "<br>")
+    )
+    out_soft = (
+        _esc(md_render.soft_break(out, every))
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+        .replace("\n", "<br>")
+    )
+    trunc_html = f'<span style="color:{tok["muted"]};">{_esc(truncated)}</span>' if truncated else ""
     return (
         # #265：内联字号收口 theme.scaled_px（scale=1.0 时仍为 12px，逐字节不变）
         f'<span style="font-family:Consolas,\'Courier New\',monospace; font-size:{theme.scaled_px(12)}px; color:{body};">'
