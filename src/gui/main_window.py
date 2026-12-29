@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from src import clipboard_image, commands
+from src.esc_phase import EscPhaseMachine
 from src.gui.completion import CompletionPopup, accept_suggestion, resolve_for_input
 from src.gui.events import UiBridge
 from src.gui.image_strip import build_image_submit, save_clipboard_image_to_temp
@@ -413,16 +414,9 @@ class MainWindow(QMainWindow):
         # ① 补全弹层开着→关弹层；② 回合进行中且未取消→Esc#1 prime、Esc#2 取消并立即 prime 撤回；
         # ③ 空闲或取消收尾（drain）→1.5s 内二 Esc 撤回一轮（取消已 prime 时单 Esc 即撤回）。
         # 单 Esc 永不退 app（TUI 同款约定）。
-        self._esc_run_primed = False
-        self._esc_run_primed_at = 0.0
-        self._esc_undo_primed = False
-        self._esc_undo_primed_at = 0.0
-        self._esc_run_timer = QTimer(self)
-        self._esc_run_timer.setSingleShot(True)
-        self._esc_run_timer.timeout.connect(self._esc_run_disarm)
-        self._esc_undo_timer = QTimer(self)
-        self._esc_undo_timer.setSingleShot(True)
-        self._esc_undo_timer.timeout.connect(self._esc_undo_disarm)
+        # #301：相位机制收敛共享内核 src/esc_phase.py——双 flag 四件套与 4 个 QTimer
+        # （纯双保险：读侧本就带窗口判定，惰性过期与 disarm 行为等价）删除。
+        self._esc_machine = EscPhaseMachine(self.ESC_UNDO_WINDOW)
         # gui-ux22 工单 03：侧槽独立交互四件套（补全弹层/草稿 hooks/Esc 双级 primed）——
         # 与主槽 L314-343 同构镜像；侧条**不**接 esc_hook（c5：裸 Esc 走窗口 eventFilter，P-Q）
         self._last_side_input_text = ""
@@ -444,17 +438,8 @@ class MainWindow(QMainWindow):
         self.side_input_bar.submit_requested.connect(self._on_side_input_submit)
         self.side_input_bar.cancel_requested.connect(lambda: self._cancel_slot("side"))
         self.side_input_bar.set_image_paste_hook(lambda: self._try_image_paste("side"))
-        # 侧槽 Esc 双级 primed（属性名 _side_ 前缀，P-G _esc_attr 契约）
-        self._side_esc_run_primed = False
-        self._side_esc_run_primed_at = 0.0
-        self._side_esc_undo_primed = False
-        self._side_esc_undo_primed_at = 0.0
-        self._side_esc_run_timer = QTimer(self)
-        self._side_esc_run_timer.setSingleShot(True)
-        self._side_esc_run_timer.timeout.connect(self._side_esc_run_disarm)
-        self._side_esc_undo_timer = QTimer(self)
-        self._side_esc_undo_timer.setSingleShot(True)
-        self._side_esc_undo_timer.timeout.connect(self._side_esc_undo_disarm)
+        # 侧槽独立 Esc 阶段机（#301：与主槽同构镜像，各一实例互不串相位）
+        self._side_esc_machine = EscPhaseMachine(self.ESC_UNDO_WINDOW)
         # Ctrl+N 新建对话（TUI 键位迁移；_on_new_session_clicked 已含空态守卫）
         self._sc_new_session = QShortcut(QKeySequence("Ctrl+N"), self)
         self._sc_new_session.activated.connect(self._on_new_session_clicked)
@@ -473,12 +458,8 @@ class MainWindow(QMainWindow):
         # 关窗即停挂起的防抖/卸载 timer：singleShot 补全 timer 若留在父级 Qt app 里，
         # 会泵进下一个测试的事件循环并访问已析构/缺字段的 runtime（测试隔离卫生）
         self._completion_timer.stop()
-        self._esc_run_timer.stop()
-        self._esc_undo_timer.stop()
-        # gui-ux22 工单 03：侧槽三个 timer 同停（与主槽同卫生：不泵进下一个测试事件循环）
+        # gui-ux22 工单 03：侧槽 completion timer 同停（与主槽同卫生：不泵进下一个测试事件循环）
         self._side_completion_timer.stop()
-        self._side_esc_run_timer.stop()
-        self._side_esc_undo_timer.stop()
         super().closeEvent(event)
 
     def _on_new_session_clicked(self) -> None:
@@ -1460,18 +1441,30 @@ class MainWindow(QMainWindow):
         if tid and self.presenter is not None:
             self.presenter.cancel(tid)
 
-    def _esc_attr(self, slot: str) -> str:
-        """逐槽 Esc primed 属性前缀：主 "_" / 侧 "_side_"（裸名四件套共享）。"""
-        return "_side_" if slot == "side" else "_"
+    def _slot_esc_machine(self, slot: str) -> EscPhaseMachine:
+        """#301：逐槽 Esc 阶段机（主槽 _esc_machine / 侧槽 _side_esc_machine）。"""
+        return self._side_esc_machine if slot == "side" else self._esc_machine
 
-    def _esc_timers(self, slot: str) -> dict:
-        if slot == "side":
-            return {"run": self._side_esc_run_timer, "undo": self._side_esc_undo_timer}
-        return {"run": self._esc_run_timer, "undo": self._esc_undo_timer}
+    # ---- 测试兼容面（#301）：tests/test_gui_esc.py 零改动红线——旧私有属性名
+    # 只读转发主槽 EscPhaseMachine（侧槽旧名 _side_esc_* 无测试接触，已彻底删除）；
+    # 机制本体（属性存储/QTimer/disarm 方法）已全部移除，此处仅为兼容导出。
+    @property
+    def _esc_run_primed(self) -> bool:
+        return self._esc_machine.phase == EscPhaseMachine.CANCEL_PRIMED
 
-    def _esc_disarm(self, slot: str, which: str) -> None:
-        """逐槽解除 primed 标记（which ∈ run/undo；主槽与旧 _esc_run_disarm/_esc_undo_disarm 等价）。"""
-        setattr(self, self._esc_attr(slot) + "esc_" + which + "_primed", False)
+    @property
+    def _esc_undo_primed(self) -> bool:
+        return self._esc_machine.phase == EscPhaseMachine.UNDO_PRIMED
+
+    @property
+    def _esc_undo_primed_at(self) -> float:
+        if self._esc_machine.phase == EscPhaseMachine.UNDO_PRIMED:
+            return self._esc_machine.primed_at
+        return 0.0
+
+    @_esc_undo_primed_at.setter
+    def _esc_undo_primed_at(self, value: float) -> None:
+        self._esc_machine.arm(EscPhaseMachine.UNDO_PRIMED, value)
 
     def _esc_slot_esc_dismiss(self, slot: str) -> bool:
         """逐槽 ①：补全弹层开着 → 关掉（主槽必经 _completion_esc_dismiss，保留 monkeypatch 面）。"""
@@ -1487,19 +1480,8 @@ class MainWindow(QMainWindow):
         self._slot_set_persistent(slot, text)
 
     def _reset_side_esc_state(self) -> None:
-        """gui-ux22 工单 03：侧槽折叠/切项目时复位两级 primed 与 timer（状态不跨会话带）。"""
-        self._side_esc_run_primed = False
-        self._side_esc_run_primed_at = 0.0
-        self._side_esc_undo_primed = False
-        self._side_esc_undo_primed_at = 0.0
-        self._side_esc_run_timer.stop()
-        self._side_esc_undo_timer.stop()
-
-    def _side_esc_run_disarm(self) -> None:
-        self._esc_disarm("side", "run")
-
-    def _side_esc_undo_disarm(self) -> None:
-        self._esc_disarm("side", "undo")
+        """gui-ux22 工单 03：侧槽折叠/切项目时复位 Esc 阶段机（状态不跨会话带）。"""
+        self._side_esc_machine.reset()
 
     def _update_slot_ownership(self, tid: str) -> None:
         """切换会话时更新左右槽 tid 归属（side 占右槽；主线 tid 取 side 的 parent 回填）。"""
@@ -2337,66 +2319,48 @@ class MainWindow(QMainWindow):
     # ---- 工单 13：Esc 三级（补全弹层 / 运行中取消 / 取消后或空闲撤回；gui-ux15 取消→撤回级联，对标 TUI tui-ux15）
     ESC_UNDO_WINDOW = 1.5
 
-    def _esc_run_disarm(self) -> None:
-        self._esc_run_primed = False
-
-    def _esc_undo_disarm(self) -> None:
-        self._esc_undo_primed = False
-
     def _on_esc_pressed(self, slot: str = "main") -> bool:
         """裸 Esc 统一入口（主条 esc_hook + 窗口 keyPressEvent 兜底 + 侧条窗口 eventFilter，工单 03）。
 
         True=已消费；False=不处理（原生无操作；单 Esc 永不退 app）。
 
         gui-ux15 Esc 级联（对标 TUI tui-ux15 三段）+ gui-ux22 工单 03 逐槽化：
-        primed 时间戳/状态行/取消/撤回均按槽独立（主槽零参调用语义逐字等价）。"""
+        相位/状态行/取消/撤回均按槽独立（主槽零参调用语义逐字等价）。
+        #301：三段相位机制收敛共享内核 src/esc_phase.py——本方法只做 action →
+        副作用映射与前端前置层（补全弹层关闭、状态行文案、tid 判定），drain 态
+        经 gate.peek_cancelled 判定后传入 press。"""
         import time as _time
 
         # ① 本槽补全弹层开着 → 先关弹层（主槽必经 _completion_esc_dismiss，保留 monkeypatch 面）
         if self._esc_slot_esc_dismiss(slot):
             return True
-        now = _time.monotonic()
         tid = self._slot_tid(slot)
-        running = bool(tid and self.presenter.gate.is_running(tid))
+        if not tid:
+            return False  # 无会话槽 tid：不消费（不触碰相位；旧语义原样保留）
+        now = _time.monotonic()
+        running = bool(self.presenter.gate.is_running(tid))
         # drain：取消已请求、worker 收尾中（gate 未释放）——不再重新武装「取消」，落入撤回段
         draining = running and self.presenter.gate.peek_cancelled(tid)
-        pfx = self._esc_attr(slot)  # 逐槽属性前缀（裸名四件套共享）
-        # ② 回合进行中且未取消：1.5s 内二 Esc → 取消；取消成功即 prime 撤回（级联第三击）
-        if running and not draining:
-            self._esc_disarm(slot, "undo")
-            if getattr(self, pfx + "esc_run_primed") and now - getattr(self, pfx + "esc_run_primed_at") < self.ESC_UNDO_WINDOW:
-                setattr(self, pfx + "esc_run_primed", False)
-                self._esc_timers(slot)["run"].stop()
-                self._cancel_slot(slot)
-                # gui-ux15：取消完成 → 直接进撤回 prime，第三击 Esc（drain 中或空闲）即撤回
-                setattr(self, pfx + "esc_undo_primed", True)
-                setattr(self, pfx + "esc_undo_primed_at", now)
-                self._esc_timers(slot)["undo"].start(int(self.ESC_UNDO_WINDOW * 1000))
-                self._esc_slot_banner(
-                    slot,
-                    f"已取消；{self.ESC_UNDO_WINDOW:g}s 内再按一次 Esc 可撤回上一轮",
-                )
-                return True
-            setattr(self, pfx + "esc_run_primed", True)
-            setattr(self, pfx + "esc_run_primed_at", now)
-            self._esc_timers(slot)["run"].start(int(self.ESC_UNDO_WINDOW * 1000))
+        action = self._slot_esc_machine(slot).press(now, running=running, draining=draining)
+        # ② 运行中且未取消：Esc#1 prime 取消；窗口内 Esc#2 取消并立即 prime 撤回（级联第三击）
+        if action == "prime_cancel":
             self._esc_slot_banner(slot, "再按一次 Esc 取消执行")
             return True
+        if action == "cancel":
+            self._cancel_slot(slot)
+            # gui-ux15：取消完成 → 直接进撤回 prime，第三击 Esc（drain 中或空闲）即撤回
+            self._esc_slot_banner(
+                slot,
+                f"已取消；{self.ESC_UNDO_WINDOW:g}s 内再按一次 Esc 可撤回上一轮",
+            )
+            return True
         # ③ 空闲或取消收尾（drain）：1.5s 内二 Esc → 撤回最近一轮（对标 TUI 双 Esc 撤回）
-        if tid:
-            self._esc_disarm(slot, "run")
-            if getattr(self, pfx + "esc_undo_primed") and now - getattr(self, pfx + "esc_undo_primed_at") < self.ESC_UNDO_WINDOW:
-                setattr(self, pfx + "esc_undo_primed", False)
-                self._esc_timers(slot)["undo"].stop()
-                self._on_undo_for(tid)
-                self._esc_slot_banner(slot, "已撤回最近一轮")
-                return True
-            setattr(self, pfx + "esc_undo_primed", True)
-            setattr(self, pfx + "esc_undo_primed_at", now)
-            self._esc_timers(slot)["undo"].start(int(self.ESC_UNDO_WINDOW * 1000))
+        if action == "prime_undo":
             self._esc_slot_banner(slot, "再按一次 Esc 撤回最近一轮")
             return True
-        return False
+        self._on_undo_for(tid)
+        self._esc_slot_banner(slot, "已撤回最近一轮")
+        return True
 
     def keyPressEvent(self, event):  # noqa: N802 — 非输入焦点路径的裸 Esc 兜底
         from PySide6.QtGui import QKeyEvent

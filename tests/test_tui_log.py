@@ -7,6 +7,7 @@ from textual.containers import Container
 from textual.messages import InvokeLater
 from textual.widgets import Button, Static
 
+from src.esc_phase import EscPhaseMachine
 from src.tui import JarvisApp, JarvisTextArea
 from src.tui_log import CopyableRichLog
 from tests.test_tui import FakeAgent
@@ -399,7 +400,7 @@ async def test_y_on_focused_log_notifies_not_silent_copy():
 @pytest.mark.asyncio
 async def test_esc_on_focused_log_exits_reading_mode_only():
     """tui-ux17: 焦点在日志区时首个 Esc 仅退出阅读态（焦点回 #input），
-    不进三段取消/撤回流程（_esc_phase 保持 none）。"""
+    不进三段取消/撤回流程（Esc 阶段机保持 IDLE）。"""
     app = _new_app()
     async with app.run_test(size=(80, 24)) as pilot:
         log = pilot.app.query_one("#messages", CopyableRichLog)
@@ -409,7 +410,7 @@ async def test_esc_on_focused_log_exits_reading_mode_only():
         await pilot.press("escape")
         await pilot.pause()
         assert pilot.app.focused is pilot.app.query_one("#input", JarvisTextArea)
-        assert pilot.app._esc_phase == "none"  # noqa: SLF001
+        assert pilot.app._esc_machine.phase == EscPhaseMachine.IDLE  # noqa: SLF001
 
 # ---------------------------------------------------------------------------
 # tui-ux19r2: clickable tool entries - band click interception + pending
