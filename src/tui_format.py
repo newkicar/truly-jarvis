@@ -50,15 +50,26 @@ JARVIS_MARKDOWN_THEME = Theme(
 )
 
 
-def truncate_lines(text: str, max_lines: int = TOOL_PREVIEW_MAX_LINES) -> str:
-    """截断为多行预览（≤ max_lines）。"""
+def _truncate_with_note(text: str, max_lines: int) -> tuple[str, str | None]:
+    """truncate_lines 内核（#319）：返回（保留正文, 截断注|None）。
+
+    工具行语义分层需要把截断注单独归 dim（muted），而正文保持默认前景；
+    truncate_lines 的纯文本消费点（permission_preview 等 markup=False 通道）
+    继续拿拼接好的整串，行为不变。
+    """
     if not text:
-        return ""
+        return "", None
     lines = text.splitlines()
     if len(lines) <= max_lines:
-        return text
-    kept = lines[:max_lines]
-    return "\n".join(kept) + f"\n…（共 {len(lines)} 行，已截断）"
+        return text, None
+    note = f"…（共 {len(lines)} 行，已截断）"
+    return "\n".join(lines[:max_lines]), note
+
+
+def truncate_lines(text: str, max_lines: int = TOOL_PREVIEW_MAX_LINES) -> str:
+    """截断为多行预览（≤ max_lines）。"""
+    body, note = _truncate_with_note(text, max_lines)
+    return f"{body}\n{note}" if note else body
 
 
 def render_markdown(text: str) -> Markdown:
@@ -66,9 +77,23 @@ def render_markdown(text: str) -> Markdown:
     return Markdown(text or "")
 
 
-def system_message_markup(text: str) -> str:
-    """系统/启动提示（muted）。"""
-    return f"[dim]{text}[/dim]"
+def system_message_markup(text: str, *, info: bool = False) -> str:
+    """系统/启动提示（#319/D2 分层）。
+
+    info=True → 状态通知行（goal 续跑标签、「正在执行/撤回…」、操作结果横幅）：
+    **bold 默认前景、无色相**（D2：ANSI-16 色相预算已让给 agent/user/tool，
+    info 不独立上色）；缺省 → 纯回显/提示（启动引导、命令回显）：muted dim。
+    """
+    return f"[bold]{text}[/bold]" if info else f"[dim]{text}[/dim]"
+
+
+def path_markup(path: str) -> str:
+    """path 角色（#319/§4.2）：magenta 路径提取点。
+
+    只用于**已知受控的提取点**（审批 Modal 路径标签等结构化字段，§10#319④）；
+    禁止对 escape 后的自由文本正则上色。先 escape 再包裹（崩溃.txt 硬约束）。
+    """
+    return f"[magenta]{escape(path)}[/magenta]"
 
 
 def user_message_markup(text: str) -> str:
@@ -157,17 +182,25 @@ def format_tool_call(
 
     detail=True 时末尾追加一行「＋ 详情（点击展开/收起）」标记行
     （TUI CopyableRichLog 点击该行展开完整参数/输出，对标 codex/opencode）。
+
+    #319 语义分层（spec 2026-12-29-semantic-visual-system §4.2/§10③）：
+    状态符号（✓green/✗red，§6 符号+色成对）→ 工具名（bright_cyan）→
+    args/output（默认前景）→ 截断注/标记行（dim）；旧「整行 dim」废除
+    （#319 根因：muted 不得覆盖重要内容）。签名与返回形态不变。
     """
     prefix = "  " * indent
-    tag = "✗" if error else "✓"
     # 参数/输出是用户不可信文本：先 escape，避免 [ ' = 序列被 Rich markup
     # 解析（崩溃.txt：Label/Static/RichLog 把 pandas 式命令渲染炸掉）。
-    header = f"{prefix}[dim]{tag} {escape(name)}({escape(args[:80])})[/dim]"
+    tag = "[red]✗[/red]" if error else "[green]✓[/green]"
+    header = f"{prefix}{tag} [bright_cyan]{escape(name)}[/bright_cyan]({escape(args[:80])})"
     result = header
     if output:
-        preview = truncate_lines(str(output).replace("\r\n", "\n"))
-        indented = "\n".join(f"{prefix}  {escape(line)}" for line in preview.splitlines())
+        body, note = _truncate_with_note(str(output).replace("\r\n", "\n"), TOOL_PREVIEW_MAX_LINES)
+        indented = "\n".join(f"{prefix}  {escape(line)}" for line in body.splitlines())
         result = f"{header}\n{indented}"
+        if note:
+            # #319：截断注归 dim（muted），正文默认前景
+            result = f"{result}\n{prefix}  [dim]{note}[/dim]"
     if detail:
         result = f"{result}\n{prefix}[dim italic]＋ 详情（点击展开/收起）[/dim italic]"
     return result
@@ -189,24 +222,31 @@ def tool_detail_block(
     out_cap_lines: int = TOOL_DETAIL_OUT_CAP_LINES,
 ) -> str:
     """展开态工具调用详情块：完整参数（超 cap 截断）+ 完整输出（超行数截断）
-    + 末尾「＋ 收起（点击收起）」标记行。供 CopyableRichLog 点击展开时重写。"""
+    + 末尾「＋ 收起（点击收起）」标记行。供 CopyableRichLog 点击展开时重写。
+
+    #319 语义分层同 format_tool_call：符号（✓green/✗red）→ 工具名
+    （bright_cyan）→ 参数/输出正文（默认前景）→ 截断注/标记行（dim）。
+    """
     prefix = "  " * indent
-    tag = "✗" if error else "✓"
-    lines = [f"{prefix}[dim]{tag} {escape(name)}[/dim]"]
+    tag = "[red]✗[/red]" if error else "[green]✓[/green]"
+    lines = [f"{prefix}{tag} [bright_cyan]{escape(name)}[/bright_cyan]"]
     full_args = args or ""
     if len(full_args) > arg_cap:
         shown = full_args[:arg_cap]
         lines.append(
-            f"{prefix}[dim]  参数: {escape(shown)}…（截断，共 {len(full_args)} 字符）[/dim]"
+            f"{prefix}  参数: {escape(shown)}[dim]…（截断，共 {len(full_args)} 字符）[/dim]"
         )
     else:
-        lines.append(f"{prefix}[dim]  参数: {escape(full_args)}[/dim]")
+        lines.append(f"{prefix}  参数: {escape(full_args)}")
     if output:
         out_text = str(output).replace("\r\n", "\n")
-        preview = truncate_lines(out_text, max_lines=out_cap_lines)
-        indented = "\n".join(f"{prefix}  {escape(line)}" for line in preview.splitlines())
-        lines.append(f"{prefix}[dim]  输出:[/dim]")
+        body, note = _truncate_with_note(out_text, max_lines=out_cap_lines)
+        indented = "\n".join(f"{prefix}  {escape(line)}" for line in body.splitlines())
+        lines.append(f"{prefix}  输出:")
         lines.append(indented if indented else f"{prefix}  [dim]（空）[/dim]")
+        if note:
+            # #319：截断注归 dim（muted），正文默认前景
+            lines.append(f"{prefix}  [dim]{note}[/dim]")
     lines.append(f"{prefix}[dim italic]＋ 收起（点击收起）[/dim italic]")
     return "\n".join(lines)
 
@@ -363,23 +403,30 @@ def permission_preview(
 
 
 def format_todos_panel(todos: list[dict] | None) -> str:
-    """TUI 任务列表面板（write_todos / state.todos）。"""
+    """TUI 任务列表面板（write_todos / state.todos）。
+
+    #319/§6：○/◐/●(+strike) 承载 pending/进行中/完成（符号自足，色盲/单色
+    终端不丢语义）；#319 补 failed 态 ✗（error 族 red，符号+色成对）。
+    content 为模型生成文本：先 escape 再入 markup（崩溃.txt 硬约束）。
+    """
     if not todos:
         return ""
     lines = ["[bold dim]Tasks[/bold dim]"]
-    icons = {"pending": "○", "in_progress": "◐", "completed": "●"}
+    icons = {"pending": "○", "in_progress": "◐", "completed": "●", "failed": "✗"}
     for item in todos:
         if not isinstance(item, dict):
             continue
         status = str(item.get("status") or "pending")
         icon = icons.get(status, "○")
-        content = str(item.get("content") or "").strip()
+        content = escape(str(item.get("content") or "").strip())
         if not content:
             continue
         if status == "completed":
             lines.append(f"  [strike dim]{icon} {content}[/strike dim]")
         elif status == "in_progress":
             lines.append(f"  [bold]{icon} {content}[/bold]")
+        elif status == "failed":
+            lines.append(f"  [red]{icon} {content}[/red]")
         else:
             lines.append(f"  {icon} {content}")
     return "\n".join(lines) if len(lines) > 1 else ""

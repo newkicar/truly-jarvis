@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Callable, ClassVar
 
+from rich.markup import escape
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult, ScreenStackError
@@ -55,6 +56,7 @@ from src.tui_format import (
     ai_stream_renderable,
     format_todos_panel,
     format_tool_call,
+    path_markup,
     permission_preview,
     reasoning_block_markup,
     render_markdown,
@@ -450,7 +452,13 @@ class PermissionModal(ModalScreen):
         # 会把含 [ ' = 的命令/ diff 当 Rich markup 解析（MarkupError / 静默截断）。
         with VerticalScroll(id="perm_box", can_focus=False):
             yield Label(f"Tool: {self.inv.name}{' [代批]' if self.proxy_mark else ''}", id="perm_tool", markup=False)
-            yield Label(f"{self.path_label} {self.inv.path}", id="perm_path", markup=False)
+            # #319/§4.2 path 角色：文件工具路径 = 受控提取点（结构化字段）→ magenta
+            # （path_markup 内已 escape）；execute 的「Command:」是命令文本非路径，
+            # 保持纯文本通道（崩溃.txt markup=False 定案不动）。
+            if self.path_label == "Path:" and self.inv.path:
+                yield Label(f"{self.path_label} {path_markup(self.inv.path)}", id="perm_path")
+            else:
+                yield Label(f"{self.path_label} {self.inv.path}", id="perm_path", markup=False)
             if self.note:
                 yield Label(self.note, id="perm_note", markup=False)
             preview = permission_preview(
@@ -2087,11 +2095,12 @@ class JarvisApp(App):
         input_widget = self.query_one("#input" if thread_id is None else "#side_input", JarvisTextArea)
         input_widget.clear()
         log = self.query_one("#messages", RichLog)
-        # #goal 05: 自动续跑输入渲染为 dim 系统行（非用户消息行）；stream_input 仍为原文本，
+        # #goal 05: 自动续跑输入渲染为系统行（非用户消息行）；stream_input 仍为原文本，
         # 续跑 prompt 走非 slash 路径正常 spawn 下一轮（零新机制）。
+        # #319/D2: 状态通知行 bold 默认前景（原 dim+内嵌 [dim] 双层压暗废除）。
         label = goals.goal_input_label(text)
         if label is not None:
-            log.write(system_message_markup(f"[dim]{label}…[/dim]"))
+            log.write(system_message_markup(f"{label}…", info=True))
         else:
             log.write(user_message_markup(text), user_anchor=True)
         # #04: 消息含虚拟前缀（/workspace/ 等）时追加 dim 锚点行，指出真实目录。
@@ -2118,7 +2127,7 @@ class JarvisApp(App):
                 if err:
                     log.write(err)
                     return
-                log.write(system_message_markup(f"正在重跑 checkpoint {parts[1]}…"))
+                log.write(system_message_markup(f"正在重跑 checkpoint {parts[1]}…", info=True))
                 self._show_spinner()
                 self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(
@@ -2129,7 +2138,7 @@ class JarvisApp(App):
                 if len(parts) > 1:
                     log.write("用法: /undo（无参）；/undo 只撤回最近 1 条，多轮请反复调用")
                     return
-                log.write(system_message_markup("正在撤回 1 条消息…"))
+                log.write(system_message_markup("正在撤回 1 条消息…", info=True))
                 self._show_spinner()
                 self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(
@@ -2151,7 +2160,7 @@ class JarvisApp(App):
                 return
             if parts[0] in ("/compact", "/dream", "/model"):
                 # tui-ux15/#111: /compact、/dream、/model 门控（模型调用可阻塞；完成后释放回合门）
-                log.write(system_message_markup(f"正在执行 {parts[0]}…"))
+                log.write(system_message_markup(f"正在执行 {parts[0]}…", info=True))
                 self._show_spinner()
                 self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(partial(self._gate_command_worker, text))
@@ -2159,11 +2168,11 @@ class JarvisApp(App):
             if parts[0] == "/doctor":
                 # tui-ux21: /doctor 长诊断报告推可滚动 ReportModal，不写 #messages
                 # （贴底逻辑会把报告上半截顶出视区，新消息一来沉入 scrollback）
-                log.write(system_message_markup("正在执行 /doctor…"))
+                log.write(system_message_markup("正在执行 /doctor…", info=True))
                 self._spawn_turn_worker(partial(self._run_doctor_worker, text))
                 return
             cmd = parts[0]
-            log.write(system_message_markup(f"正在执行 {cmd}…"))
+            log.write(system_message_markup(f"正在执行 {cmd}…", info=True))
             self._spawn_turn_worker(partial(self._run_command_worker, text))
             return
         stream_input: str | list = text
@@ -2323,7 +2332,9 @@ class JarvisApp(App):
         log.clear()
         if not self._render_history_entries(log, self.thread_id, max_entries=None):
             log.write("[dim]（会话已清空）[/dim]")
-        log.write(system_message_markup(result))
+        # #319/D2: 撤回结果 = 状态通知行（bold 默认前景）；result 可能含异常文本，
+        # 入 markup 前 escape（崩溃.txt 硬约束）。
+        log.write(system_message_markup(escape(result), info=True))
         self._refresh_session_sidebar()
         input_box = self.query_one("#input", JarvisTextArea)
         input_box.focus()
@@ -2344,7 +2355,7 @@ class JarvisApp(App):
         self._pending_hitl_keys.clear()
         self._bump_hitl_generation()
         log = self.query_one("#messages", RichLog)
-        log.write(system_message_markup("正在撤回 1 条消息…"))
+        log.write(system_message_markup("正在撤回 1 条消息…", info=True))
         self._show_spinner()
         # #316: 标门（隐式撤回直接起 worker，不经命令队列；门刚判空闲 → 恒 'started'）
         self._turn_gate.try_start(self.thread_id, "/undo")

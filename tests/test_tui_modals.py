@@ -270,6 +270,44 @@ async def test_permission_modal_markup_safe_with_unsafe_args() -> None:
         )
 
     await _mount_and_check(PermissionModal(inv), check)
+
+
+@pytest.mark.asyncio
+async def test_permission_modal_path_label_magenta_for_file_tools() -> None:
+    """#319/§4.2 path 角色：文件工具路径 = 受控提取点 → magenta；
+    路径含不可信字符时 escape-first（渲染为字面文本、原文不丢、不炸 markup）。"""
+    from src.tui_format import path_markup
+
+    unsafe_path = "/vault/a[bold].md"
+    inv = _inv("write_file", unsafe_path, {"file_path": unsafe_path, "content": "x"})
+    # 契约锚：compose 消费的就是 path_markup（escape + magenta 包裹）
+    assert path_markup(unsafe_path).startswith("[magenta]")
+
+    async def check(host, pilot) -> None:
+        lbl = host.screen.query_one("#perm_path")
+        content = lbl.render()
+        plain = content.plain
+        assert unsafe_path in plain, f"label 丢失原文: {plain!r}"
+        spans = [(plain[s.start : s.end], str(s.style)) for s in content.spans]
+        assert any("magenta" in style for _, style in spans), f"无 magenta 路径角色: {spans!r}"
+
+    await _mount_and_check(PermissionModal(inv), check)
+
+
+@pytest.mark.asyncio
+async def test_permission_modal_command_label_stays_plain_for_execute() -> None:
+    """#319：execute 的「Command:」是命令文本非路径 → 不上路径角色色
+    （纯文本通道，崩溃.txt markup=False 定案不动）。"""
+    inv = _inv("execute", "git [bold] log", {"command": "git [bold] log"})
+
+    async def check(host, pilot) -> None:
+        lbl = host.screen.query_one("#perm_path")
+        content = lbl.render()
+        assert "git [bold] log" in content.plain
+        assert not any("magenta" in str(s.style) for s in content.spans)
+
+    await _mount_and_check(PermissionModal(inv), check)
+
 # ----------------------------------------------------------------------
 # tui-ux21: /doctor ReportModal
 # ----------------------------------------------------------------------
