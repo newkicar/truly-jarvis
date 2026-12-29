@@ -4,7 +4,10 @@
 ① 估算函数——token 计数器（tiktoken 可选、回落 chars/3.5）/ schema 序列化 / 前缀归属；
 ② 阈值边界——total ≤ threshold 静默、total > threshold 警告（确定性 counter 精确钉边界）；
 ③ 警告文案——含 server 名（点名最大消耗者）+ 禁用建议（enabled: false）+ 对齐提示；
-④ 预算内静默——低于预算 / 不传 context_limit（/doctor、smoke_test 路径）零输出。
+④ 预算内静默——低于预算 / 不传 context_limit（/doctor、smoke_test 路径）零输出；
+⑤ #299 合并入口 load_mcp_tools_with_budget——内部确实调用 load+guard、None 等价
+纯 load、**stub 拦截性**（monkeypatch load_mcp_tools 后返回 stub 结果，钉死裸名
+调用约束）、返回契约 = tools 列表本身。
 
 fake 工具无 args_schema → convert_to_openai_tool 抛错 → 走回落序列化路径（确定性、
 不依赖网络/子进程）。集成测试经 monkeypatch client 工厂验证 load_mcp_tools +
@@ -251,3 +254,84 @@ def test_guard_silent_within_budget(monkeypatch, capsys):
     assert mcps.guard_mcp_tool_budget(tools, cfg, 10_000_000) is None
     err = capsys.readouterr().err
     assert "预算超限" not in err
+
+
+# ---- ⑤ #299 合并入口 load_mcp_tools_with_budget ----
+
+
+def test_with_budget_calls_load_then_guard(monkeypatch):
+    """合并入口内部确实调用 load + guard，且参数原样传递（load 收配置、
+    guard 收 load 结果 + 配置 + context_limit）。"""
+    calls: list = []
+
+    def _fake_load(cfg):
+        calls.append(("load", cfg))
+        return ["t1"]
+
+    def _fake_guard(tools, cfg, limit):
+        calls.append(("guard", tools, cfg, limit))
+        return None
+
+    monkeypatch.setattr(mcps, "load_mcp_tools", _fake_load)
+    monkeypatch.setattr(mcps, "guard_mcp_tool_budget", _fake_guard)
+    cfg = {"servers": {}}
+    result = mcps.load_mcp_tools_with_budget(cfg, 12345)
+    assert calls == [("load", cfg), ("guard", ["t1"], cfg, 12345)]
+    assert result == ["t1"]
+
+
+def test_with_budget_none_limit_equivalent_to_pure_load(monkeypatch):
+    """context_limit=None → guard 收到 None（其自身契约静默），等价纯 load。"""
+    seen: list = []
+
+    def _fake_guard(tools, cfg, limit):
+        seen.append((tools, limit))
+        return None
+
+    monkeypatch.setattr(mcps, "load_mcp_tools", lambda cfg: ["t"])
+    monkeypatch.setattr(mcps, "guard_mcp_tool_budget", _fake_guard)
+    cfg = {"servers": {}}
+    assert mcps.load_mcp_tools_with_budget(cfg, None) == ["t"]
+    assert seen == [(["t"], None)], "guard 必须收到 None（无需入口特判）"
+
+
+def test_with_budget_stub_interceptability(monkeypatch):
+    """兼容命门（#299）：monkeypatch load_mcp_tools 后合并入口返回 stub 结果。
+
+    钉死裸名调用约束——若实现改为直调私有实现（绕开模块 globals 解析），
+    stub 拦截面失效、本测试红（tests/test_gui_assembly.py / test_commands.py
+    的既有固定签名 stub 同受此约束保护）。
+    """
+    sentinel = ["stubbed-tool"]
+    monkeypatch.setattr(mcps, "load_mcp_tools", lambda cfg: sentinel)
+    monkeypatch.setattr(mcps, "guard_mcp_tool_budget", lambda *a, **k: None)
+    assert mcps.load_mcp_tools_with_budget({"servers": {}}, 100) is sentinel
+
+
+def test_with_budget_returns_tools_list(monkeypatch):
+    """返回契约与 load_mcp_tools 完全相同：tools 列表本身（消费方替换零成本）。"""
+    monkeypatch.setattr(mcps, "load_mcp_tools", lambda cfg: ["a", "b"])
+    monkeypatch.setattr(mcps, "guard_mcp_tool_budget", lambda *a, **k: None)
+    assert mcps.load_mcp_tools_with_budget({}, None) == ["a", "b"]
+
+
+def test_with_budget_end_to_end_warns_and_returns_tools(monkeypatch, capsys):
+    """端到端：超限 → 警告写 stderr，工具仍照常返回（只警告不阻断语义由入口承接）。"""
+    specs = {"rea": {"tools": [(f"rea_{i}", "x" * 2000) for i in range(5)]}}
+    monkeypatch.setattr(mcps, "MultiServerMCPClient", _budget_client_factory(specs))
+    cfg = {"servers": {"rea": _remote("rea")}}
+    tools = mcps.load_mcp_tools_with_budget(cfg, 100)
+    assert len(tools) == 5, "超限只警告，工具仍全部返回"
+    err = capsys.readouterr().err
+    assert "预算超限" in err
+    assert "rea" in err
+
+
+def test_with_budget_end_to_end_none_limit_silent(monkeypatch, capsys):
+    """端到端：context_limit=None → stderr 静默，等价纯 load（无预算输出）。"""
+    specs = {"rea": {"tools": [(f"rea_{i}", "x" * 2000) for i in range(5)]}}
+    monkeypatch.setattr(mcps, "MultiServerMCPClient", _budget_client_factory(specs))
+    cfg = {"servers": {"rea": _remote("rea")}}
+    tools = mcps.load_mcp_tools_with_budget(cfg, None)
+    assert len(tools) == 5
+    assert "预算超限" not in capsys.readouterr().err

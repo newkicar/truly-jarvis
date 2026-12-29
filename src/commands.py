@@ -2890,6 +2890,8 @@ def dispatch_command(  # noqa: C901
             cfg = load_config()
         except Exception as exc:
             return f"诊断失败: {exc}", None, None
+        # 有意不跑预算守卫（#299 显式决定，非漏调）：诊断路径只消费工具列表
+        # （/doctor 仅取 len）；预算守卫见 guard_mcp_tool_budget / load_mcp_tools_with_budget。
         mcp_tools = load_mcp_tools(cfg.mcps)
         return format_doctor_report(cfg, agent, thread_id, mcp_tool_count=len(mcp_tools)), None, None
     if cmd == "/history":

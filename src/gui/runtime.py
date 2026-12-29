@@ -93,10 +93,10 @@ def build_runtime(
         enable_mcp = bool(getattr(config, "mcp_enabled", True))
 
     if enable_mcp and mcp_tools is None:
-        from src.mcps import guard_mcp_tool_budget, load_mcp_tools
+        # #299: load + guard 合并入口（一次调用，预算守卫不再靠消费方自觉）
+        from src.mcps import load_mcp_tools_with_budget
 
-        mcp_tools = load_mcp_tools(config.mcps)
-        guard_mcp_tool_budget(mcp_tools, config.mcps, config.context_limit)
+        mcp_tools = load_mcp_tools_with_budget(config.mcps, config.context_limit)
 
     # #91: 每线程独立 .db 文件（RoutingCheckpointer 懒建连接；app close() 统一释放），
     # 单文件 contextmanager 生命周期弃用（无需 __enter__/setup）。
