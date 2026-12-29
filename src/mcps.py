@@ -9,7 +9,9 @@
 - 因此这里只负责「启动时一次性加载工具」，不做长期生命周期管理；
   返回的工具列表可直接交给 create_deep_agent(tools=...) 注入主代理。
 
-配置值支持 `${ENV_VAR}` 语法引用环境变量（jarvis.json → .env）。
+配置值支持 `${ENV_VAR}` 语法引用环境变量（jarvis.json → .env）：
+查找顺序 os.environ 优先、项目/安装目录 .env 回落（#276，对齐 python-dotenv
+load_dotenv(override=False) 默认语义：文件不覆盖已存在的进程环境）。
 
 同步桥（#164）：
 - langchain-mcp-adapters >= 0.3.2 构造的工具为 async-only（只有 coroutine、无 func），
@@ -29,6 +31,7 @@ import math
 import os
 import re
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine, cast
@@ -36,27 +39,66 @@ from typing import Any, Callable, Coroutine, cast
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.sessions import Connection
 
+from src.config import parse_env_file
+from src.project_paths import get_project_root, resolve_env_file
+
 try:
     from langchain_core.tools import BaseTool
 except ImportError:  # pragma: no cover
     BaseTool = object  # type: ignore[assignment, misc]
 
 
-def _interpolate_env(value: str) -> str:
-    """将字符串中的 ${ENV_VAR} 替换为环境变量值；未定义则保留原样。"""
+def _dotenv_fallback() -> dict[str, str]:
+    """${ENV} 插值的回落映射：解析项目/安装目录 .env（#276）。
+
+    - 仅作**显式上下文**传给插值函数，绝不写入 os.environ（不污染全局进程环境）；
+    - 项目根取 load_config 设置的 runtime root（GUI 多项目切换后仍指向当前项目），
+      未设置时回落 discover_project_root（与 resolve_env_file 自身发现逻辑同源）；
+    - .env 不存在 / 读取解析失败 → 空 dict 静默回落为「仅 os.environ」，不崩。
+    """
+    try:
+        env_file = resolve_env_file(get_project_root())
+        if not env_file.is_file():
+            return {}
+        return parse_env_file(env_file)
+    except Exception:  # noqa: BLE001 回落路径永不崩（#276 验收口径）
+        return {}
+
+
+def _interpolate_env(
+    value: str, fallback: Mapping[str, str] | None = None
+) -> str:
+    """将字符串中的 ${ENV_VAR} 替换为环境变量值；未定义则保留原样。
+
+    #276：fallback = .env 解析结果的回落映射——os.environ 优先、文件值回落
+    （对齐 python-dotenv load_dotenv(override=False) 默认语义：文件不覆盖
+    已存在的进程环境）。两处都缺的键保留字面量并告警（缺键不再静默）。
+    """
     def _replace(m: re.Match[str]) -> str:
-        return os.environ.get(m.group(1), m.group(0))
+        name = m.group(1)
+        if name in os.environ:
+            return os.environ[name]
+        if fallback is not None and name in fallback:
+            return fallback[name]
+        logging.warning(
+            "[MCP] 环境变量 %s 未定义（进程环境与 .env 均无），保留字面量 %s",
+            name,
+            m.group(0),
+        )
+        return m.group(0)
     return re.sub(r"\$\{(\w+)\}", _replace, value)
 
 
-def _interpolate_config(raw: dict) -> dict:
-    """递归替换配置 dict 中所有字符串值的 ${ENV_VAR}。"""
+def _interpolate_config(
+    raw: dict, fallback: Mapping[str, str] | None = None
+) -> dict:
+    """递归替换配置 dict 中所有字符串值的 ${ENV_VAR}（url/headers/env 同覆盖）。"""
     result = {}
     for k, v in raw.items():
         if isinstance(v, str):
-            result[k] = _interpolate_env(v)
+            result[k] = _interpolate_env(v, fallback)
         elif isinstance(v, dict):
-            result[k] = _interpolate_config(v)
+            result[k] = _interpolate_config(v, fallback)
         else:
             result[k] = v
     return result
@@ -92,12 +134,18 @@ def _parse_server_config(raw: dict) -> Connection:
 
 
 def _enabled_servers(mcps_config: dict) -> dict[str, dict]:
-    """筛选 mcps.servers 中 enabled 的 server，返回 {name: raw_cfg}。"""
+    """筛选 mcps.servers 中 enabled 的 server，返回 {name: raw_cfg}。
+
+    #276：值级 ${ENV} 插值的 .env 回落映射在本函数内获取（_dotenv_fallback），
+    位于 config→mcps 交接点下游——不改 load_config 返回契约、不触
+    load_mcp_tools 加载循环。
+    """
     servers = (mcps_config or {}).get("servers", {})
     if not isinstance(servers, dict):
         return {}
+    fallback = _dotenv_fallback()
     return {
-        name: _interpolate_config(cfg)
+        name: _interpolate_config(cfg, fallback)
         for name, cfg in servers.items()
         if isinstance(cfg, dict) and cfg.get("enabled", True)
     }
