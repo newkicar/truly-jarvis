@@ -4,8 +4,15 @@ Seam: src.scheduler.load_schedules / resolve_save_path / _run_task / make_schedu
 验证：JSON 配置读取（含 disabled 过滤）、save_path 前缀解析、任务执行写文件、
 make_scheduler 注册 job。用 fake agent 不触网。
 """
+import gc
 import json
+import os
+import shutil
+import time
+import weakref
+from pathlib import Path
 
+import pytest
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from src import scheduler
@@ -374,3 +381,162 @@ def test_make_scheduler_default_on_done_none(tmp_path):
             sched.shutdown(wait=False)
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------- #286 reload 部分失败隔离
+# 纪律：自建基目录（.scratch/ 已 gitignore），禁用 tmp_path / tempfile.mkdtemp
+# （宿主 base temp WinError 5 中毒史）；用例结束 rmtree 清理。
+
+_SANDBOXES: list[Path] = []
+
+
+def _new_sandbox() -> Path:
+    base = Path(__file__).resolve().parents[1] / ".scratch" / f"sched-{os.getpid()}-{time.time_ns()}"
+    base.mkdir(parents=True)
+    (base / "schedules").mkdir()
+    _SANDBOXES.append(base)
+    return base
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_sched_sandboxes():
+    yield
+    for base in _SANDBOXES:
+        shutil.rmtree(base, ignore_errors=True)
+    _SANDBOXES.clear()
+
+
+def _shutdown_quietly(sched):
+    try:
+        sched.shutdown(wait=False)
+    except Exception:  # noqa: BLE001 — 未启动/已停调度器 shutdown 容错（同文件既有形态）
+        pass
+
+
+def test_reload_schedules_isolates_bad_file_keeps_healthy():
+    """#286 复现形态：1 坏文件（save_path 指 vault 非可写区）+ 2 健康文件。
+
+    reload 不抛 ScheduleConfigError；健康 job 与 dream/meta 保留（调度器未清空）；
+    坏文件被跳过且返回文本带「N 个任务文件加载失败被跳过」告警（不静默停摆）。
+    """
+    base = _new_sandbox()
+    cfg = make_fake_config(base)
+    _write_schedule(cfg.schedules_dir, "a.json", {"id": "a", "task": "t", "cron": "0 8 * * *"})
+    _write_schedule(cfg.schedules_dir, "b.json", {"id": "b", "task": "t", "cron": "*/5 * * * *"})
+    sched = BackgroundScheduler()
+    try:
+        # 复现前置：健康任务先注册在跑（此刻目录里还没有坏文件）
+        assert scheduler.register_jobs(sched, object(), cfg)
+        _write_schedule(
+            cfg.schedules_dir,
+            "bad.json",
+            {"id": "bad", "task": "t", "cron": "0 8 * * *", "save_path": "vault:Notes/"},
+        )
+        msg = scheduler.reload_schedules(sched, object(), cfg)
+        # 调度器未清空：健康任务 + dream/meta job 都在
+        assert sched.get_job("javis-a") is not None
+        assert sched.get_job("javis-b") is not None
+        assert sched.get_job("javis-dream") is not None
+        assert sched.get_job("javis-sched-meta") is not None
+        # 坏文件被跳过 + 明确告警
+        assert sched.get_job("javis-bad") is None
+        assert "已重载 2 个定时任务" in msg
+        assert "1 个任务文件加载失败被跳过" in msg
+        assert "bad.json" in msg
+        assert "可写区" in msg
+    finally:
+        _shutdown_quietly(sched)
+
+
+def test_reload_schedules_all_files_bad_reports_and_keeps_meta():
+    """#286：全部文件坏（缺 id/task / 坏 cron / JSON 损坏）→ 不抛、告警计数 3、
+    dream/meta 仍注册、无任何任务 job。"""
+    base = _new_sandbox()
+    cfg = make_fake_config(base)
+    _write_schedule(cfg.schedules_dir, "bad1.json", {"cron": "0 8 * * *"})
+    _write_schedule(cfg.schedules_dir, "bad2.json", {"id": "bad2", "task": "t", "cron": "not a cron"})
+    (cfg.schedules_dir / "bad3.json").write_text("{ invalid json", encoding="utf-8")
+    sched = BackgroundScheduler()
+    try:
+        msg = scheduler.reload_schedules(sched, object(), cfg)
+        assert "3 个任务文件加载失败被跳过" in msg
+        for name in ("bad1.json", "bad2.json", "bad3.json"):
+            assert name in msg
+        assert "无可用定时任务" in msg
+        assert sched.get_job("javis-dream") is not None
+        assert sched.get_job("javis-sched-meta") is not None
+        task_jobs = [j for j in sched.get_jobs() if j.id.startswith("javis-") and j.id not in ("javis-dream", "javis-sched-meta")]
+        assert task_jobs == []
+    finally:
+        _shutdown_quietly(sched)
+
+
+def test_reload_schedules_bad_cron_file_isolated():
+    """#286：坏 cron 文件（旧路径会在移除全部 job 后炸 CronTrigger）同样被隔离，
+    同目录健康任务不受牵连。"""
+    base = _new_sandbox()
+    cfg = make_fake_config(base)
+    _write_schedule(cfg.schedules_dir, "ok.json", {"id": "ok", "task": "t", "cron": "0 8 * * *"})
+    _write_schedule(cfg.schedules_dir, "badcron.json", {"id": "badcron", "task": "t", "cron": "99 * * * *"})
+    sched = BackgroundScheduler()
+    try:
+        msg = scheduler.reload_schedules(sched, object(), cfg)
+        assert sched.get_job("javis-ok") is not None
+        assert sched.get_job("javis-badcron") is None
+        assert "1 个任务文件加载失败被跳过" in msg
+        assert "badcron.json" in msg
+        assert "cron" in msg
+    finally:
+        _shutdown_quietly(sched)
+
+
+# ---------------------------------------------------------------- #290 _LIVE_SCHEDULERS 弱引用逐出
+
+def test_live_schedulers_evicts_after_strong_ref_dropped():
+    """#290：make_scheduler 登记的实例在强引用消失后自动逐出 _LIVE_SCHEDULERS
+    （weakref.WeakSet）；旧 list 实现只增不减 → GUI 多项目切换慢泄漏。
+
+    只断言成员资格与弱引用生死：WeakSet + 全量单进程下绝对计数非确定（其他
+    用例登记的 scheduler 实例可被 GC 同期逐出），计数断言不可靠；「无登记
+    残留」由 ref() is None 覆盖（WeakSet 仅持弱引用，实例回收即必已逐出）。
+    """
+    base = _new_sandbox()
+    cfg = make_fake_config(base)
+    _write_schedule(cfg.schedules_dir, "w.json", {"id": "w", "task": "t", "cron": "0 8 * * *"})
+    sched = scheduler.make_scheduler(object(), cfg)
+    assert any(m is sched for m in scheduler._LIVE_SCHEDULERS)  # 登记成功
+    ref = weakref.ref(sched)
+    del sched
+    gc.collect()
+    assert ref() is None, "调度器无强引用后应被回收（WeakSet 仅持弱引用 ⇒ 必已逐出）"
+
+
+def test_archive_at_task_tolerates_evicted_scheduler():
+    """#290：archive_at_task 遍历 _LIVE_SCHEDULERS 容忍逐出——已回收实例不留
+    残影不炸遍历，活实例的 at/cron job 照常移除、文件照常归档。"""
+    base = _new_sandbox()
+    cfg = make_fake_config(base)
+    _write_schedule(
+        cfg.schedules_dir,
+        "ARC.json",
+        {"id": "ARC", "task": "t", "cron": "0 8 * * *", "at": "2099-01-01T08:00:00", "save_path": "vault:Inbox/"},
+    )
+    task = {"id": "ARC", "task": "t", "cron": "0 8 * * *", "at": "2099-01-01T08:00:00", "save_path": "vault:Inbox/"}
+    live = BackgroundScheduler()
+    gone = BackgroundScheduler()
+    scheduler._LIVE_SCHEDULERS.add(live)
+    scheduler._LIVE_SCHEDULERS.add(gone)
+    try:
+        assert scheduler.register_at_jobs(live, object(), cfg)
+        assert live.get_job("javis-at-ARC") is not None
+        gone_ref = weakref.ref(gone)
+        del gone
+        gc.collect()
+        assert gone_ref() is None  # 前置确认：该实例确已逐出
+        scheduler.archive_at_task(cfg, task)  # 遍历不炸（陈旧条目已不在集合）
+        assert live.get_job("javis-at-ARC") is None
+        saved = json.loads((cfg.schedules_dir / "ARC.json").read_text(encoding="utf-8"))
+        assert saved["enabled"] is False  # 文件归档照常
+        assert task["enabled"] is False  # dict 同步照常
+    finally:
+        _shutdown_quietly(live)
