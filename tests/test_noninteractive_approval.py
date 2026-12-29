@@ -8,7 +8,7 @@
 - F 非交互守卫：不消费任何输入 + 进程级一次性提示（reset 测试钩子）
 - G 交互 input_fn 回归（y/n/q 语义不变）
 - H collect 层：EOF 拒绝归一化（不悬挂、非 abandon-None）
-- I 端到端：build_agent → interrupt → main._handle_interrupts 安全拒绝 →
+- I 端到端：build_agent → interrupt → cli_approval.cli_handle_interrupts 安全拒绝 →
   Command(resume) 续跑完成，全程无裸异常（goal 不误 blocked）
 
 纪律：e2e 自建目录（禁 tmp_path/mktemp，基 temp 目录 WinError 5 已中毒）；不触网。
@@ -28,8 +28,9 @@ from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 
 from src import (  # noqa: E402
+    cli_approval,  # noqa: E402  #302 D1: 审批簇外移后的「问人」UI
     commands,  # noqa: E402
-    streaming,  # noqa: E402
+    streaming,  # noqa: E402  决策组装（collect_interrupt_decisions）仍在 streaming
 )
 from src.agent import build_agent  # noqa: E402
 from tests.conftest import make_fake_config  # noqa: E402
@@ -103,13 +104,13 @@ def _inv(args=None):
 
 def test_a_eof_main_read_rejects_without_exception():
     """A: 主选择读点 stdin 直接 EOF —— 安全拒绝，无裸 EOFError。"""
-    result = streaming.cli_prompt_action(_inv(), permission_state=None, input_fn=EOFInput())
+    result = cli_approval.cli_prompt_action(_inv(), permission_state=None, input_fn=EOFInput())
     assert result == {"decision": "reject"}
 
 
 def test_b_pipe_text_never_consumed_as_decision():
     """B: 管道文本 "/exit" 绝不被误当审批决策 —— 无效输入重读，EOF 后拒绝。"""
-    result = streaming.cli_prompt_action(
+    result = cli_approval.cli_prompt_action(
         _inv(), permission_state=None, input_fn=EOFInput(["/exit"])
     )
     assert result == {"decision": "reject"}  # 非 None（abandon）、非 approve
@@ -119,7 +120,7 @@ def test_d_always_approve_prefix_read_eof():
     """D: "a" 后前缀读 EOF —— 拒绝，前缀不持久化（tools 规则零改动）。"""
     state = {"tools": {}}
     inp = EOFInput(["a"])
-    result = streaming.cli_prompt_action(
+    result = cli_approval.cli_prompt_action(
         _inv(), permission_state=state, input_fn=inp
     )
     assert result == {"decision": "reject"}
@@ -128,7 +129,7 @@ def test_d_always_approve_prefix_read_eof():
 
 def test_e_edit_args_read_eof_aborts():
     """E: "e" 后参数读 EOF —— 编辑中止、安全拒绝（原参数不执行、编辑丢弃）。"""
-    result = streaming.cli_prompt_action(
+    result = cli_approval.cli_prompt_action(
         commands.ToolInvocation(name="execute", path="rm -rf /", args={"command": "rm -rf /"}),
         permission_state=None,
         input_fn=EOFInput(["e"]),
@@ -138,7 +139,7 @@ def test_e_edit_args_read_eof_aborts():
 
 def test_f_guard_no_input_consumed_hint_once(monkeypatch, capsys):
     """F: 非交互守卫（input_fn=None + 非 tty）不消费任何输入；提示进程级一次性。"""
-    streaming.reset_noninteractive_hint()
+    cli_approval.reset_noninteractive_hint()
     calls: list[str] = []
 
     def sentinel(_prompt):
@@ -146,21 +147,21 @@ def test_f_guard_no_input_consumed_hint_once(monkeypatch, capsys):
         raise AssertionError("sentinel input must not be called")
 
     monkeypatch.setattr("builtins.input", sentinel)
-    monkeypatch.setattr(streaming, "is_noninteractive_stdin", lambda: True)
+    monkeypatch.setattr(cli_approval, "is_noninteractive_stdin", lambda: True)
     inv = _inv()
 
-    r1 = streaming.cli_prompt_action(inv, permission_state=None)
+    r1 = cli_approval.cli_prompt_action(inv, permission_state=None)
     out1 = capsys.readouterr().out
     assert r1 == {"decision": "reject"}
     assert "需交互审批请在终端运行" in out1 and "/yolo on" in out1  # 进程级一次性提示行
 
-    r2 = streaming.cli_prompt_action(inv, permission_state=None)
+    r2 = cli_approval.cli_prompt_action(inv, permission_state=None)
     out2 = capsys.readouterr().out
     assert r2 == {"decision": "reject"}
     assert "/yolo on" not in out2  # 一次性提示不再刷屏（逐次安全拒绝行仍会出现）
 
-    streaming.reset_noninteractive_hint()
-    r3 = streaming.cli_prompt_action(inv, permission_state=None)
+    cli_approval.reset_noninteractive_hint()
+    r3 = cli_approval.cli_prompt_action(inv, permission_state=None)
     out3 = capsys.readouterr().out
     assert r3 == {"decision": "reject"}
     assert "/yolo on" in out3  # reset 后提示重现
@@ -172,13 +173,13 @@ def test_g_interactive_input_fn_regression():
     inv = commands.ToolInvocation(
         name="write_file", path="f.txt", args={"file_path": "f.txt", "content": "x"}
     )
-    assert streaming.cli_prompt_action(
+    assert cli_approval.cli_prompt_action(
         inv, permission_state=None, input_fn=lambda _p: "y"
     ) == {"decision": "approve"}
-    assert streaming.cli_prompt_action(
+    assert cli_approval.cli_prompt_action(
         inv, permission_state=None, input_fn=lambda _p: "n"
     ) == {"decision": "reject"}
-    assert streaming.cli_prompt_action(
+    assert cli_approval.cli_prompt_action(
         inv, permission_state=None, input_fn=lambda _p: "q"
     ) is None
 
@@ -187,7 +188,7 @@ def test_h_collect_layer_eof_normalized_reject():
     """H: collect 层 EOF 拒绝归一化 —— 决策 reject（带标准消息），不悬挂、非 abandon-None。"""
     resume = streaming.collect_interrupt_decisions(
         [_fake_interrupt("execute", {"command": "rm -rf /"})],
-        lambda inv: streaming.cli_prompt_action(
+        lambda inv: cli_approval.cli_prompt_action(
             inv, permission_state=None, input_fn=EOFInput()
         ),
         permission_state=None,
@@ -206,11 +207,9 @@ def _self_dir() -> Path:
 
 
 def test_i_e2e_noninteractive_reject_resumes(monkeypatch):
-    """I: 端到端 —— interrupt → main._handle_interrupts 安全拒绝 → 续跑完成，
+    """I: 端到端 —— interrupt → cli_approval.cli_handle_interrupts 安全拒绝 → 续跑完成，
     全程无裸异常（裸 EOFError 曾进 _stream_turn fatal 分支把 goal 误记 blocked）。"""
     from langgraph.types import Command
-
-    import src.main as main
 
     root = _self_dir()
     try:
@@ -225,8 +224,8 @@ def test_i_e2e_noninteractive_reject_resumes(monkeypatch):
             raise AssertionError("noninteractive guard must not consume input")
 
         monkeypatch.setattr("builtins.input", sentinel)
-        monkeypatch.setattr(streaming, "is_noninteractive_stdin", lambda: True)
-        streaming.reset_noninteractive_hint()
+        monkeypatch.setattr(cli_approval, "is_noninteractive_stdin", lambda: True)
+        cli_approval.reset_noninteractive_hint()
 
         config = {"configurable": {"thread_id": "199-eof"}, "recursion_limit": 40}
         stream = agent.stream_events(
@@ -239,7 +238,9 @@ def test_i_e2e_noninteractive_reject_resumes(monkeypatch):
         assert stream.interrupted, "应触发审批中断"
         assert stream.interrupts, "应有中断信息"
 
-        resume = main._handle_interrupts(stream.interrupts, None, thread_id="199-eof")
+        resume = cli_approval.cli_handle_interrupts(
+            stream.interrupts, permission_state=None, thread_id="199-eof"
+        )
         assert resume is not None
         assert resume["decisions"][0]["type"] == "reject"
         assert calls == []  # 终端输入/管道文本从未被消费

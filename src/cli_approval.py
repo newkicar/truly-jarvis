@@ -1,0 +1,238 @@
+"""CLI 终端审批 UI（#302 D1：从 src/streaming.py 外移，逻辑零改动）。
+
+职责：CLI/TUI-无头路径的「问人」交互——print/input 审批头、y/n/e/a/q 选择、
+always-approve 前缀读取、参数编辑、非交互 stdin 安全拒绝（#199），以及
+cli_handle_interrupts 统一入口（合并 main.py 原三份审批闭包的公共体）。
+
+依赖方向（#302 D1-6，单向）：
+- 本模块 **可以** import streaming 的决策组装（collect_interrupt_decisions 等，
+  三前端共享的「组装」层留在 streaming）；
+- **streaming 不得 import 本模块**（streaming 是 CLI/TUI/GUI 共用内核，
+  不得依赖 CLI 专属 UI）。
+
+不搬的（留 streaming，三前端共享）：collect_interrupt_decisions 及决策组装
+helpers、format_agent_error（共用展示层）。
+"""
+from __future__ import annotations
+
+import sys
+from collections.abc import Callable
+
+from src import commands, streaming
+
+
+def is_noninteractive_stdin() -> bool:
+    """stdin 是否非交互通道（管道/重定向/已关闭输入）。
+
+    正常终端 isatty()=True（交互，守卫不触发）；管道任务/pytest 等非 tty
+    上下文 isatty()=False；stdin 状态异常（detached 等）isatty() 可能抛
+    ValueError/OSError，同样按非交互处理。
+    """
+    try:
+        return not sys.stdin.isatty()
+    except (ValueError, OSError):
+        return True
+
+
+_noninteractive_hint_shown = False
+
+
+def reset_noninteractive_hint() -> None:
+    """测试钩子：清除进程级一次性「审批不可用」提示标志。"""
+    global _noninteractive_hint_shown
+    _noninteractive_hint_shown = False
+
+
+def note_noninteractive_approvals() -> None:
+    """进程级一次性提示：非交互环境审批不可用，gated 操作全部安全拒绝（并给指引）。"""
+    global _noninteractive_hint_shown
+    if _noninteractive_hint_shown:
+        return
+    _noninteractive_hint_shown = True
+    print(
+        "    [非交互 stdin] 审批不可用，本次及后续 gated 操作将全部安全拒绝（不放行）。"
+        "需交互审批请在终端运行，或使用 /yolo on 免审批。"
+    )
+def _cli_prompt_header(
+    inv: commands.ToolInvocation,
+    *,
+    input_fn,
+    vault_path,
+    workspace_root,
+    review_note: str | None,
+) -> dict | None:
+    """打印 [审批] 头 + 预览/参数；非交互 stdin 直接返回安全拒绝，否则返回 None。"""
+    from src.tui_format import permission_preview
+
+    print(f"\n  [审批] {inv.name}")
+    # #20: proxy-review 回落注记（裁决 ask 时说明为何未自动放行）
+    if review_note:
+        print(f"    [proxy-review] {review_note}")
+    preview = permission_preview(inv, vault_path=vault_path, workspace_root=workspace_root)
+    if preview:
+        print(preview)
+    elif inv.args:
+        for k, v in inv.args.items():
+            print(f"    {k}: {str(v)[:120]}")
+    if input_fn is None and is_noninteractive_stdin():
+        # #199: 非交互 stdin —— 审批不可用。不消费任何管道文本（后续输入不误作
+        # 审批决定，"y"/"/exit" 一律不读），直接安全拒绝（不放行、不悬挂、不抛异常）。
+        note_noninteractive_approvals()
+        print("    [安全拒绝] 审批不可用（非交互 stdin），本操作未放行。")
+        return {"decision": "reject"}
+    return None
+
+
+def _cli_read_execute_prefix(_read, inv, default: str):
+    """execute 的 always-approve 前缀读取；EOF 返回 None（安全拒绝），否则返回前缀字符串。"""
+    p = _read(f"    将写回 '{default} *': allow，命令前缀（回车=默认；输入「全」= 整工具） > ")
+    if p is None:
+        # #199: 前缀读 EOF —— 不持久化前缀，安全拒绝（不放行）。
+        print("    [安全拒绝] stdin 已结束，无法持久化前缀，本操作未放行。")
+        return None
+    p = p.strip()
+    if not p:
+        return default
+    if p == "全":
+        return "*"
+    return p
+
+
+def _cli_always_approve(inv, permission_state: dict | None, _read) -> dict:
+    from src.permissions import GATED_TOOLS, extract_command_prefix
+    from src.tool_call import command as _command
+
+    if permission_state is None or inv.name not in GATED_TOOLS:
+        print(f"    无法持久化 {inv.name} 的 always approve（非 gated tool 或未配置）")
+        return {"decision": "always_approve"}
+    if inv.name == "execute":
+        default = extract_command_prefix(_command(inv.args or {}))
+        p = _cli_read_execute_prefix(_read, inv, default)
+        if p is None:
+            return {"decision": "reject"}
+        return {"decision": "always_approve", "prefix": p}
+    return {"decision": "always_approve"}
+
+
+def _cli_edit_choice(inv, _read) -> dict:
+    print("    编辑参数（留空使用原值）:")
+    edited = dict(inv.args or {})
+    for k in list(edited.keys()):
+        new_v = _read(f"    {k} [原: {str(edited[k])[:60]}] > ")
+        if new_v is None:
+            # #199: 参数读 EOF —— 编辑中止，安全拒绝（原参数不执行、编辑丢弃）。
+            print("    [安全拒绝] stdin 已结束，参数编辑中止，本操作未放行。")
+            return {"decision": "reject"}
+        new_v = new_v.strip()
+        if new_v:
+            edited[k] = new_v
+    return {"decision": "edit", "edited": edited}
+
+
+_CLI_RETRY = object()
+
+
+def _cli_prompt_choice(choice: str, inv, permission_state: dict | None, _read):
+    if choice == "y":
+        return {"decision": "approve"}
+    if choice == "n":
+        return {"decision": "reject"}
+    if choice == "q":
+        return None
+    if choice == "a":
+        return _cli_always_approve(inv, permission_state, _read)
+    if choice == "e":
+        return _cli_edit_choice(inv, _read)
+    print("    无效输入")
+    return _CLI_RETRY
+
+
+def cli_prompt_action(
+    inv: commands.ToolInvocation,
+    *,
+    permission_state: dict | None,
+    input_fn: Callable[[str], str] | None = None,
+    on_always_approve: Callable[[str], None] | None = None,
+    vault_path=None,
+    workspace_root=None,
+    review_note: str | None = None,
+) -> dict | None:
+    """CLI 终端逐条审批，返回 modal 同构结果 dict。"""
+    read = input_fn or input
+
+    def _read(prompt: str) -> str | None:
+        """#199: 读一行输入；EOF（管道结束/输入耗尽）返回 None，由调用方安全收尾审批。"""
+        try:
+            return read(prompt)
+        except EOFError:
+            return None
+
+    header = _cli_prompt_header(
+        inv,
+        input_fn=input_fn,
+        vault_path=vault_path,
+        workspace_root=workspace_root,
+        review_note=review_note,
+    )
+    if header is not None:
+        return header
+    while True:
+        raw = _read(
+            "    操作: [y]本次放行 [n]拒绝 [e]编辑参数 [a]always approve(q 放弃本轮) > "
+        )
+        if raw is None:
+            # #199: stdin 已耗尽 —— 安全拒绝，不裸抛 EOFError 杀回合（goal 不误 blocked）。
+            print("    [安全拒绝] stdin 已结束，审批不可用，本操作未放行。")
+            return {"decision": "reject"}
+        outcome = _cli_prompt_choice(raw.strip().lower(), inv, permission_state, _read)
+        if outcome is not _CLI_RETRY:
+            return outcome
+
+
+def cli_handle_interrupts(
+    interrupts,
+    *,
+    permission_state: dict | None = None,
+    thread_id: str = "",
+    on_always_approve: Callable[[str], None] | None = None,
+    vault_path=None,
+    workspace_root=None,
+    note: str | None = None,
+) -> dict | None:
+    """CLI HITL 中断统一入口（#302 D1：合并 main.py 原三份审批闭包的公共体）。
+
+    - proxy-review 注记（#20/#21：ask→说明；deny→一次性覆盖提示）：note 为
+      None 时逐条经 proxy_review_note 自动计算（原三闭包同款）；显式给 str
+      则原样透传（测试/特殊路径接缝）。
+    - cli_prompt_action 与 collect_interrupt_decisions 的调用参数逐字保持
+      （原 live 闭包全量传参；原 main.py 死代码闭包的缺省项即 None，等价）。
+    - 决策**组装**留在 streaming.collect_interrupt_decisions（三前端共享，
+      单向依赖：本模块 → streaming）。
+    """
+
+    def prompt_with_note(inv):
+        # #20/#21: proxy-review 注记（ask→说明；deny→一次性覆盖提示）
+        if note is None:
+            from src.proxy_reviewer import proxy_review_note
+
+            resolved_note, _ = proxy_review_note(
+                permission_state, inv.name, thread_id, override_hint=True
+            )
+        else:
+            resolved_note = note
+        return cli_prompt_action(
+            inv,
+            permission_state=permission_state,
+            on_always_approve=on_always_approve,
+            vault_path=vault_path,
+            workspace_root=workspace_root,
+            review_note=resolved_note,
+        )
+
+    return streaming.collect_interrupt_decisions(
+        interrupts,
+        prompt_with_note,
+        permission_state=permission_state,
+        thread_id=thread_id,
+        on_always_approve=on_always_approve,
+    )

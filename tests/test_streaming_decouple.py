@@ -1,13 +1,14 @@
 """#182: streaming 回合生命周期与事件消费解耦——纯逻辑接缝回归测试。
 
 覆盖 streaming.py 中从 consume_stream_events / collect_interrupt_decisions /
-cli_prompt_action 提取出的纯事件适配与审批/收尾职责（#182 提取的接缝），
+cli_prompt_action 提取出的纯事件适配与审批/收尾职责（#182 提取的接缝；
+#302 D1 后审批簇「问人」UI 已外移 src.cli_approval，本文件相应切换引用），
 断言钉住重构前的对外行为（消息顺序、{"decisions": [...]} 审批契约、
 取消/drain 收尾语义、usage 累计）。只读 src，不修改 src。
 
 纪律：全部 fake 纯内存（无 tmp_path / tempfile）。
 """
-from src import commands, streaming
+from src import cli_approval, commands, streaming
 from src.streaming import (
     _SUBAGENT_ACTIVE,
     _SUBAGENT_DONE,
@@ -770,71 +771,71 @@ def test_fallback_thread_id_vestigial_empty():
 
 
 def test_cli_approve():
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["y"]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["y"]))
     assert out == {"decision": "approve"}
 
 
 def test_cli_reject():
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["n"]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["n"]))
     assert out == {"decision": "reject"}
 
 
 def test_cli_abandon():
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["q"]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["q"]))
     assert out is None
 
 
 def test_cli_invalid_input_retries_case_insensitive(capsys):
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["z", "Y"]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq(["z", "Y"]))
     assert out == {"decision": "approve"}
     assert "无效输入" in capsys.readouterr().out
 
 
 def test_cli_eof_safe_reject(capsys):
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq([]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=_read_seq([]))
     assert out == {"decision": "reject"}
     assert "安全拒绝" in capsys.readouterr().out
 
 
 def test_cli_always_approve_non_gated_tool_no_persist(capsys):
     inv = commands.ToolInvocation("some_tool", "", {"k": "v"}, None)
-    out = streaming.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["a"]))
+    out = cli_approval.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["a"]))
     assert out == {"decision": "always_approve"}
     assert "无法持久化" in capsys.readouterr().out
 
 
 def test_cli_always_approve_execute_default_prefix():
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a", ""]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a", ""]))
     assert out == {"decision": "always_approve", "prefix": "git"}
 
 
 def test_cli_always_approve_execute_wildcard_prefix():
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a", "全"]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a", "全"]))
     assert out == {"decision": "always_approve", "prefix": "*"}
 
 
 def test_cli_always_approve_execute_prefix_eof_reject(capsys):
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a"]))
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a"]))
     assert out == {"decision": "reject"}
     assert "安全拒绝" in capsys.readouterr().out
 
 
 def test_cli_edit_keeps_blank_and_replaces_set():
     inv = commands.ToolInvocation("write_file", "/x", {"path": "/x", "content": "old"}, None)
-    out = streaming.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["e", "", "new"]))
+    out = cli_approval.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["e", "", "new"]))
     assert out == {"decision": "edit", "edited": {"path": "/x", "content": "new"}}
 
 
 def test_cli_edit_eof_aborts_reject(capsys):
     inv = commands.ToolInvocation("write_file", "/x", {"path": "/x"}, None)
-    out = streaming.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["e"]))
+    out = cli_approval.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["e"]))
     assert out == {"decision": "reject"}
     assert "参数编辑中止" in capsys.readouterr().out
 
 
 def test_cli_noninteractive_stdin_safe_reject(monkeypatch, capsys):
     fake_stdin = type("FakeStdin", (), {"isatty": staticmethod(lambda: False)})()
-    monkeypatch.setattr(streaming.sys, "stdin", fake_stdin)
-    out = streaming.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=None)
+    monkeypatch.setattr(cli_approval.sys, "stdin", fake_stdin)
+    out = cli_approval.cli_prompt_action(_exec_inv(), permission_state=None, input_fn=None)
     assert out == {"decision": "reject"}
     assert "安全拒绝" in capsys.readouterr().out

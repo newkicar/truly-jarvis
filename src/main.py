@@ -7,7 +7,7 @@ CLI 支持 /exit、/sessions、/delete-session、/use、/skills、/history、/re
 import os
 import sys
 
-from src import checkpoint_gc, commands, scheduler, startup, streaming
+from src import checkpoint_gc, cli_approval, commands, scheduler, startup, streaming
 from src.agent import build_agent
 from src.checkpoint_router import RoutingCheckpointer, install_wal_checkpoint_atexit
 from src.config import ConfigError, ensure_utf8_stdout, load_config
@@ -118,28 +118,6 @@ def _run_session(agent, thread_id: str, sched=None, permission_state: dict | Non
         _stream_turn(agent, thread_id, user_input, permission_state, config)
 
 
-def _handle_interrupts(interrupts, permission_state: dict | None = None, thread_id: str = ""):
-    """展示待审批操作并收集用户决策，返回 Command.resume 内容。"""
-
-    def prompt_with_note(inv):
-        # #20/#21: proxy-review 注记（ask→说明；deny→一次性覆盖提示）
-        from src.proxy_reviewer import proxy_review_note
-
-        note, _ = proxy_review_note(permission_state, inv.name, thread_id, override_hint=True)
-        return streaming.cli_prompt_action(
-            inv,
-            permission_state=permission_state,
-            review_note=note,
-        )
-
-    return streaming.collect_interrupt_decisions(
-        interrupts,
-        prompt_with_note,
-        permission_state=permission_state,
-        thread_id=thread_id,
-    )
-
-
 def _stream_replay(agent, thread_id: str, checkpoint_id: str, permission_state: dict | None = None, config=None):
     """从 checkpoint 用 stream_events(v3) 重跑，实时打印子代理/工具/最终回答。"""
     print()
@@ -149,31 +127,19 @@ def _stream_replay(agent, thread_id: str, checkpoint_id: str, permission_state: 
     def on_always_approve(name: str) -> None:
         print(f"    已永久放行 {name}（已写入 jarvis.json，以后自动放行）")
 
-    def prompt_with_note(inv):
-        # #20/#21: proxy-review 注记（ask→说明；deny→一次性覆盖提示）
-        from src.proxy_reviewer import proxy_review_note
-
-        note, _ = proxy_review_note(permission_state, inv.name, thread_id, override_hint=True)
-        return streaming.cli_prompt_action(
-            inv,
-            permission_state=permission_state,
-            on_always_approve=on_always_approve,
-            vault_path=vault_path,
-            workspace_root=workspace_root,
-            review_note=note,
-        )
-
     streaming.run_agent_turn(
         agent,
         thread_id,
         None,
         checkpoint_id=checkpoint_id,
-        handle_interrupts=lambda interrupts: streaming.collect_interrupt_decisions(
+        # #302 D1: 审批闭包归一——原 prompt_with_note + collect 内联闭包 → cli_handle_interrupts
+        handle_interrupts=lambda interrupts: cli_approval.cli_handle_interrupts(
             interrupts,
-            prompt_with_note,
             permission_state=permission_state,
             thread_id=thread_id,
             on_always_approve=on_always_approve,
+            vault_path=vault_path,
+            workspace_root=workspace_root,
         ),
         callbacks={
             "on_subagent": lambda name, status, depth=0: print(f"{'  ' * depth}  [{name}] {status}"),
@@ -239,20 +205,6 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
     def on_always_approve(name: str) -> None:
         print(f"    已永久放行 {name}（已写入 jarvis.json，以后自动放行）")
 
-    def prompt_with_note(inv):
-        # #20/#21: proxy-review 注记（ask→说明；deny→一次性覆盖提示）
-        from src.proxy_reviewer import proxy_review_note
-
-        note, _ = proxy_review_note(permission_state, inv.name, thread_id, override_hint=True)
-        return streaming.cli_prompt_action(
-            inv,
-            permission_state=permission_state,
-            on_always_approve=on_always_approve,
-            vault_path=vault_path,
-            workspace_root=workspace_root,
-            review_note=note,
-        )
-
     while True:
         print()
         try:
@@ -260,12 +212,14 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
                 agent,
                 thread_id,
                 user_input,
-                handle_interrupts=lambda interrupts: streaming.collect_interrupt_decisions(
+                # #302 D1: 审批闭包归一——原 prompt_with_note + collect 内联闭包 → cli_handle_interrupts
+                handle_interrupts=lambda interrupts: cli_approval.cli_handle_interrupts(
                     interrupts,
-                    prompt_with_note,
                     permission_state=permission_state,
                     thread_id=thread_id,
                     on_always_approve=on_always_approve,
+                    vault_path=vault_path,
+                    workspace_root=workspace_root,
                 ),
                 callbacks={
                     "on_subagent": lambda name, status, depth=0: print(f"{'  ' * depth}  [{name}] {status}"),
