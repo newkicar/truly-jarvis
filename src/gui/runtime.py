@@ -28,9 +28,9 @@ from src.gui.session_registry import (
     generate_session_name,
     registry_path,
 )
-from src.gui.turn_gate import TurnGate
 from src.jump_in_queue import JumpInRegistry
 from src.plan_mode import effective_mode
+from src.turn_gate import TurnGate
 
 
 @dataclass
