@@ -194,7 +194,17 @@ def build_doctor_report(
 
 
 # ---------------------------------------------------------------- Qt 渲染
-_STATUS_COLOR = {STATUS_OK: "#2ecc71", STATUS_WARN: "#f39c12", STATUS_FAIL: "#e74c3c"}
+# #329：状态色迁移语义 token（规范 §5.3；#326 MCP 行状态迁移 main_window._mcp_row_state
+# 先例）——ok→positive · warn→warning · fail→negative · 未知/进行中/禁用→muted。
+# 本模块只有 ok/warn/fail 三状态常量（无「进行中」「禁用」态，未来新增时在此表扩行）。
+# 色值一律调用时经 theme.current_tokens() 读取（模块级常量会冻结主题）；
+# 提示行 = faint（与 QSS #hint-note 同族；原提示行灰硬编码已删除）。
+_STATUS_TOKEN = {STATUS_OK: "positive", STATUS_WARN: "warning", STATUS_FAIL: "negative"}
+
+
+def _status_token(status: str) -> str:
+    """状态 → 语义 token 名；未知状态回落 muted（纯函数，零 Qt 依赖）。"""
+    return _STATUS_TOKEN.get(status, "muted")
 
 
 def _esc(s: str) -> str:
@@ -202,24 +212,44 @@ def _esc(s: str) -> str:
 
 
 def doctor_report_markup(rows: list[DoctorRow]) -> str:
-    """报告 → QLabel RichText（字段逐个转义，结构 HTML 由本函数拼装）。"""
+    """报告 → QLabel RichText（字段逐个转义，结构 HTML 由本函数拼装）。
+
+    #329：状态点色调用时取 theme.current_tokens()（_status_token 映射），
+    切主题后下次构建 markup 即跟随新色板。"""
+    from src.gui import theme
+
+    tok = theme.current_tokens()
     out: list[str] = []
     last_block: str | None = None
     for r in rows:
         if r.block != last_block:
             out.append(f'<div style="margin-top:8px"><b>{_esc(r.block)}</b></div>')
             last_block = r.block
-        color = _STATUS_COLOR.get(r.status, "#999999")
-        hint = f'<div style="color:#8892a0;margin-left:16px">↳ {_esc(r.hint)}</div>' if r.hint else ""
+        color = tok[_status_token(r.status)]
+        hint = (
+            f'<div style="color:{tok["faint"]};margin-left:16px">↳ {_esc(r.hint)}</div>'
+            if r.hint
+            else ""
+        )
+        # 迁移顺手修：原 `style="{color}"` 缺 `color:` 前缀（裸 hex 值不是合法
+        # CSS 声明，Qt 富文本解析时整条忽略——状态点实际从未显色）；对齐 pane.py
+        # #320 拆色先例写全 `color:`（符号 ● 与状态语义成对，§6 非颜色线索纪律不变）。
         out.append(
-            f'<div style="margin-left:8px"><span style="{color};font-weight:bold">●</span> '
+            f'<div style="margin-left:8px">'
+            f'<span style="color:{color};font-weight:bold">●</span> '
             f"<b>{_esc(r.item)}</b> — {_esc(r.detail)}{hint}</div>"
         )
     return "\n".join(out)
 
 
 def make_doctor_dialog(rows: list[DoctorRow], parent=None):
-    """自检对话框（延迟导入 PySide6，报告构建可无 Qt 环境测试）。"""
+    """自检对话框（延迟导入 PySide6，报告构建可无 Qt 环境测试）。
+
+    #329 重渲时机限制（明确记录，非缺陷修复项）：对话框是临时窗口——markup 在
+    构造期一次取色（theme.current_tokens()），**打开期间切主题不实时跟随**；
+    关闭后重开（或再次 /doctor）即取新色板。实时跟随需 main_window._on_theme
+    向已打开对话框广播重渲（本工单范围红线禁改 main_window.py，列为遗留问题，
+    见 PR #329）。与 #326 MCP 菜单同语义：菜单/对话框重开即跟随。"""
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QScrollArea, QVBoxLayout
 
