@@ -5,6 +5,7 @@ from pathlib import Path
 
 from rich.markdown import Markdown
 from rich.markup import escape
+from rich.theme import Theme
 
 from src.commands import ToolInvocation
 
@@ -12,6 +13,41 @@ TOOL_PREVIEW_MAX_LINES = 10
 PERMISSION_DIFF_MAX_LINES = 30
 DEFAULT_TUI_THEME = "textual-dark"
 LEGACY_BAD_THEMES = frozenset({"ansi-light"})
+
+# #305: TUI Markdown 语义配色主题（push 单点 = JarvisApp.on_mount，见 tui.py；不得 per-write push/pop）。
+# 硬约束（tui-ux14 先例）：命名色 only——禁裸 truecolor hex（部分终端画空）、禁 rich
+# color-markup 字符串注入（Textual 8.2.8 MarkupError）；Theme 值经 rich Style.parse 解析，命名色安全。
+# 键表 = rich Markdown 经 console.get_style 消费的 markdown.* 语义键（rich/markdown.py 源码穷举）；
+# paragraph/item 留默认（整段/整项上色过重）；code_block 走 code_theme=monokai pygments（已彩色）。
+# D2 结论（行内代码，选候选 a）：rich 行内代码语义键是 markdown.code（markdown-it tag=code，
+# 非 code_inline——issue 键清单穷举时漏此键，DeepWiki 键表 + 社区先例佐证）；覆盖 rich 默认
+# "bold cyan on black" → 亮黄 on grey15 底色 chip，与青族标题/链接形成「代码=黄族」可辨识分层。
+# 候选 a 优势：render_markdown 签名与全部消费点零改动（主题在渲染期经 app.console 解析，
+# ai_stream_renderable 的裸 Markdown 同享）；候选 b（inline_code_lexer pygments）需改所有构造点
+# 且 python lexer 套任意行内代码观感差，弃用。
+# 链接键注意（rich 15.0.0 源码实证）：hyperlinks=True（默认）时链接标签的实际生效键是
+# markdown.link_url（+ link meta），markdown.link 仅 hyperlinks=False 回落路径用（标签渲染成
+# 「label (url)」文本）——两键同取 cyan+下划线，保证验收「链接 cyan+下划线」在默认路径成立。
+JARVIS_MARKDOWN_THEME = Theme(
+    {
+        "markdown.h1": "bold bright_magenta",
+        "markdown.h2": "bold magenta",
+        "markdown.h3": "bold cyan",
+        "markdown.h4": "bold cyan",
+        "markdown.h5": "bold cyan",
+        "markdown.h6": "bold cyan",
+        "markdown.link": "bold cyan underline",
+        "markdown.link_url": "bold cyan underline",
+        "markdown.block_quote": "dim italic",
+        "markdown.hr": "dim",
+        "markdown.kbd": "bold green",
+        "markdown.code": "bold bright_yellow on grey15",
+        # D3 best-effort：rich 15 消费 markdown.table.header（heading.stylize）与
+        # markdown.table.border；表头只加属性级 bold 强调（不上色，避免与青族语义冲突），
+        # 边框留 rich 默认。
+        "markdown.table.header": "bold",
+    }
+)
 
 
 def truncate_lines(text: str, max_lines: int = TOOL_PREVIEW_MAX_LINES) -> str:
