@@ -20,13 +20,21 @@ load_dotenv(override=False) 默认语义：文件不覆盖已存在的进程环�
   有 running loop 时回落专用线程池（_MCP_SYNC_BRIDGE_EXECUTOR）。
 
 并行加载 + per-server 启动超时（#275，对标 codex-rs codex-mcp）：
-- load_mcp_tools 线程池并发握手（对齐同文件 probe_mcp_servers 模式）：主线程只做
-  「配置解析 → client 构造 → 协程创建」（get_tools 为 async 方法，调用零 I/O），
-  实际握手在 worker 线程 asyncio.run 执行；server 数 ≤ 16 时全并行，
-  总耗时 ≈ 最慢单 server（基线串行为各 server 之和）。
+- load_mcp_tools daemon 线程并发握手：主线程只做「配置解析 → client 构造 →
+  协程创建」（get_tools 为 async 方法，调用零 I/O），实际握手在 worker 线程
+  asyncio.run 执行；全 server 并行，总耗时 ≈ 最慢单 server（基线串行为各
+  server 之和）。
 - server 级 startup_timeout_sec（缺省 15s，对标 codex rmcp_client.rs
   DEFAULT_STARTUP_TIMEOUT / mcp_types.rs per-server 配置项）：等待预算耗尽 →
   跳过该 server + 警告，不挂住启动（沿用「跳过+警告不阻断」语义）。
+
+退出安全（#283，退出挂死根因修复）：
+- 握手 worker 必须是 daemon 线程（threading.Thread(daemon=True) + 自管结果槽位
+  _HandshakeSlot）：stdlib concurrent.futures.thread 注册 atexit 钩子
+  _python_exit，解释器退出时强制 join 所有池 worker；某 server 的 asyncio.run
+  清理阶段卡在 Windows IOCP 残留句柄（ProactorEventLoop）时主流程已正常返回、
+  进程却永不退出（py-spy 实证，#283）。daemon 线程解释器退出时由 OS 直接回收、
+  不被 join；worker 只写内存槽位无副作用，强杀安全。
 
 工具目录缓存（#278，对标 codex-rs tool_catalog_cache.rs）：
 - load_mcp_tools 每 server 握手前先查缓存：key = sha1(server 名 + 规范化
@@ -301,14 +309,38 @@ _MCP_LOAD_DEFAULT_TIMEOUT = 15.0
 DEFAULT_STARTUP_TIMEOUT（上游现值 30s；#275 issue 记 10s 与上游不符，取中 15s）。
 server 级 startup_timeout_sec 可覆盖（对标 codex-rs config/src/mcp_types.rs）。"""
 
-_MCP_LOAD_MAX_WORKERS = 16
-"""并行加载线程池上限：server 数 ≤ 16 全并行（总耗时 ≈ 最慢单 server，#275 验收
-< 10s）；病态配置（> 16）分批，避免 stdio 子进程同时 spawn 风暴。批内 server
-的超时预算仍从提交时刻起算（排队导致的预算耗尽按启动超时跳过，可调大
-startup_timeout_sec 缓解）。"""
-
 _SKIPPED_SERVER = object()
 """_await_handshake 哨兵：该 server 已跳过（超时/失败，警告已打印），无工具产出。"""
+
+
+@dataclass
+class _HandshakeSlot:
+    """单 server 握手结果槽位（#283）：daemon worker 写、主线程 Event 等待。
+
+    写侧（worker 线程）先写 value/error、再 event.set()——Event 的
+    happens-before（内部条件锁 release/acquire）保证主线程 wait() 返回 True
+    或 is_set() 为 True 后字段写可见，无需额外锁。
+    """
+
+    event: threading.Event = field(default_factory=threading.Event)
+    value: Any = None
+    error: BaseException | None = None
+
+
+def _run_handshake_slot(slot: _HandshakeSlot, handshake) -> None:
+    """daemon worker 体（#283）：执行握手协程，结果/异常写入槽位。
+
+    捕获 BaseException 存入槽位（asyncio.CancelledError 亦为 BaseException）：
+    裸线程没有 future 兜异常——未捕获异常会让 event 永不置位，主线程只能等满
+    预算误报「启动超时」。统一入槽由主线程归类（跳过+警告），对齐旧
+    ThreadPoolExecutor future 语义；finally 保证无论如何都置位 event。
+    """
+    try:
+        slot.value = asyncio.run(handshake)
+    except BaseException as exc:  # noqa: BLE001 —— worker 异常入槽，主线程归类
+        slot.error = exc
+    finally:
+        slot.event.set()
 
 
 def _server_startup_timeout(raw_cfg: dict) -> float:
@@ -347,27 +379,21 @@ def _prepare_server_handshake(name: str, raw_cfg: dict):
 
 
 def _await_handshake(
-    name: str, raw_cfg: dict, fut: Any, deadline: float, start: float
+    name: str, raw_cfg: dict, slot: _HandshakeSlot, deadline: float, start: float
 ) -> list:
-    """等待单 server 握手结果（deadline 预算制，#275）。
+    """等待单 server 握手结果（deadline 预算制，#275；daemon 槽位制，#283）。
 
     返回工具列表；超时/失败返回 _SKIPPED 哨兵（警告已打印，不抛出）。
     - 等待预算耗尽且 worker 未完成 → 启动超时跳过（dedicated 文案：可调整
-      startup_timeout_sec / 检查连通性）；worker 线程无法强杀，握手任其自行
-      结束（同 probe_mcp_servers 对死 stdio worker 的既有注记）；
-    - 预算边界竞态（result 超时瞬间 worker 恰好完成）→ 重取真实结果再分类；
+      startup_timeout_sec / 检查连通性）；daemon worker 无法强杀、解释器退出
+      时也不被 join（OS 回收，#283 根因修复），握手任其自行结束——只写内存
+      槽位无副作用，强杀安全；
+    - 预算边界竞态（wait 超时瞬间 worker 恰好完成）→ 复查 is_set 再取真实
+      结果归类（对应旧 fut.done() 分支）；
     - worker 自身异常 → _warn_server_failure 类别化建议。
     """
     remaining = max(0.05, deadline - time.monotonic())
-    try:
-        return fut.result(timeout=remaining)
-    except TimeoutError:
-        if fut.done():
-            try:
-                return fut.result()
-            except Exception as exc:  # noqa: BLE001
-                _warn_server_failure(name, raw_cfg, exc)
-                return _SKIPPED_SERVER
+    if not slot.event.wait(remaining) and not slot.event.is_set():
         timeout = _server_startup_timeout(raw_cfg)
         print(
             f"[MCP] 跳过 server '{name}'（启动超时 >{timeout:g}s）："
@@ -375,14 +401,16 @@ def _await_handshake(
             f"（可调大 mcps.servers.{name}.startup_timeout_sec 或检查 server 连通性）"
         )
         logging.debug(
-            "[MCP] server %s 启动超时：等待预算 %ss 耗尽（worker 握手仍在进行，无法强杀）",
+            "[MCP] server %s 启动超时：等待预算 %ss 耗尽"
+            "（daemon worker 握手仍在进行，不强杀、退出时不 join）",
             name,
             round(deadline - start, 1),
         )
         return _SKIPPED_SERVER
-    except Exception as exc:  # noqa: BLE001
-        _warn_server_failure(name, raw_cfg, exc)
+    if slot.error is not None:
+        _warn_server_failure(name, raw_cfg, slot.error)
         return _SKIPPED_SERVER
+    return slot.value
 
 
 _MCP_TOOL_BUDGET_RATIO_DEFAULT = 0.5
@@ -610,13 +638,16 @@ def _collect_server_results(servers: dict, results: dict, hits: set) -> list:
 
 
 def load_mcp_tools(mcps_config: dict) -> list:
-    """同步加载所有启用的 MCP server 工具（线程池并行，#275）。
+    """同步加载所有启用的 MCP server 工具（daemon 线程并行，#275/#283）。
 
     返回契约不变：工具列表 + tool_name_prefix 命名（消费方零改动）。
-    - 并行加载：对齐 probe_mcp_servers 模式（池上限 16，server 数 ≤ 16 全并行，
-      总耗时 ≈ 最慢单 server）；结果按 server 配置序收集，输出顺序确定。
+    - 并行加载：每 server 一个 daemon 线程握手（全并行，总耗时 ≈ 最慢单
+      server）；结果按 server 配置序收集，输出顺序确定。
     - per-server 启动超时：startup_timeout_sec（缺省 15s）→ 超时跳过 + 警告，
       不挂住启动（#275 验收：死/慢 server 被跳过并警告）。
+    - 退出安全（#283）：握手 worker 全为 daemon 线程——stdlib atexit 钩子会
+      强制 join 池 worker，asyncio.run 清理阶段卡 IOCP 残留句柄时进程退出
+      挂死；daemon 线程退出时由 OS 回收，根除该回归。
     - 工具目录缓存（#278）：per-server 配置哈希键，命中直接复用工具列表零握手
       （切回已加载过的项目 <3s）；配置变自动 miss 重载；只缓存成功加载；消费方
       零改动（预算守卫在调用方侧，缓存命中时照常执行，与缓存正交）。
@@ -639,49 +670,45 @@ def load_mcp_tools(mcps_config: dict) -> list:
     client_cls = MultiServerMCPClient
     results: dict[str, list] = {}
     hits: set[str] = set()
-    pool: ThreadPoolExecutor | None = None
-    try:
-        start = time.monotonic()
-        prepared: list[tuple[str, dict, Any, float]] = []
-        for name, raw_cfg in servers.items():
-            # #278：缓存命中 → 直接复用工具目录，零握手（「切回已加载项目 <3s」路径）
-            key = _catalog_key(name, raw_cfg)
-            cached = _catalog_lookup(key, client_cls)
-            if cached is not None:
-                results[name] = cached
-                hits.add(name)
-                continue
-            try:
-                handshake = _prepare_server_handshake(name, raw_cfg)
-            except Exception as exc:  # noqa: BLE001 —— 配置错/client 构造失败
-                _warn_server_failure(name, raw_cfg, exc)
-                continue
-            if pool is None:
-                # 懒建池：全命中路径零线程池开销
-                pool = ThreadPoolExecutor(
-                    max_workers=min(len(servers), _MCP_LOAD_MAX_WORKERS),
-                    thread_name_prefix="mcp-load",
-                )
-            prepared.append(
-                (
-                    name,
-                    raw_cfg,
-                    pool.submit(asyncio.run, handshake),
-                    start + _server_startup_timeout(raw_cfg),
-                )
-            )
-        for name, raw_cfg, fut, deadline in prepared:
-            loaded = _await_handshake(name, raw_cfg, fut, deadline, start)
-            if loaded is _SKIPPED_SERVER:
-                continue
-            bridged = _with_sync_bridge(loaded)
-            results[name] = bridged
-            # 只缓存成功加载（失败/超时已在上方跳过 → 下次加载重试）
-            _catalog_put(_catalog_key(name, raw_cfg), client_cls, bridged)
-    finally:
-        # 死掉的 stdio worker 线程无法强杀；不 join，避免挂住调用方（同 probe）
-        if pool is not None:
-            pool.shutdown(wait=False)
+    start = time.monotonic()
+    prepared: list[tuple[str, dict, _HandshakeSlot, float]] = []
+    for idx, (name, raw_cfg) in enumerate(servers.items()):
+        # #278：缓存命中 → 直接复用工具目录，零握手（「切回已加载项目 <3s」路径）
+        key = _catalog_key(name, raw_cfg)
+        cached = _catalog_lookup(key, client_cls)
+        if cached is not None:
+            results[name] = cached
+            hits.add(name)
+            continue
+        try:
+            handshake = _prepare_server_handshake(name, raw_cfg)
+        except Exception as exc:  # noqa: BLE001 —— 配置错/client 构造失败
+            _warn_server_failure(name, raw_cfg, exc)
+            continue
+        # #283：daemon 线程替代 ThreadPoolExecutor——stdlib atexit 钩子
+        # （concurrent.futures.thread._python_exit）会强制 join 所有池 worker，
+        # 某 server 的 asyncio.run 清理阶段卡 Windows IOCP 残留句柄
+        # （ProactorEventLoop）时主流程已返回、进程永不退出。daemon 线程解释器
+        # 退出时由 OS 直接回收、不被 join；worker 只写内存槽位（_HandshakeSlot）
+        # 无文件/网络写副作用，强杀安全。懒建线程：全缓存命中路径零线程。
+        slot = _HandshakeSlot()
+        threading.Thread(
+            target=_run_handshake_slot,
+            args=(slot, handshake),
+            name=f"mcp-load_{idx}",
+            daemon=True,
+        ).start()
+        prepared.append(
+            (name, raw_cfg, slot, start + _server_startup_timeout(raw_cfg))
+        )
+    for name, raw_cfg, slot, deadline in prepared:
+        loaded = _await_handshake(name, raw_cfg, slot, deadline, start)
+        if loaded is _SKIPPED_SERVER:
+            continue
+        bridged = _with_sync_bridge(loaded)
+        results[name] = bridged
+        # 只缓存成功加载（失败/超时已在上方跳过 → 下次加载重试）
+        _catalog_put(_catalog_key(name, raw_cfg), client_cls, bridged)
     return _collect_server_results(servers, results, hits)
 
 
