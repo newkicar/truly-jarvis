@@ -19,6 +19,15 @@ load_dotenv(override=False) 默认语义：文件不覆盖已存在的进程环�
   （_with_sync_bridge）：无 running loop 时 asyncio.run 直接执行，
   有 running loop 时回落专用线程池（_MCP_SYNC_BRIDGE_EXECUTOR）。
 
+并行加载 + per-server 启动超时（#275，对标 codex-rs codex-mcp）：
+- load_mcp_tools 线程池并发握手（对齐同文件 probe_mcp_servers 模式）：主线程只做
+  「配置解析 → client 构造 → 协程创建」（get_tools 为 async 方法，调用零 I/O），
+  实际握手在 worker 线程 asyncio.run 执行；server 数 ≤ 16 时全并行，
+  总耗时 ≈ 最慢单 server（基线串行为各 server 之和）。
+- server 级 startup_timeout_sec（缺省 15s，对标 codex rmcp_client.rs
+  DEFAULT_STARTUP_TIMEOUT / mcp_types.rs per-server 配置项）：等待预算耗尽 →
+  跳过该 server + 警告，不挂住启动（沿用「跳过+警告不阻断」语义）。
+
 动态工具权限注册（#254）：load_mcp_tools 加载的工具在 main.py 装配时经
 permissions.register_dynamic_tools 注册进共享权限 state；plan/side 门对注册名
 硬拦（第三方自报只读 annotations 不受信任），deny 规则与 interrupt_on 拦截面
@@ -272,39 +281,145 @@ def _classify_mcp_failure(
     return _classify_local_failure(name, cfg, inner, lowered)
 
 
-def load_mcp_tools(mcps_config: dict) -> list:
-    """同步加载所有启用的 MCP server 工具。
+_MCP_LOAD_DEFAULT_TIMEOUT = 15.0
+"""per-server 启动超时缺省（秒）。对标 codex-rs codex-mcp/src/rmcp_client.rs
+DEFAULT_STARTUP_TIMEOUT（上游现值 30s；#275 issue 记 10s 与上游不符，取中 15s）。
+server 级 startup_timeout_sec 可覆盖（对标 codex-rs config/src/mcp_types.rs）。"""
 
-    单个 server 加载失败 → 跳过并打印警告，不影响其他 server。
-    mcps_config 为 javis.json 的 mcps 段（OpenCode 风格 {"servers": {...}}）。
-    async-only 工具自动补同步桥 func（_with_sync_bridge，#164）。
-    无配置或全部失败时返回空列表。
-    单 server 失败按类别给排查建议（_classify_mcp_failure，#204 OBS6），
-    原始异常保留在 logging.debug；无配置保持静默。
+_MCP_LOAD_MAX_WORKERS = 16
+"""并行加载线程池上限：server 数 ≤ 16 全并行（总耗时 ≈ 最慢单 server，#275 验收
+< 10s）；病态配置（> 16）分批，避免 stdio 子进程同时 spawn 风暴。批内 server
+的超时预算仍从提交时刻起算（排队导致的预算耗尽按启动超时跳过，可调大
+startup_timeout_sec 缓解）。"""
+
+_SKIPPED_SERVER = object()
+"""_await_handshake 哨兵：该 server 已跳过（超时/失败，警告已打印），无工具产出。"""
+
+
+def _server_startup_timeout(raw_cfg: dict) -> float:
+    """server 级启动超时（秒）：startup_timeout_sec，缺省 15s；非数字/≤ 0 回落缺省。"""
+    try:
+        timeout = float(raw_cfg.get("startup_timeout_sec", _MCP_LOAD_DEFAULT_TIMEOUT))
+    except (TypeError, ValueError):
+        return _MCP_LOAD_DEFAULT_TIMEOUT
+    return timeout if timeout > 0 else _MCP_LOAD_DEFAULT_TIMEOUT
+
+
+def _warn_server_failure(name: str, raw_cfg: dict, exc: BaseException) -> None:
+    """单 server 失败 → 类别标签 + 排查建议警告（#204 OBS6 既有语义）。
+
+    原始异常保留在 logging.debug 供调试；调用方负责跳过该 server 继续加载。
+    """
+    label, advice, inner = _classify_mcp_failure(name, raw_cfg, exc)
+    print(f"[MCP] 跳过 server '{name}'（{label}）：{advice}")
+    logging.debug("[MCP] server %s 加载失败原始异常", name, exc_info=inner)
+
+
+def _prepare_server_handshake(name: str, raw_cfg: dict):
+    """主线程段（#275）：配置解析 → client 构造 → 握手协程创建（零 I/O）。
+
+    get_tools 为 async 方法，调用只创建协程不执行握手；真实 I/O（stdio 子进程 /
+    HTTP）延迟到 worker 线程 asyncio.run。配置错（_parse_server_config ValueError）
+    在此同步抛出，由调用方归入单 server 失败跳过路径。
+    """
+    connection = _parse_server_config(raw_cfg)
+    client = MultiServerMCPClient(
+        {name: connection},
+        tool_name_prefix=True,
+        handle_tool_errors=True,
+    )
+    return client.get_tools(server_name=name)
+
+
+def _await_handshake(
+    name: str, raw_cfg: dict, fut: Any, deadline: float, start: float
+) -> list:
+    """等待单 server 握手结果（deadline 预算制，#275）。
+
+    返回工具列表；超时/失败返回 _SKIPPED 哨兵（警告已打印，不抛出）。
+    - 等待预算耗尽且 worker 未完成 → 启动超时跳过（dedicated 文案：可调整
+      startup_timeout_sec / 检查连通性）；worker 线程无法强杀，握手任其自行
+      结束（同 probe_mcp_servers 对死 stdio worker 的既有注记）；
+    - 预算边界竞态（result 超时瞬间 worker 恰好完成）→ 重取真实结果再分类；
+    - worker 自身异常 → _warn_server_failure 类别化建议。
+    """
+    remaining = max(0.05, deadline - time.monotonic())
+    try:
+        return fut.result(timeout=remaining)
+    except TimeoutError:
+        if fut.done():
+            try:
+                return fut.result()
+            except Exception as exc:  # noqa: BLE001
+                _warn_server_failure(name, raw_cfg, exc)
+                return _SKIPPED_SERVER
+        timeout = _server_startup_timeout(raw_cfg)
+        print(
+            f"[MCP] 跳过 server '{name}'（启动超时 >{timeout:g}s）："
+            f"startup_timeout_sec 内未完成握手，跳过不阻断其余 server 加载"
+            f"（可调大 mcps.servers.{name}.startup_timeout_sec 或检查 server 连通性）"
+        )
+        logging.debug(
+            "[MCP] server %s 启动超时：等待预算 %ss 耗尽（worker 握手仍在进行，无法强杀）",
+            name,
+            round(deadline - start, 1),
+        )
+        return _SKIPPED_SERVER
+    except Exception as exc:  # noqa: BLE001
+        _warn_server_failure(name, raw_cfg, exc)
+        return _SKIPPED_SERVER
+
+
+def load_mcp_tools(mcps_config: dict) -> list:
+    """同步加载所有启用的 MCP server 工具（线程池并行，#275）。
+
+    返回契约不变：工具列表 + tool_name_prefix 命名（消费方零改动）。
+    - 并行加载：对齐 probe_mcp_servers 模式（池上限 16，server 数 ≤ 16 全并行，
+      总耗时 ≈ 最慢单 server）；结果按 server 配置序收集，输出顺序确定。
+    - per-server 启动超时：startup_timeout_sec（缺省 15s）→ 超时跳过 + 警告，
+      不挂住启动（#275 验收：死/慢 server 被跳过并警告）。
+    - 单个 server 加载失败 → 跳过并打印警告，不影响其他 server。
+    - mcps_config 为 javis.json 的 mcps 段（OpenCode 风格 {"servers": {...}}）。
+    - async-only 工具自动补同步桥 func（_with_sync_bridge，#164）。
+    - 无配置或全部失败时返回空列表。
+    - 单 server 失败按类别给排查建议（_classify_mcp_failure，#204 OBS6），
+      原始异常保留在 logging.debug；无配置保持静默。
     """
     servers = _enabled_servers(mcps_config)
     if not servers:
         return []
 
+    pool = ThreadPoolExecutor(
+        max_workers=min(len(servers), _MCP_LOAD_MAX_WORKERS),
+        thread_name_prefix="mcp-load",
+    )
     tools: list = []
-    for name, raw_cfg in servers.items():
-        try:
-            connection = _parse_server_config(raw_cfg)
-            client = MultiServerMCPClient(
-                {name: connection},
-                tool_name_prefix=True,
-                handle_tool_errors=True,
+    try:
+        start = time.monotonic()
+        prepared: list[tuple[str, dict, Any, float]] = []
+        for name, raw_cfg in servers.items():
+            try:
+                handshake = _prepare_server_handshake(name, raw_cfg)
+            except Exception as exc:  # noqa: BLE001 —— 配置错/client 构造失败
+                _warn_server_failure(name, raw_cfg, exc)
+                continue
+            prepared.append(
+                (
+                    name,
+                    raw_cfg,
+                    pool.submit(asyncio.run, handshake),
+                    start + _server_startup_timeout(raw_cfg),
+                )
             )
-            tools.extend(
-                _with_sync_bridge(asyncio.run(client.get_tools(server_name=name)))
-            )
+        for name, raw_cfg, fut, deadline in prepared:
+            loaded = _await_handshake(name, raw_cfg, fut, deadline, start)
+            if loaded is _SKIPPED_SERVER:
+                continue
+            tools.extend(_with_sync_bridge(loaded))
             print(f"[MCP] 已加载 server '{name}'")
-        except Exception as exc:  # noqa: BLE001
-            label, advice, inner = _classify_mcp_failure(name, raw_cfg, exc)
-            print(f"[MCP] 跳过 server '{name}'（{label}）：{advice}")
-            logging.debug(
-                "[MCP] server %s 加载失败原始异常", name, exc_info=inner
-            )
+    finally:
+        # 死掉的 stdio worker 线程无法强杀；不 join，避免挂住调用方（同 probe）
+        pool.shutdown(wait=False)
     return tools
 
 
