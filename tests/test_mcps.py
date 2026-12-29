@@ -51,6 +51,20 @@ class TestParseServerConfig:
         assert conn["transport"] == "streamable_http"
         assert conn["url"] == "http://localhost:8000/mcp"
 
+    def test_remote_missing_url_raises_valueerror(self):
+        # #288：缺 url 是配置错误（ValueError → 「配置错误」类），
+        # 不再 KeyError 漏进 remote 失败分支被误报「连接失败」
+        with pytest.raises(ValueError, match="url"):
+            _parse_server_config({"type": "remote"})
+
+    def test_remote_empty_url_raises_valueerror(self):
+        with pytest.raises(ValueError, match="url"):
+            _parse_server_config({"type": "remote", "url": ""})
+
+    def test_remote_whitespace_url_raises_valueerror(self):
+        with pytest.raises(ValueError, match="url"):
+            _parse_server_config({"type": "remote", "url": "   "})
+
     def test_unknown_type_raises(self):
         with pytest.raises(ValueError):
             _parse_server_config({"type": "nope", "url": "x"})

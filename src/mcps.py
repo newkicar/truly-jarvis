@@ -177,7 +177,16 @@ def _parse_server_config(raw: dict) -> Connection:
             conn["cwd"] = raw["cwd"]
         return conn
     if server_type == "remote":
-        conn = {"transport": "streamable_http", "url": raw["url"]}
+        # #288：缺 url 此前 raw["url"] 抛 KeyError，落入 remote 失败分支被误归类
+        # 「连接失败」（诱导查网络而非配置，且文案还带双空格）；改显式校验——
+        # 缺失/空串解析期抛 ValueError，经 _is_config_error 归「配置错误」类。
+        url = raw.get("url")
+        if url is None or not str(url).strip():
+            raise ValueError(
+                "remote server 缺少 url 字段（或 url 为空）：请检查 jarvis.json "
+                "mcps.servers 的 url 字段完整性"
+            )
+        conn = {"transport": "streamable_http", "url": url}
         if raw.get("headers"):
             conn["headers"] = dict(raw["headers"])
         return cast(Connection, conn)
