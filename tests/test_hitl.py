@@ -2,7 +2,8 @@
 
 用 fake 模型触发 execute tool call，验证：
 1. interrupt 被触发（stream.interrupted）
-2. _handle_interrupts 能收集决策
+2. cli_approval.cli_handle_interrupts 能收集决策（#302 D1：原 main.py 死代码审批闭包
+   与两个 live 内联闭包归一）
 3. Command(resume) 续跑成功
 """
 import warnings
@@ -63,7 +64,7 @@ def _fake_config(tmp_path):
 
 def test_hitl_interrupt_triggers_and_resumes(tmp_path, monkeypatch):
     """执行审批中断 → 批准 → 续跑完成。"""
-    import src.main as main
+    import src.cli_approval as cli_approval
 
     cfg = _fake_config(tmp_path)
     model = ToolCallingFake()
@@ -72,9 +73,8 @@ def test_hitl_interrupt_triggers_and_resumes(tmp_path, monkeypatch):
     # 模拟审批输入：第一次 approve
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     # #199: 模拟交互终端——非交互 stdin（CI/pytest）下守卫会安全拒绝，输入模拟不生效
-    import src.streaming as streaming
-
-    monkeypatch.setattr(streaming, "is_noninteractive_stdin", lambda: False)
+    # #302 D1: 审批簇已外移 src.cli_approval（stub 拦截面同步切换）
+    monkeypatch.setattr(cli_approval, "is_noninteractive_stdin", lambda: False)
 
     config = {"configurable": {"thread_id": "hitl-test"}, "recursion_limit": 40}
     stream = agent.stream_events(
@@ -89,7 +89,7 @@ def test_hitl_interrupt_triggers_and_resumes(tmp_path, monkeypatch):
     assert stream.interrupts, "应有中断信息"
 
     # 提取中断，走 CLI 审批处理（模拟输入 y）
-    resume = main._handle_interrupts(stream.interrupts, None)
+    resume = cli_approval.cli_handle_interrupts(stream.interrupts, permission_state=None)
     assert resume is not None
     assert resume["decisions"][0]["type"] == "approve"
 
@@ -110,7 +110,7 @@ def test_hitl_interrupt_triggers_and_resumes(tmp_path, monkeypatch):
 
 def test_hitl_reject_returns_rejection(tmp_path, monkeypatch):
     """拒绝审批 → 决策带 reject 消息。"""
-    import src.main as main
+    import src.cli_approval as cli_approval
 
     cfg = _fake_config(tmp_path)
     model = ToolCallingFake()
@@ -127,7 +127,7 @@ def test_hitl_reject_returns_rejection(tmp_path, monkeypatch):
         pass
 
     assert stream.interrupted
-    resume = main._handle_interrupts(stream.interrupts, None)
+    resume = cli_approval.cli_handle_interrupts(stream.interrupts, permission_state=None)
     assert resume["decisions"][0]["type"] == "reject"
     assert "拒绝" in resume["decisions"][0]["message"]
 
@@ -140,14 +140,13 @@ def _fake_interrupt(tool="execute", args=None):
     )()
 
 
-def test_handle_interrupts_edit_returns_edited_action(monkeypatch):
+def test_cli_handle_interrupts_edit_returns_edited_action(monkeypatch):
     """CLI e：编辑参数 → resume 带 edited_action。"""
-    import src.main as main
-    from src import streaming
+    from src import cli_approval
 
     interrupts = [_fake_interrupt("execute", {"command": "rm -rf /"})]
     inputs = iter(["e", "echo safe"])
-    real_cli = streaming.cli_prompt_action
+    real_cli = cli_approval.cli_prompt_action
 
     def inject_input_cli(inv, **kwargs):
         return real_cli(
@@ -156,8 +155,10 @@ def test_handle_interrupts_edit_returns_edited_action(monkeypatch):
             input_fn=lambda _: next(inputs),
         )
 
-    monkeypatch.setattr(streaming, "cli_prompt_action", inject_input_cli)
-    resume = main._handle_interrupts(interrupts, {"default": "ask", "tools": {}})
+    monkeypatch.setattr(cli_approval, "cli_prompt_action", inject_input_cli)
+    resume = cli_approval.cli_handle_interrupts(
+        interrupts, permission_state={"default": "ask", "tools": {}}
+    )
     assert resume is not None
     decision = resume["decisions"][0]
     assert decision["type"] == "edit"
@@ -165,10 +166,9 @@ def test_handle_interrupts_edit_returns_edited_action(monkeypatch):
     assert decision["edited_action"]["args"]["command"] == "echo safe"
 
 
-def test_handle_interrupts_always_approve_updates_state_and_json(monkeypatch, tmp_path):
+def test_cli_handle_interrupts_always_approve_updates_state_and_json(monkeypatch, tmp_path):
     """CLI a + 「全」：execute 整工具放行 → permission_state 更新并写 jarvis.json（工单 03 兜底路径）。"""
-    import src.main as main
-    from src import streaming
+    from src import cli_approval
 
     interrupts = [_fake_interrupt("execute", {"command": "git status"})]
     state = {"default": "ask", "tools": {"execute": "ask", "write_file": "ask"}}
@@ -188,7 +188,7 @@ def test_handle_interrupts_always_approve_updates_state_and_json(monkeypatch, tm
     monkeypatch.setattr(perms, "dump_permissions_json", fake_dump)
     monkeypatch.setattr(perms, "apply_permission_override", fake_apply)
 
-    real_cli = streaming.cli_prompt_action
+    real_cli = cli_approval.cli_prompt_action
     _seq = iter(["a", "全"])  # 第一次=选 a；第二次=前缀「全」=整工具放行（工单 03 兜底）
 
     def inject_input_cli(inv, **kwargs):
@@ -199,8 +199,8 @@ def test_handle_interrupts_always_approve_updates_state_and_json(monkeypatch, tm
             on_always_approve=kwargs.get("on_always_approve"),
         )
 
-    monkeypatch.setattr(streaming, "cli_prompt_action", inject_input_cli)
-    resume = main._handle_interrupts(interrupts, state)
+    monkeypatch.setattr(cli_approval, "cli_prompt_action", inject_input_cli)
+    resume = cli_approval.cli_handle_interrupts(interrupts, permission_state=state)
     assert resume is not None
     assert resume["decisions"][0]["type"] == "approve"
     assert state["tools"]["execute"] == "allow"
@@ -257,14 +257,14 @@ def test_cli_prompt_action_review_note() -> None:
     import contextlib
     import io
 
-    from src import streaming
+    from src import cli_approval
     from src.commands import ToolInvocation
 
     inv = ToolInvocation(name="execute", path="rm x", args={"command": "rm x"})
     perms = {"default": "ask", "tools": {"execute": "ask"}}
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        res = streaming.cli_prompt_action(
+        res = cli_approval.cli_prompt_action(
             inv,
             permission_state=perms,
             input_fn=lambda _: "y",
@@ -275,7 +275,7 @@ def test_cli_prompt_action_review_note() -> None:
 
     out2 = io.StringIO()
     with contextlib.redirect_stdout(out2):
-        res2 = streaming.cli_prompt_action(
+        res2 = cli_approval.cli_prompt_action(
             inv, permission_state=perms, input_fn=lambda _: "y"
         )
     assert res2 == {"decision": "approve"}
