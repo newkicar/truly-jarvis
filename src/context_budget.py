@@ -70,7 +70,9 @@ def _section_harness(config: Config) -> BudgetSection:
 
 def _memory_display_name(config: Config, entry: str) -> str:
     """索引/清单展示名：memory_dir 内 → 相对名；外（profile 记忆目录）→ posix 全路径。"""
-    p = Path(entry.replace("/", "\\"))
+    from src.agent import _memory_entry_path
+
+    p = _memory_entry_path(entry)
     try:
         return p.relative_to(Path(config.memory_dir).resolve()).as_posix()
     except ValueError:
@@ -89,13 +91,17 @@ def _memory_full_inject_chars(contents: list[tuple[str, str]]) -> int:
 
 def _section_memory(config: Config) -> BudgetSection:
     """memory 段：逐文件列名+大小；合计 = 当前注入模式估算（index 缺省索引 / full 逃生门全文）。"""
-    from src.agent import _collect_memory_files, build_memory_index_text
+    from src.agent import (
+        _collect_memory_files,
+        _memory_entry_path,
+        build_memory_index_text,
+    )
 
     files = _collect_memory_files(config, None)
     sub_lines: list[str] = []
     contents: list[tuple[str, str]] = []
     for entry in files:
-        p = Path(entry.replace("/", "\\"))
+        p = _memory_entry_path(entry)
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:

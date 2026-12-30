@@ -670,9 +670,20 @@ def _collect_memory_files(config, profile_spec):
 MEMORY_INDEX_SUMMARY_MAX = 60
 
 
+def _memory_entry_path(entry: str) -> Path:
+    """memory 清单条目 → 原生 Path（#366：禁止分隔符转换，唯一入口）。
+
+    _collect_memory_files 条目统一为正斜杠形态；Windows pathlib 原生认 '/'、
+    Linux '/' 即原生分隔符，两平台 Path(entry) 均正确。硬编码
+    replace("/", "\\") 会在 Linux 把 posix 绝对路径变成含反斜杠的相对路径
+    （读取失败 + 反斜杠污染索引文本，PR #366 Linux CI 退回根因）。
+    """
+    return Path(entry)
+
+
 def _memory_virtual_path(config, entry: str) -> str:
     """索引展示路径：memory_dir 内 → /memories/<相对路径>；外（profile 记忆目录）→ posix 全路径。"""
-    p = Path(entry.replace("/", "\\"))
+    p = _memory_entry_path(entry)
     try:
         rel = p.resolve().relative_to(Path(config.memory_dir).resolve())
         return "/memories/" + rel.as_posix()
@@ -702,7 +713,7 @@ def build_memory_index_text(config: Config, memory_files: list[str]) -> str:
     lines = ["## 长期记忆索引"]
     for entry in memory_files:
         vpath = _memory_virtual_path(config, entry)
-        p = Path(entry.replace("/", "\\"))
+        p = _memory_entry_path(entry)
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:

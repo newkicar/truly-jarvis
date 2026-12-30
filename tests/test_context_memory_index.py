@@ -120,6 +120,37 @@ def test_index_text_uses_absolute_path_for_outside_files(workdir):
     assert "外部笔记" in text
 
 
+def test_entry_reaches_path_unconverted_on_any_platform(workdir, monkeypatch):
+    """#366 跨平台回归：memory 条目必须原样到达 Path，不得做分隔符转换。
+
+    spy agent.Path 构造入参：若重新引入 replace("/", "\\\\")，任何平台
+    （含 Windows 开发机）都会看到反斜杠化入参——Linux 上 posix 绝对路径
+    变成含反斜杠的相对路径 → 索引读取失败 + 反斜杠污染（PR #366 退回
+    根因）；正确实现原样透传条目。覆盖 agent 索引管线 + context_budget
+    展示名两条消费路径（共用同一 helper）。
+    """
+    import src.agent as agent_mod
+    import src.context_budget as cb_mod
+
+    cfg = _make_three_files(workdir)
+    files = agent_mod._collect_memory_files(cfg, None)
+
+    seen: list = []
+    orig_path = agent_mod.Path
+
+    def spy(*args, **kwargs):
+        if args:
+            seen.append(args[0])
+        return orig_path(*args, **kwargs)
+
+    monkeypatch.setattr(agent_mod, "Path", spy)
+    agent_mod.build_memory_index_text(cfg, files)
+    cb_mod._memory_display_name(cfg, files[0])
+
+    for entry in files:
+        assert entry in seen, f"条目未原样到达 Path（疑似分隔符转换污染）: {entry}"
+
+
 # ---------------------------------------------------------------------------
 # build_agent 集成（spy create_deep_agent）
 # ---------------------------------------------------------------------------
