@@ -33,7 +33,8 @@ CODING_HARNESS_SUFFIX = """\
 
 # 编码模式工具描述覆盖（register_harness_profile 注入；键集与助手模式的
 # TOOL_DESCRIPTION_OVERRIDES 对齐但内容编码化——task 指向 explore/general，
-# execute 去掉 eval/环境读取话术、保留 cmd 单行约束；quick_search 键有意缺席）。
+# execute 去掉 eval/环境读取话术、保留 cmd 单行约束；quick_search 键有意缺席；
+# 四文件工具键 read_file/edit_file/grep/glob（#348）与助手模式内容一致）。
 CODING_TOOL_DESCRIPTION_OVERRIDES = {
     "execute": (
         "Run a shell command on the local machine. "
@@ -52,6 +53,22 @@ CODING_TOOL_DESCRIPTION_OVERRIDES = {
         "silently truncated (exit 0 but no output means failure, not success); for multi-line "
         "scripts write the .py file first via write_file, then run `python <file>`; "
         "`python -c` must stay on one line; chain operations with && on one line."
+    ),
+    "read_file": (
+        "读取文件文本内容。缺省从第 1 行起最多读 100 行；用 offset（起始行）与 limit（行数）分页读大文件。"
+        "大文件先用 grep 定位行号，再用 read_file 读相关片段——不要整读。"
+    ),
+    "edit_file": (
+        "对文件做精确字符串替换：oldString 必须在文件中唯一匹配，否则拒绝执行。"
+        "匹配失败或不唯一时，扩大 oldString 上下文（多带几行相邻代码）再重试，不要盲目重试同一参数。"
+    ),
+    "grep": (
+        "按字面量搜索文件内容（不是正则）——pattern 原样匹配，正则元字符（如 |、.* 等）都是普通字符。"
+        "要匹配多个词就每个词各跑一次 grep；确实需要正则时改用 execute 调 rg。"
+    ),
+    "glob": (
+        "按 glob 模式列出文件路径，可用 path 参数限定搜索目录。"
+        "模式示例：**/*.py 递归所有 Python 文件、src/*.ts 仅 src 一级目录、**/test_*.py 任意层级测试文件。"
     ),
     "task": (
         "Delegate work to a subagent in an isolated context. "
