@@ -70,6 +70,7 @@ _HELP_COMMANDS = """\
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
   /yolo on | off  YOLO 模式开关：本会话所有动作免审批（仅当前会话、重启即关）
   /model [名称] [档位]  运行中切模型（无参列候选；live 切换优先、必要时整 agent 重建回落）
+  /mode [assistant|coding]  运行中切模式（无参显示当前；编码模式=短提示词+工具裁剪+explore/general 子代理；重建生效、重启回配置）
   /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件工具受信区写/改/删随 /proxy 交 AI 判定（区外/递归删除/超大内容地板回落审批）（仅当前会话、重启即关）
   /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
   /goal <objective>|status|pause|resume|clear|edit  持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久、终态自动关旧建新）
@@ -3075,6 +3076,18 @@ def dispatch_command(  # noqa: C901
         text, new_agent = model_switch.model_command(
             agent,
             cfg,
+            command,
+            rebuild_ctx=getattr(agent, "_jarvis_rebuild_ctx", None),
+        )
+        if new_agent is not None and agent_box is not None:
+            agent_box[0] = new_agent
+        return text, None, None
+    if cmd == "/mode":
+        # #346: 运行中切模式（重建语义同 /model 回落路径；重建时经 agent_box 换引用）
+        from src import mode_switch
+
+        text, new_agent = mode_switch.mode_command(
+            agent,
             command,
             rebuild_ctx=getattr(agent, "_jarvis_rebuild_ctx", None),
         )

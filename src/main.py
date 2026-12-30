@@ -369,6 +369,13 @@ def main(argv=None) -> int:  # noqa: C901
             mcp_tools=mcp_tools,
             jump_in_registry=registry,
         )
+        # #346: 启动日志模式行（AC：当前模式在启动日志可见；TUI 另有 [CODING] 徽章）
+        print(
+            f"[模式] {getattr(config, 'mode', 'assistant')}"
+            "（/mode assistant|coding 运行时切换）",
+            file=sys.stderr,
+            flush=True,
+        )
 
         _app_box: dict = {}
 

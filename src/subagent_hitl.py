@@ -333,6 +333,7 @@ def wrap_subagents_with_hitl(
     default_tools: Any = None,
     backend: Any = None,
     extra_middleware: list[Any] | None = None,
+    include_default_gp: bool = True,
 ) -> list[dict]:
     """把 raw 子代理 spec 列表包成带共享 checkpointer 的 HITL runnable。
 
@@ -343,6 +344,11 @@ def wrap_subagents_with_hitl(
       ``extra_middleware``（如 permission deny）只注入自动补入的 GP 条目，
       内部链 = base3 + extra_middleware + HITL，与 researcher/kk 的 deny 挂载对齐
       （test_agent 契约：全部子代理条目均挂 deny middleware）。
+    - ``include_default_gp=False``（#346 coding 模式）：跳过自动 GP 补入——
+      coding 子代理面 = explore/general，不混装通用 GP；deepagents 侧的默认
+      GP 自动添加另由 coding harness profile 的
+      general_purpose_subagent.enabled=False 压制（agent._register_coding_harness）。
+      缺省 True = 助手模式行为逐字不变。
     """
     out: list[dict] = []
     raw: list[dict] = []
@@ -367,7 +373,7 @@ def wrap_subagents_with_hitl(
                 backend=backend,
             )
         )
-    if _GP_NAME not in names:
+    if include_default_gp and _GP_NAME not in names:
         from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 
         gp_spec = {

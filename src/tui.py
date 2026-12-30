@@ -1570,7 +1570,7 @@ class JarvisApp(App):
         self._refresh_side_badge()
 
     def _status_badges(self) -> list:
-        from src import model_switch
+        from src import mode_switch, model_switch
         from src.permissions import proxy_active, yolo_active
 
         badges: list = []
@@ -1578,6 +1578,9 @@ class JarvisApp(App):
             badges.append("[YOLO]")
         if proxy_active(self.permission_state, self.thread_id):
             badges.append("[PROXY]")
+        # #346: 编码模式徽章（/mode 重建换 agent 后经 _update_sub_title 刷新）
+        if mode_switch.current_mode(self.agent) == "coding":
+            badges.append("[CODING]")
         _mid = model_switch.current_model_id(self.agent)
         if _mid:
             badges.append(f"[model:{_mid}]")
@@ -2158,8 +2161,8 @@ class JarvisApp(App):
                     partial(self._stream_agent, user_input=msg)
                 )
                 return
-            if parts[0] in ("/compact", "/dream", "/model"):
-                # tui-ux15/#111: /compact、/dream、/model 门控（模型调用可阻塞；完成后释放回合门）
+            if parts[0] in ("/compact", "/dream", "/model", "/mode"):
+                # tui-ux15/#111/#346: /compact、/dream、/model、/mode 门控（模型调用可阻塞；完成后释放回合门）
                 log.write(system_message_markup(f"正在执行 {parts[0]}…", info=True))
                 self._show_spinner()
                 self._turn_gate.try_start(self.thread_id, text)

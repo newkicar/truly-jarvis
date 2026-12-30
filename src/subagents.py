@@ -9,6 +9,7 @@ middleware 装配（ADR-0027 / #298）：顺序/成员/状态性单源于 src/mi
 build_middleware_stack。缺键或 None 值 = 该槽跳过（deny/media_guard/result_guard
 未注入即不挂）。
 """
+from src.guard import GuardMiddleware
 from src.inbox_snapshot_middleware import InboxSnapshotMiddleware
 from src.middleware_stack import build_middleware_stack
 from src.vault_guard import VaultWriteGuardMiddleware
@@ -169,6 +170,125 @@ def build_knowledge_keeper(deny_middleware=None, project_root=None, vault_path=N
         "description": KNOWLEDGE_KEEPER_DESCRIPTION,
         "system_prompt": KNOWLEDGE_KEEPER_PROMPT,
         # #287: SUBAGENT_TOOLS_WHITELIST_NOTE——显式空白名单，阻断主代理工具继承
+        "tools": [],
+        "middleware": middlewares,
+    }
+    return spec  # type: ignore[return-value]
+
+
+# ---------------------------------------------------------------------------
+# #346 编码模式子代理：explore（只读搜索）/ general（多步执行）
+# 两 spec 与 researcher/knowledge_keeper 互斥（assistant 模式不出现，coding
+# 模式不混装）；显式空 tools 白名单同 #287 纪律（阻断主代理工具继承）。
+# ---------------------------------------------------------------------------
+
+EXPLORE_PROMPT = """你是 JARVIS 编码模式的 explore 子代理，只做只读搜索与分析（写操作已被权限层禁止）。
+
+## 工作方式
+- 独立的只读工具调用同一轮并行发出（grep / glob / read_file / ls 多路并发），不串行等。
+- 定位代码先 grep / glob 收窄范围，再 read_file 读相关片段；不读无关全文。
+- 追调用方 / 依赖时沿引用逐层展开，每层先列候选再挑相关的读。
+
+## 输出格式
+- 结论先行：直接回答问题（在哪、怎么工作、谁调用）。
+- 每条结论附文件绝对路径与关键行号 / 函数名。
+- 相关代码按相关性排序；不确定的标「未验证」。
+"""
+
+EXPLORE_DESCRIPTION = (
+    "只读代码库搜索与分析子代理（定位代码、追调用关系/依赖、总结结构、"
+    "找配置与入口）。使用 task(explore, …)；写文件/跑命令请改用 general。"
+)
+
+# explore 只读硬禁清单：权限层拦截（AC「explore 写操作被拒，不靠提示词自觉」）。
+# execute 全禁——权限层无法可靠区分只读 shell 命令（重定向/管道即写），
+# 只读语义由工具面（grep/glob/read_file/ls）+ 本清单共同保证。
+EXPLORE_DENIED_TOOLS = frozenset({"write_file", "edit_file", "delete", "execute"})
+
+
+class ExploreWriteGuard(GuardMiddleware):
+    """#346 explore 只读守卫：写类工具执行前拦截，返回 error ToolMessage。
+
+    继承 src.guard.GuardMiddleware（与 SideTaskGuardMiddleware 同范式：
+    wrap/awrap_tool_call → block → error ToolMessage）；拦截点 = 工具执行前
+    （权限层语义，非提示词自觉）。
+    """
+
+    def block(self, view) -> str | None:
+        if view.name in EXPLORE_DENIED_TOOLS:
+            return (
+                f"explore 子代理是只读的：{view.name} 已被权限层禁止。"
+                "请只用 grep/glob/read_file/ls 完成搜索分析，把发现写进最终回复。"
+            )
+        return None
+
+
+def build_explore(deny_middleware=None, media_guard=None, result_guard=None):
+    """构造 explore 子代理 spec（#346 coding 模式，只读搜索分析）。
+
+    middleware = researcher 角色栈（boundary → result_guard → sanitize →
+    deny → media_guard → stagnation → no_progress → truncation，ADR-0027）
+    + ExploreWriteGuard 殿后（最内层 = 最贴近工具执行，写类调用在权限层
+    被拦截为 error ToolMessage，工具本体不执行）。
+    """
+    middlewares = build_middleware_stack(
+        "researcher",
+        {
+            "deny": deny_middleware,
+            "media_guard": media_guard,
+            "result_guard": result_guard,
+        },
+    )
+    middlewares.append(ExploreWriteGuard())
+    spec: dict[str, object] = {
+        "name": "explore",
+        "description": EXPLORE_DESCRIPTION,
+        "system_prompt": EXPLORE_PROMPT,
+        # #287: 显式空白名单收口继承；只读语义另由 ExploreWriteGuard 保证
+        "tools": [],
+        "middleware": middlewares,
+    }
+    return spec  # type: ignore[return-value]
+
+
+GENERAL_PROMPT = """你是 JARVIS 编码模式的 general 子代理，负责多步编码任务（写文件、改代码、跑命令）。
+
+## 工作方式
+- 独立的工具调用同一轮并行发出；先读后改：改文件前先 read 相关代码与周边风格。
+- edit 的 oldString 必须唯一匹配，不唯一就加上下文；专用工具优先于 shell。
+- 最小改动：不顺手重构无关代码；不覆盖/删除不认识的改动，先调查再动。
+- 验证：改完跑相关测试/检查命令，看输出再声称完成；失败先读报错原文再决定动作。
+- Windows cmd 只支持单行命令；多行脚本先 write_file 落盘再单行执行。
+
+## 输出格式
+完成后汇报：改/建了哪些文件、跑了什么验证、结果如何；未完成项明确列出。
+"""
+
+GENERAL_DESCRIPTION = (
+    "多步编码执行子代理（写文件、改代码、跑命令、批量重构）。"
+    "使用 task(general, …)；只读搜索分析请用 explore。"
+)
+
+
+def build_general(deny_middleware=None, media_guard=None, result_guard=None):
+    """构造 general 子代理 spec（#346 coding 模式，多步执行、可写可跑）。
+
+    middleware 栈形与 explore 同（researcher 角色栈），但不挂只读守卫
+    （写/execute 是本职；权限层 deny 规则照常生效）。
+    """
+    middlewares = build_middleware_stack(
+        "researcher",
+        {
+            "deny": deny_middleware,
+            "media_guard": media_guard,
+            "result_guard": result_guard,
+        },
+    )
+    spec: dict[str, object] = {
+        "name": "general",
+        "description": GENERAL_DESCRIPTION,
+        "system_prompt": GENERAL_PROMPT,
+        # #287: 显式空白名单收口继承（文件工具由 FilesystemMiddleware 供给）
         "tools": [],
         "middleware": middlewares,
     }

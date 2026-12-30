@@ -8,7 +8,12 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from deepagents import HarnessProfile, create_deep_agent, register_harness_profile
+from deepagents import (
+    GeneralPurposeSubagentProfile,
+    HarnessProfile,
+    create_deep_agent,
+    register_harness_profile,
+)
 from deepagents.backends import (
     CompositeBackend,
     FilesystemBackend,
@@ -44,20 +49,30 @@ from src.permissions import (
     merge_permissions_deny_wins,
 )
 from src.plugins import load_plugin_wiring
+from src.prompts_coding import (
+    CODING_HARNESS_SUFFIX,
+    CODING_TOOL_DESCRIPTION_OVERRIDES,
+    build_coding_main_prompt,
+)
 from src.proxy_reviewer import PROXY_REVIEW_FALLBACK_MODEL_KEY
 from src.rag import make_semantic_search_tool
 from src.resilience import ToolResultGuardMiddleware
 from src.skill_discovery import manual_only_skill_names
 from src.skill_paths import skill_backend_routes, skill_virtual_sources
 from src.subagent_hitl import wrap_subagents_with_hitl
-from src.subagents import build_knowledge_keeper, build_researcher
+from src.subagents import (
+    build_explore,
+    build_general,
+    build_knowledge_keeper,
+    build_researcher,
+)
 from src.tools import make_deep_search_tool, make_quick_search_tool, make_search_tool
 from src.vault_guard import VaultWriteGuardMiddleware
 from src.wiki import make_wiki_tools
 
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
-_HARNESS_REGISTERED: set[str] = set()
+_HARNESS_REGISTERED: dict[str, str] = {}  # 注册键 → 注册时模式（#346：mode 切换须重注册）
 
 # deepagents HarnessProfile：对抗性推理约束（对标 opencode beast.txt——
 # 逐条打击模型已知弱点，不是语气加强；见 .scratch 教程笔记 0002 课）
@@ -205,21 +220,43 @@ def _harness_suffix_for_model(model_id: str) -> str:
     return JARVIS_HARNESS_SUFFIX
 
 
-def _register_jarvis_harness(model_id: str) -> None:
+def _register_jarvis_harness(model_id: str, mode: str = "assistant") -> None:
     """为当前模型注册 HarnessProfile（deepagents 标准扩展点，非场景 middleware）。
 
     deepagents 对预构建模型实例按 `provider:model` 键查表（如 openai:mimo-v2.5），
     对 spec 字符串按原文查表——两个键都要注册，否则 suffix/工具描述覆盖静默失效。
+
+    #346: mode 感知——coding 模式注册编码 suffix + 编码工具描述覆盖 +
+    默认 GP 子代理禁用（general_purpose_subagent.enabled=False，coding 子代理面
+    = explore/general）。register_harness_profile 为增量合并（scalar 字段
+    prefer-new、tool_description_overrides 按键合并、GP 字段按侧显式值胜出），
+    故模式切换对同一键重注册即完成替换；_HARNESS_REGISTERED 记录注册时模式，
+    模式不同则重注册。助手模式注册内容逐字不变（切回助手时 suffix/覆盖键
+    execute/task/write_todos 全部重写回助手值；GP enabled=False 残留对助手
+    无影响——wrap_subagents_with_hitl 恒供给具名 general-purpose，deepagents
+    自动添加条件不成立）。
     """
-    profile = HarnessProfile(
-        system_prompt_suffix=_harness_suffix_for_model(model_id),
-        tool_description_overrides=dict(TOOL_DESCRIPTION_OVERRIDES),
-    )
+    if mode == "coding":
+        profile = HarnessProfile(
+            system_prompt_suffix=CODING_HARNESS_SUFFIX,
+            tool_description_overrides=dict(CODING_TOOL_DESCRIPTION_OVERRIDES),
+            general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+        )
+    else:
+        profile = HarnessProfile(
+            system_prompt_suffix=_harness_suffix_for_model(model_id),
+            tool_description_overrides=dict(TOOL_DESCRIPTION_OVERRIDES),
+        )
     for key in (model_id, f"openai:{model_id}"):
-        if key in _HARNESS_REGISTERED:
+        if _HARNESS_REGISTERED.get(key) == mode:
             continue
         register_harness_profile(key, profile)
-        _HARNESS_REGISTERED.add(key)
+        _HARNESS_REGISTERED[key] = mode
+
+
+def _register_coding_harness(model_id: str) -> None:
+    """#346: coding 模式注册入口（_register_harness 分支调用；助手路径零改动）。"""
+    _register_jarvis_harness(model_id, mode="coding")
 
 
 def harness_profile_loaded(model_id: str) -> bool:
@@ -598,14 +635,42 @@ def _build_sandboxes(config, permission_state):
 
 
 def _register_harness(config, profile_spec):
-    """注册主模型（及 ticket 02：profile 模型若不同则追加）的 harness profile。"""
+    """注册主模型（及 ticket 02：profile 模型若不同则追加）的 harness profile。
+
+    #346: coding 模式走 _register_coding_harness（编码 suffix/覆盖/GP 禁用）；
+    助手模式路径逐字不变（monkeypatch seam `_fake(name)` 单参调用兼容）。
+    """
+    if str(getattr(config, "mode", "assistant") or "assistant") == "coding":
+        _register_coding_harness(config.model_id)
+        if profile_spec is not None and profile_spec.model_id != config.model_id:
+            _register_coding_harness(profile_spec.model_id)
+        return
     _register_jarvis_harness(config.model_id)
     if profile_spec is not None and profile_spec.model_id != config.model_id:
         _register_jarvis_harness(profile_spec.model_id)
 
 
-def _build_subagent_specs(config, guards, deny_middleware):
-    """构造子代理 spec 三件套：researcher / knowledge_keeper / jarvis.json 自定义。"""
+def _build_subagent_specs(config, guards, deny_middleware, mode: str = "assistant"):
+    """构造子代理 spec：assistant = researcher / knowledge_keeper / 自定义；
+    coding（#346）= explore / general（两种模式不混装，AC 硬约束）。"""
+    if mode == "coding":
+        # #346: coding 子代理面 = explore（只读搜索）+ general（多步执行）；
+        # researcher/knowledge_keeper/自定义 agents 段不进 coding（不混装）。
+        # 文件工具由 FilesystemMiddleware 供给；explore 写操作由
+        # ExploreWriteGuard 权限层拦截（build_explore 内挂载）。
+        return (
+            build_explore(
+                deny_middleware=deny_middleware,
+                media_guard=guards["media_guard"],
+                result_guard=guards["result_guard"],
+            ),
+            build_general(
+                deny_middleware=deny_middleware,
+                media_guard=guards["media_guard"],
+                result_guard=guards["result_guard"],
+            ),
+            [],
+        )
     search_tools = [
         make_quick_search_tool(config.tavily_key),
         make_search_tool(config.tavily_key),
@@ -745,16 +810,25 @@ def _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox):
     return backend, skills
 
 
-def _build_main_tools(config, mcp_tools, permission_state, profile_spec):
-    """构造主代理工具清单（快搜 + MCP + /goal；ticket 02 allow/deny 过滤）。"""
-    main_tools: list = [make_quick_search_tool(config.tavily_key)]
+def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant"):
+    """构造主代理工具清单（快搜 + MCP + /goal；ticket 02 allow/deny 过滤）。
+
+    #346: coding 模式裁剪——quick_search 与 goal×4 不注入（编码任务干扰项），
+    MCP 保留（用户自配可能与编码相关）；文件工具/execute/write_todos/task 由
+    deepagents 后端与注册表供给（不在本函数），eval 经中间件槽位 exclude 剔除
+    （_build_middleware_stack coding 分支）。
+    """
+    main_tools: list = []
+    if mode != "coding":
+        main_tools.append(make_quick_search_tool(config.tavily_key))
     if mcp_tools:
         main_tools.extend(mcp_tools)
     # /goal model-side tools x4 (create_goal/complete_goal/get_goal/update_goal#28), same injection site as MCP (one-time at startup, main agent only);
     # thread_id read from the shared permission_state reference at call time (streaming writes it at each turn start)
-    from src.goal_tools import build_goal_tools
+    if mode != "coding":
+        from src.goal_tools import build_goal_tools
 
-    main_tools.extend(build_goal_tools(permission_state, default_max_turns=config.goals_max_turns))
+        main_tools.extend(build_goal_tools(permission_state, default_max_turns=config.goals_max_turns))
     # ticket 02: profile tool allow/deny filter on the main agent's
     # extra tools; an empty allow-list means unrestricted, deny always removes.
     if profile_spec is not None:
@@ -828,6 +902,7 @@ def _build_middleware_stack(
     profile_spec,
     skills,
     jump_in_registry,
+    mode: str = "assistant",
 ):
     """装配主代理中间件栈（ADR-0027 / #298：顺序契约单源化）。
 
@@ -835,6 +910,9 @@ def _build_middleware_stack(
     本函数只做薄 adapter：构造需站点接线的实例 → 组 prepared dict → 调
     `build_middleware_stack("main", prepared)`。缺键 = 该槽跳过（guards 里的
     media_guard/inbox_snapshot None 值同此语义）。
+
+    #346: coding 模式 exclude code_interpreter 槽（eval 工具面不进 coding 栈）；
+    助手模式 exclude 为空集 = 栈逐槽不变。
     """
     from src.middleware_stack import build_middleware_stack
     from src.plan_mode import PlanModeMiddleware
@@ -867,7 +945,8 @@ def _build_middleware_stack(
         # system_context_enforcer / vault_guard（None 值 = 该槽跳过）
         **guards,
     }
-    return build_middleware_stack("main", prepared)
+    exclude = frozenset({"code_interpreter"}) if mode == "coding" else frozenset()
+    return build_middleware_stack("main", prepared, exclude=exclude)
 
 
 def _build_skills_middleware(backend, config, profile_spec, skills):
@@ -895,9 +974,17 @@ def _build_jump_in_middleware(jump_in_registry, permission_state):
     return MessageQueueJumpInMiddleware(jump_in_registry, permission_state)
 
 
-def _build_system_prompt(config, profile_spec, memory_index_text: str = ""):
-    """组装主 system prompt（基础 + #345 memory 索引段 + ticket 02 profile 后缀与冲突注记）。"""
-    system_prompt = build_main_prompt(config=config)
+def _build_system_prompt(config, profile_spec, memory_index_text: str = "", mode: str = "assistant"):
+    """组装主 system prompt（基础 + #345 memory 索引段 + ticket 02 profile 后缀与冲突注记）。
+
+    #346: coding 模式基础正文换 build_coding_main_prompt（编码环境块 + 编码
+    提示词 + AGENTS.md 项目指令，#345 护栏继续生效）；memory 索引段与 profile
+    后缀拼接逻辑两模式一致。
+    """
+    if mode == "coding":
+        system_prompt = build_coding_main_prompt(config=config)
+    else:
+        system_prompt = build_main_prompt(config=config)
     if memory_index_text:
         system_prompt = system_prompt + "\n\n" + memory_index_text
     if profile_spec is not None:
@@ -984,6 +1071,9 @@ def build_agent(
     install_beta_warning_filters()
     install_langsmith_log_limits()
 
+    # #346: 工作模式（jarvis.json 顶层 mode；getattr 兼容第三方构造的 Config 桩）
+    mode = str(getattr(config, "mode", "assistant") or "assistant")
+
     model, checkpointer, store = _resolve_model_stores(
         config, model, checkpointer, store, profile_spec
     )
@@ -993,7 +1083,7 @@ def build_agent(
     guards = _build_guard_middlewares(config)
     _register_harness(config, profile_spec)
     researcher, knowledge_keeper, config_subagents = _build_subagent_specs(
-        config, guards, deny_middleware
+        config, guards, deny_middleware, mode
     )
     memory_files = _collect_memory_files(config, profile_spec)
     # #345 第二步：memory 注入模式——index（缺省：停用 memory= 全文注入，
@@ -1006,7 +1096,7 @@ def build_agent(
         memory_index_text = build_memory_index_text(config, memory_files)
     soft_sandbox, hard_sandbox = _build_sandboxes(config, permission_state)
     backend, skills = _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox)
-    main_tools = _build_main_tools(config, mcp_tools, permission_state, profile_spec)
+    main_tools = _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode)
     middleware = _build_middleware_stack(
         config,
         model,
@@ -1017,8 +1107,9 @@ def build_agent(
         profile_spec,
         skills,
         jump_in_registry,
+        mode,
     )
-    system_prompt = _build_system_prompt(config, profile_spec, memory_index_text)
+    system_prompt = _build_system_prompt(config, profile_spec, memory_index_text, mode)
     compiled = create_deep_agent(
         model=model,
         backend=backend,
@@ -1031,6 +1122,7 @@ def build_agent(
             default_tools=main_tools,
             backend=backend,
             extra_middleware=[deny_middleware],
+            include_default_gp=mode != "coding",  # #346: coding 子代理面 = explore/general
         ),  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
         system_prompt=system_prompt,
         tools=main_tools,

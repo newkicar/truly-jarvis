@@ -90,6 +90,10 @@ POLICY: dict[str, SlashPolicy] = {
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
         note=f"TUI 回合门排队（运行中切模型）；GUI 锁等待+chip——{_UNIFIED_300}",
     ),
+    "/mode": SlashPolicy(
+        tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
+        note=f"TUI 回合门排队（运行中切模式，agent 重建）；GUI 锁等待+chip——{_UNIFIED_300}",
+    ),
     # ---- GUI 无锁即时组（转录自 main_window.py 旧 IMMEDIATE_SLASH，Issue #70）----
     "/skills": SlashPolicy(
         tui=TUI_IMMEDIATE, gui=GUI_IMMEDIATE, side=None,

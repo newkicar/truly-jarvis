@@ -324,6 +324,9 @@ class Config:
     # #345 第三步：指令文件（AGENTS.md）单文件体积护栏 KB（jarvis.json instructions.max_kb）；
     # 超限截断注入 + 显式标记 + 启动告警（文件本身不改）
     instructions_max_kb: int = 32
+    # #346: 工作模式（jarvis.json 顶层 mode：assistant 缺省 / coding 编码模式——
+    # 短提示词 + 工具裁剪 + explore/general 子代理）；/mode 运行时切换不写盘
+    mode: str = "assistant"
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -648,6 +651,14 @@ def load_config(  # noqa: C901
         checkpoint_warn_gb = 1
     checkpoint_warn_gb = max(1, min(checkpoint_warn_gb, 4096))
 
+    # #346: 工作模式（顶层 mode；非法值告警回落 assistant——不炸启动）
+    mode_raw = data.get("mode", "assistant")
+    if not isinstance(mode_raw, str) or mode_raw not in ("assistant", "coding"):
+        logging.warning(
+            "jarvis.json mode 非法（应为 assistant/coding），回落 assistant: %r", mode_raw
+        )
+        mode_raw = "assistant"
+
     tui_cfg = data.get("tui", {})
     if not isinstance(tui_cfg, dict):
         tui_cfg = {}
@@ -813,6 +824,7 @@ def load_config(  # noqa: C901
         reasoning_passthrough=reasoning_passthrough,
         temperature=temperature,
         reasoning_effort=reasoning_effort,
+        mode=mode_raw,
         dream=dream_cfg,
         auto_compaction=auto_compaction,
         notifications=notifications_cfg,

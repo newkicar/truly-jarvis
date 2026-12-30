@@ -202,13 +202,15 @@ def _get_singleton(key: str, factory: Callable[[], Any]) -> Any:
         return _SINGLETONS[key]
 
 
-def build_middleware_stack(role: str, prepared: dict) -> list:
+def build_middleware_stack(role: str, prepared: dict, exclude: frozenset = frozenset()) -> list:
     """按角色规范序装配中间件有序列表（外→内）。
 
     role ∈ ROLES；prepared = 已构造实例的 dict（guards 惯用法扩展）：
     - prepared 槽按键取实例，**缺键或 None 值 = 该槽跳过**（条件 inclusion）；
     - singleton 槽返回全进程单例；fresh 槽 registry 每次现造新实例；
     - 任何来源解析出 None（可选依赖缺失等）同样跳过该槽。
+    - `exclude`：显式排除的槽 key 集合（#346 coding 模式剔 code_interpreter
+      = eval 工具面不进 coding 栈）；缺省空集 = 助手模式栈逐槽不变。
 
     返回 list 直接传 `create_deep_agent(middleware=...)` / SubAgent spec 的
     `middleware` 键：deepagents 按 list 顺序 merge（同名原地替换，见模块
@@ -219,6 +221,8 @@ def build_middleware_stack(role: str, prepared: dict) -> list:
     stack: list = []
     for slot in _SLOTS:
         if role not in slot.roles:
+            continue
+        if slot.key in exclude:
             continue
         if slot.source == "prepared":
             inst = prepared.get(slot.key)
