@@ -6,12 +6,25 @@ Usage:
     python scripts/check.py --full
     python scripts/check.py --fast --tests tests/test_x.py
 
---fast: Ruff checker + complexity gate (if present) + targeted tests (if given)
+--fast: Ruff base gate + complexity gate (if present) + targeted tests (if given)
 --full: --fast + full pytest suite
+
+Lint parity with CI (.github/workflows/ci.yml lint job, issue #351):
+  - ruff step = base gate `ruff check .` honoring the project ruff.toml
+    (select E4/E7/E9/F/I, C901 ignored), resolved like scripts/lint_gate.py
+    (PATH ruff first, else `sys.executable -m ruff`).
+  - C901 is enforced incrementally by the complexity-gate step
+    (scripts/lint_gate.py against lint-baseline/c901-baseline.txt), exactly
+    as CI does.
+  - The engineering-kit checker (absolute C90 select) remains in use for the
+    pre-commit hook and is intentionally NOT invoked from this entry point:
+    its absolute C901 conflicts with the ruff.toml baseline-exemption design
+    and would flag pre-existing debt on every clean tree.
 """
 from __future__ import annotations
 
 import argparse
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,11 +39,19 @@ def run(label: str, cmd: list[str]) -> int:
     return result.returncode
 
 
+def resolve_ruff() -> list[str]:
+    """PATH ruff first, else the ruff module of the current interpreter.
+
+    Mirrors scripts/lint_gate.resolve_ruff so both entry points (CI parity)
+    pick up the same ruff binary.
+    """
+    if shutil.which("ruff"):
+        return ["ruff"]
+    return [sys.executable, "-m", "ruff"]
+
+
 def planned_checks(full: bool, tests: list[str]) -> list[tuple[str, list[str]]]:
-    checker = ROOT / ".engineering-kit" / "python-style"
-    ruff_cmd = ([sys.executable, str(checker)] if checker.is_file()
-                else [sys.executable, "-m", "ruff", "check", "."])
-    checks = [("ruff", ruff_cmd)]
+    checks = [("ruff", resolve_ruff() + ["check", "."])]
     gate = ROOT / "scripts" / "lint_gate.py"
     if gate.is_file():
         checks.append(("complexity-gate", [sys.executable, str(gate)]))
