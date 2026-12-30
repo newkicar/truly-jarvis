@@ -32,10 +32,19 @@ JARVIS_JSON_TEMPLATE: dict = {
         "base_url_env": "BASE_URL",
         "api_key_env": "API_KEY",
         "model_id_env": "MODEL_ID",
+        # #344: 推理档位 low|medium|high（可选，缺省 high：编码/干活场景优先想清楚，
+        # 可降档省 token）。网关对该参数返回 400 时自动去掉并重试一次（见 /doctor 与日志）。
+        "reasoning_effort": "high",
+        # #344: 采样温度（float，可选）——未设置时不传该参数（网关/模型自己的默认）；
+        # 想恢复旧行为（写死 0）取消下行注释并设 0："temperature": 0
+        # "temperature": 0,
     },
     # 知识库（可选）：填路径启用 /vault/；留空 "" 或删除本键 = 无知识库。
     # 兼容旧键 obsidian_vault（knowledge_base 优先）。
     "knowledge_base": "vault",
+    # #344: 上下文窗口（token）——**应按实际模型窗口填写**（默认 131072 是保守值）：
+    # 设小了压缩中间件过早触发、丢上下文；设大了撞网关上限；0 = 不启用压缩。
+    "context_limit": 131072,
     "checkpoint_db": f"{CHECKPOINTS_DIR}/checkpoints.sqlite",
     "skills": [".jarvis/skills/"],
     "schedules_dir": "schedules",

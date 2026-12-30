@@ -21,6 +21,9 @@ import tempfile
 import time
 from pathlib import Path
 
+import httpx
+import openai
+import pytest
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -41,6 +44,10 @@ from src.sanitize_history import sanitize_messages
 
 REASONING = "先看用户要什么，再决定调用哪个工具。"
 TOOL_CALL = {"name": "ls", "args": {"path": "."}, "id": "call_1", "type": "tool_call"}
+
+# #344: 400 自愈测试走 invoke/stream 全链路——关闭 langsmith 遥测（测试进程不发网络请求；
+# tests/test_noninteractive_approval.py 同款先例）
+os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
 
 
 def _scratch_dir(tag: str) -> Path:
@@ -474,3 +481,217 @@ def test_make_model_uses_jarvis_client_with_switch():
         assert model_off.reasoning_passthrough is False
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- #344: 模型参数装配（temperature / reasoning_effort）
+
+
+def _payload_of(model, **kwargs):
+    return model._get_request_payload([HumanMessage(content="hi")], **kwargs)
+
+
+def test_make_model_temperature_unset_payload_omits_field():
+    """AC#344-装配#1：配置 temperature 未设（None）→ 请求 payload 无 temperature 字段。"""
+    from src.agent import _make_model
+    from tests.conftest import make_fake_config
+
+    base = _scratch_dir("mp_temp_none")
+    try:
+        cfg = make_fake_config(base)  # dataclass 默认 temperature=None
+        assert cfg.temperature is None
+        model = _make_model(cfg)
+        assert "temperature" not in _payload_of(model)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_make_model_temperature_set_payload_carries_value():
+    """AC#344-装配#2：配置 temperature=0.6 → payload 为 0.6；0 → 0（恢复旧写法，键必须在）。"""
+    from dataclasses import replace
+
+    from src.agent import _make_model
+    from tests.conftest import make_fake_config
+
+    base = _scratch_dir("mp_temp_set")
+    try:
+        cfg = make_fake_config(base)
+        model = _make_model(replace(cfg, temperature=0.6))
+        assert _payload_of(model)["temperature"] == 0.6
+        model0 = _make_model(replace(cfg, temperature=0.0))
+        assert _payload_of(model0)["temperature"] == 0  # 0 是合法显式值（旧行为），不得被当缺省剥掉
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_make_model_reasoning_effort_default_high_in_payload():
+    """AC#344-装配#3：reasoning_effort 缺省 high 出现在 payload；显式档位透传。"""
+    from dataclasses import replace
+
+    from src.agent import _make_model
+    from tests.conftest import make_fake_config
+
+    base = _scratch_dir("mp_effort")
+    try:
+        cfg = make_fake_config(base)
+        assert cfg.reasoning_effort == "high"  # dataclass 默认
+        model = _make_model(cfg)
+        assert _payload_of(model)["reasoning_effort"] == "high"
+        model_low = _make_model(replace(cfg, reasoning_effort="low"))
+        assert _payload_of(model_low)["reasoning_effort"] == "low"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- #344: reasoning_effort 400 自愈（假网关，不发真实请求）
+
+_EFFORT_400_BODY = {
+    "error": {"message": "Unsupported parameter: reasoning_effort", "type": "invalid_request_error"}
+}
+_OK_BODY = {
+    "id": "r1",
+    "model": "m",
+    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_SSE_BODY = (
+    b'data: {"id":"r1","model":"m","choices":[{"delta":{"content":"he"},"finish_reason":null}]}\n\n'
+    b'data: {"id":"r1","model":"m","choices":[{"delta":{"content":"llo"},"finish_reason":"stop"}]}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+class _EffortRejectGateway:
+    """按请求体是否携带 reasoning_effort 决定 400/200 的假网关（记录每次请求体）。
+
+    注意与上方 #343 的 _FakeGateway（JarvisChatOpenAI 子类，脚本化响应）区分：
+    本类是 httpx MockTransport 传输层假网关，专测 #344 的 400 自愈。
+    """
+
+    def __init__(self, *, reject_effort: bool = True, always_400_message: str | None = None):
+        self.calls: list[dict] = []
+        self._reject_effort = reject_effort
+        self._always_400_message = always_400_message
+
+    def handler(self, request) -> "httpx.Response":
+        body = json.loads(request.content)
+        self.calls.append(body)
+        message = self._always_400_message
+        if message is None and self._reject_effort and "reasoning_effort" in body:
+            message = _EFFORT_400_BODY["error"]["message"]
+        if message is not None:
+            return httpx.Response(400, json={"error": {"message": message, "type": "invalid_request_error"}})
+        if body.get("stream"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_SSE_BODY)
+        return httpx.Response(200, json=_OK_BODY)
+
+    @property
+    def last_stripped(self) -> bool:
+        """最后一次请求是否已不带 reasoning_effort（自愈重试的证据）。"""
+        return bool(self.calls) and "reasoning_effort" not in self.calls[-1]
+
+
+def _mk_gateway_model(gw: _EffortRejectGateway, **kwargs) -> JarvisChatOpenAI:
+    return JarvisChatOpenAI(
+        base_url="https://fake-gateway.example/v1",
+        api_key="sk-fake",
+        model="mimo-v2.5",
+        reasoning_effort=kwargs.pop("reasoning_effort", "high"),
+        http_client=httpx.Client(transport=httpx.MockTransport(gw.handler)),
+        **kwargs,
+    )
+
+
+def test_effort_400_heal_invoke_retries_once_without_param(caplog):
+    """AC#344-400#1（非流式）：网关 400 指向 reasoning_effort → 去掉参数重试一次成功 + warning。"""
+    gw = _EffortRejectGateway()
+    model = _mk_gateway_model(gw)
+    with caplog.at_level(logging.WARNING, logger="src.model_client"):
+        result = model.invoke([HumanMessage(content="hi")])
+    assert result.content == "ok"
+    assert len(gw.calls) == 2, "应恰好两次请求（首次 400 + 去参重试）"
+    assert "reasoning_effort" in gw.calls[0]
+    assert gw.last_stripped
+    assert model.reasoning_effort is None, "自愈后 sticky：实例不再携带该参数"
+    assert any("reasoning_effort" in r.message for r in caplog.records)
+
+
+def test_effort_400_heal_stream_retries_once_without_param():
+    """AC#344-400#2（流式）：同上去参重试，chunk 完整不重复（400 发生在首 chunk 之前）。"""
+    gw = _EffortRejectGateway()
+    model = _mk_gateway_model(gw)
+    chunks = [c.content for c in model.stream([HumanMessage(content="hi")])]
+    assert "".join(chunks) == "hello"
+    assert len(gw.calls) == 2
+    assert gw.last_stripped
+    assert model.reasoning_effort is None
+
+
+async def test_effort_400_heal_agenerate_and_astream():
+    """AC#344-400#3（异步双路径）：_agenerate / _astream 同样自愈一次。"""
+    gw = _EffortRejectGateway()
+    amodel = JarvisChatOpenAI(
+        base_url="https://fake-gateway.example/v1",
+        api_key="sk-fake",
+        model="mimo-v2.5",
+        reasoning_effort="high",
+        http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(gw.handler)),
+    )
+    result = await amodel.ainvoke([HumanMessage(content="hi")])
+    assert result.content == "ok"
+    assert len(gw.calls) == 2 and gw.last_stripped
+
+    gw2 = _EffortRejectGateway()
+    amodel2 = JarvisChatOpenAI(
+        base_url="https://fake-gateway.example/v1",
+        api_key="sk-fake",
+        model="mimo-v2.5",
+        reasoning_effort="high",
+        http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(gw2.handler)),
+    )
+    texts = [c.content async for c in amodel2.astream([HumanMessage(content="hi")])]
+    assert "".join(texts) == "hello"
+    assert len(gw2.calls) == 2 and gw2.last_stripped
+
+
+def test_effort_400_heal_never_loops_when_gateway_always_400s():
+    """AC#344-400#4（只一次不循环）：去参后仍 400 → 错误上抛，总请求数恰 2（不再重试）。"""
+    gw = _EffortRejectGateway(always_400_message="Unsupported parameter: reasoning_effort")
+    model = _mk_gateway_model(gw)
+    with pytest.raises(openai.BadRequestError):  # OpenAIInvalidRequestError 是其子类
+        model.invoke([HumanMessage(content="hi")])
+    assert len(gw.calls) == 2, "去参重试仅一次；第二次仍 400 必须上抛，不得继续循环"
+    assert model.reasoning_effort is None
+
+
+def test_effort_400_unrelated_bad_request_raises_untouched():
+    """错误信息不指向 reasoning_effort → 不自愈（参数保留、错误原样上抛、仅一次请求）。"""
+    gw = _EffortRejectGateway(always_400_message="model 'nope' not found")
+    model = _mk_gateway_model(gw)
+    with pytest.raises(openai.BadRequestError):
+        model.invoke([HumanMessage(content="hi")])
+    assert len(gw.calls) == 1
+    assert model.reasoning_effort == "high", "无关 400 不得误伤档位参数"
+
+
+def test_heal_reasoning_effort_unit_predicate_and_helper():
+    """单元：标记匹配（三种变体）+ helper 三态（去参 True / 无关 False / 已无参 False）。"""
+    from src.model_client import _is_reasoning_effort_rejection
+
+    class _E400(Exception):
+        pass
+
+    assert _is_reasoning_effort_rejection(_E400("Unsupported parameter: reasoning_effort"))
+    assert _is_reasoning_effort_rejection(_E400("Reasoning Effort level not supported"))
+    assert _is_reasoning_effort_rejection(_E400("invalid reasoning.effort value"))
+    assert not _is_reasoning_effort_rejection(_E400("context_length_exceeded"))
+    assert not _is_reasoning_effort_rejection(_E400("model not found"))
+
+    model = _mk_model(reasoning_effort="high")
+    assert model._heal_reasoning_effort(_E400("reasoning_effort unsupported")) is True
+    assert model.reasoning_effort is None
+    # 已无参数 → False（无参可去，错误应上抛）
+    assert model._heal_reasoning_effort(_E400("reasoning_effort unsupported")) is False
+    # 无关错误 → False 且不动参数
+    m2 = _mk_model(reasoning_effort="low")
+    assert m2._heal_reasoning_effort(_E400("prompt is too long")) is False
+    assert m2.reasoning_effort == "low"

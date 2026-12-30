@@ -556,6 +556,108 @@ def test_load_config_context_limit_negative_clamps_zero():
         shutil.rmtree(base, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# #344: model.temperature / model.reasoning_effort 解析（缺省 / 显式 / 坏值回落）
+# （context_limit 三态已由上方 dotdir 段覆盖：缺省 131072 / 显式 / 非整数回落 0）
+# ---------------------------------------------------------------------------
+
+
+def test_load_config_temperature_missing_key_defaults_none():
+    """#344: 未配置 temperature → None（不传该参数；不再写死 0——行为变更）。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.temperature is None
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_temperature_explicit_values_kept():
+    """#344: 显式 float 保留（0.6）；int 归一 float（0 → 0.0 = 恢复旧写法）；数字字符串宽容。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"model": {"temperature": 0.6}})
+        assert load_config(env_file=env, json_file=jf).temperature == 0.6
+        jf = _write_json(base, {"model": {"temperature": 0}})
+        cfg0 = load_config(env_file=env, json_file=jf)
+        assert cfg0.temperature == 0.0  # 恢复旧行为（写死 0）的配置写法
+        jf = _write_json(base, {"model": {"temperature": "1.2"}})
+        assert load_config(env_file=env, json_file=jf).temperature == 1.2
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_temperature_bad_value_falls_back_none_with_warning(caplog):
+    """#344: 坏值（非数值 / 布尔陷阱）→ 回落 None（不传）+ warning，不阻断启动。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"model": {"temperature": "abc"}})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.temperature is None
+        assert "model.temperature" in caplog.text
+        jf = _write_json(base, {"model": {"temperature": True}})
+        cfg_b = load_config(env_file=env, json_file=jf)
+        assert cfg_b.temperature is None  # bool 显式排除（isinstance(True, int) 陷阱）
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_reasoning_effort_missing_key_defaults_high():
+    """#344: 未配置 reasoning_effort → high（干活场景默认最高档，不设低）。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.reasoning_effort == "high"
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.parametrize("raw,expected", [("low", "low"), ("medium", "medium"), ("high", "high"), (" HIGH ", "high")])
+def test_load_config_reasoning_effort_valid_values(raw, expected):
+    """#344: 合法值域 low|medium|high 原样保留；大小写/空白归一。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"model": {"reasoning_effort": raw}})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.reasoning_effort == expected
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_load_config_reasoning_effort_bad_value_falls_back_high_with_warning(caplog):
+    """#344: 非法值（值域外 / 非字符串）→ 回落 high + warning。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"model": {"reasoning_effort": "ultra"}})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.reasoning_effort == "high"
+        assert "model.reasoning_effort" in caplog.text
+        jf = _write_json(base, {"model": {"reasoning_effort": 42}})
+        assert load_config(env_file=env, json_file=jf).reasoning_effort == "high"
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 
 def test_load_config_proxy_review_missing_section_defaults():
     """#18: 无 proxy 段 → 全默认深拷贝（不别名 PROXY_REVIEW_DEFAULTS）。"""

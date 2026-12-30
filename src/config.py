@@ -258,6 +258,13 @@ class Config:
     # 历史 AIMessage 的 additional_kwargs["reasoning_content"] 写回下轮请求；
     # false = 不支持该字段的网关逃生门，只关回传、不关捕获）
     reasoning_passthrough: bool = True
+    # #344: 采样温度（jarvis.json model.temperature，float 可选）——缺省 None = 不传该参数
+    # （网关/模型用自己的默认；此前写死 0，恢复旧行为配 "temperature": 0）
+    temperature: float | None = None
+    # #344: 推理档位（jarvis.json model.reasoning_effort，low|medium|high，缺省 "high"：
+    # 编码/干活场景优先想清楚；非法值解析期回落 high + warning。网关对该参数 400 时
+    # JarvisChatOpenAI 去掉参数重试一次，见 src/model_client.py）
+    reasoning_effort: str = "high"
     # tui-ux15: 梦境沉淀（dream 段：enabled/cron，缺省 enabled=True、cron='0 3 * * *'）
     dream: dict[str, object] = field(default_factory=dict)
     # gui15 G2: 自动压缩上下文阈值（token）；>0 时启用 LangChain SummarizationMiddleware
@@ -530,6 +537,34 @@ def load_config(  # noqa: C901
         )
         reasoning_passthrough = True
 
+    # #344: model.temperature 可选 float——缺省/坏值 None = 不传该参数（网关/模型默认；
+    # 不再写死 0）。bool 显式排除（isinstance(True, int) 为真的 Python 陷阱）
+    temperature = model_cfg.get("temperature")
+    if temperature is not None:
+        if isinstance(temperature, bool):
+            logging.warning("model.temperature 为布尔，回落缺省不传该参数: %r", temperature)
+            temperature = None
+        else:
+            try:
+                temperature = float(temperature)
+            except (TypeError, ValueError):
+                logging.warning("model.temperature 非数值，回落缺省不传该参数: %r", temperature)
+                temperature = None
+
+    # #344: model.reasoning_effort low|medium|high，缺省 high（干活场景优先想清楚）；
+    # 大小写不敏感（strip + lower 归一）；非字符串/值域外回落 high + warning
+    # （值域与 model_switch._VALID_TIERS 同步）
+    reasoning_effort = model_cfg.get("reasoning_effort", "high")
+    if not isinstance(reasoning_effort, str) or reasoning_effort.strip().lower() not in (
+        "low",
+        "medium",
+        "high",
+    ):
+        logging.warning("model.reasoning_effort 非法，回落默认 high: %r", reasoning_effort)
+        reasoning_effort = "high"
+    else:
+        reasoning_effort = reasoning_effort.strip().lower()
+
     # 知识库（可选）：javis.json `knowledge_base` 优先，兼容旧键 `obsidian_vault`；
     # 空字符串 / null / 两键均缺省 → None（本次会话没有 /vault/）。
     kb_raw = data.get("knowledge_base", data.get("obsidian_vault"))
@@ -776,6 +811,8 @@ def load_config(  # noqa: C901
         tui=tui_cfg,
         model_image_input=str(model_cfg.get("image_input", "auto")),
         reasoning_passthrough=reasoning_passthrough,
+        temperature=temperature,
+        reasoning_effort=reasoning_effort,
         dream=dream_cfg,
         auto_compaction=auto_compaction,
         notifications=notifications_cfg,
