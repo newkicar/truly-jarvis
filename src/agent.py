@@ -15,7 +15,6 @@ from deepagents.backends import (
     LocalShellBackend,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.base import BaseStore
@@ -28,6 +27,7 @@ from src.config_agents import build_config_subagents
 from src.deprecated_paths import DeprecatedPathMiddleware
 from src.inbox_snapshot_middleware import InboxSnapshotMiddleware
 from src.media_guard import MediaGuardMiddleware
+from src.model_client import JarvisChatOpenAI
 from src.permissions import (
     GATED_TOOLS,
     SideTaskGuardMiddleware,
@@ -227,7 +227,9 @@ def _make_model(config: Config, model_id: str | None = None) -> BaseChatModel:
     # dotdir: context_limit > 0 时挂 profile.max_input_tokens，deepagents 压缩中间件
     # 按 0.85/0.10 比例推导压缩时机，不再依赖超模型上限的固定默认值。
     _ctx = int(getattr(config, "context_limit", 0) or 0)
-    return ChatOpenAI(
+    # #343: JarvisChatOpenAI = ChatOpenAI + reasoning 捕获/回传（捕获恒开；
+    # 回传由 model.reasoning_passthrough 开关控制，缺省 True）。
+    return JarvisChatOpenAI(
         base_url=config.base_url,
         api_key=SecretStr(config.api_key),
         model=model_id or config.model_id,
@@ -235,6 +237,7 @@ def _make_model(config: Config, model_id: str | None = None) -> BaseChatModel:
         # HTTP 层瞬断自愈（流中断后的业务级重试在 src/resilience.py 决策表）。
         max_retries=3,
         timeout=120,
+        reasoning_passthrough=bool(getattr(config, "reasoning_passthrough", True)),
         **({"profile": {"max_input_tokens": _ctx}} if _ctx > 0 else {}),
     )
 

@@ -254,6 +254,10 @@ class Config:
     plugins: dict = field(default_factory=dict)
     # #03: 模型图片输入能力门（auto/on/off，缺省 auto：首发多模态，被拒后路径引用重试一次）。
     model_image_input: str = "auto"
+    # #343: reasoning 回传开关（jarvis.json model.reasoning_passthrough，缺省 True：
+    # 历史 AIMessage 的 additional_kwargs["reasoning_content"] 写回下轮请求；
+    # false = 不支持该字段的网关逃生门，只关回传、不关捕获）
+    reasoning_passthrough: bool = True
     # tui-ux15: 梦境沉淀（dream 段：enabled/cron，缺省 enabled=True、cron='0 3 * * *'）
     dream: dict[str, object] = field(default_factory=dict)
     # gui15 G2: 自动压缩上下文阈值（token）；>0 时启用 LangChain SummarizationMiddleware
@@ -510,6 +514,15 @@ def load_config(  # noqa: C901
     model_id = env[_resolve_env_name("model_id_env", "MODEL_ID")]
     tavily_key = env[_resolve_env_name("tavily_key_env", "TAVILY_KEY")]
 
+    # #343: model.reasoning_passthrough 缺省 True；非布尔 fail-soft 回落 True 并告警
+    # （同 share_agent_skills 容错写法；坏值不阻断启动）
+    reasoning_passthrough = model_cfg.get("reasoning_passthrough", True)
+    if not isinstance(reasoning_passthrough, bool):
+        logging.warning(
+            "model.reasoning_passthrough 非布尔，回落默认 True: %r", reasoning_passthrough
+        )
+        reasoning_passthrough = True
+
     # 知识库（可选）：javis.json `knowledge_base` 优先，兼容旧键 `obsidian_vault`；
     # 空字符串 / null / 两键均缺省 → None（本次会话没有 /vault/）。
     kb_raw = data.get("knowledge_base", data.get("obsidian_vault"))
@@ -729,6 +742,7 @@ def load_config(  # noqa: C901
         execution_checkpoint_warn_gb=checkpoint_warn_gb,
         tui=tui_cfg,
         model_image_input=str(model_cfg.get("image_input", "auto")),
+        reasoning_passthrough=reasoning_passthrough,
         dream=dream_cfg,
         auto_compaction=auto_compaction,
         notifications=notifications_cfg,
