@@ -212,7 +212,9 @@ def model_command(
     """解析 `/model [名称] [档位]` 命令，返回 (text, new_agent)。
 
     无参 → 列候选（当前 ●）；带名 → 切换（档位参数 low/medium/high；省略
-    时取同名候选的默认档位，再省略则不挂档位；任意名称均可切，不限于已配置）。
+    时取同名候选的默认档位，再省略则应用配置默认 Config.reasoning_effort
+    （#344，缺省 high——切换后新模型与配置一致；无该属性的对象不挂档位，
+    保持旧行为）；任意名称均可切，不限于已配置）。
     new_agent 仅在重建回落路径非 None；调用方换引用（agent_box）。
     """
     parts = raw_command.split()
@@ -228,6 +230,13 @@ def model_command(
             if c.name == name:
                 reasoning = c.reasoning
                 break
+    # #344: 切换一致性——显式档位 > 候选默认档位 > 配置默认（Config.reasoning_effort，
+    # 缺省 high）。getattr 回落 None = 测试 fake / 无该属性的对象，保持旧「不挂档位」
+    # 行为；非法配置值（值域外）不挂档位（config 解析期已 warning，此处 fail-safe）。
+    if reasoning is None:
+        cfg_effort = getattr(config, "reasoning_effort", None)
+        if isinstance(cfg_effort, str) and cfg_effort in _VALID_TIERS:
+            reasoning = cfg_effort
     if reasoning is not None and reasoning not in _VALID_TIERS:
         return f"未知档位 {reasoning}（支持 low/medium/high）", None
     text, new_agent = switch_model(agent, name, reasoning=reasoning, rebuild_ctx=rebuild_ctx)

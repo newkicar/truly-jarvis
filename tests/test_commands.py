@@ -928,6 +928,115 @@ def test_format_doctor_report_stuck(tmp_path, monkeypatch):
     assert "/delete-session" in text
 
 
+# ---------------------------------------------------------------------------
+# #344: /doctor 模型参数可观测（temperature / reasoning_effort / context_limit）
+# 自建临时目录纪律：不用 tmp_path（宿主 temp 中毒史）
+# ---------------------------------------------------------------------------
+
+
+def _doctor_scratch(tag: str):
+    import os
+    import tempfile
+    import time
+    from pathlib import Path
+
+    base = Path(tempfile.gettempdir()) / f"jarvis_cmd_doc_{tag}_{os.getpid()}_{int(time.time() * 1000)}"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _mk_doctor_config(base, **overrides):
+    from src.config import Config
+
+    fields = dict(
+        project_root=base,
+        base_url="http://x",
+        api_key="k",
+        model_id="m",
+        tavily_key="t",
+        vault_path=base / "v",
+        memory_dir=base / "memory",
+        checkpoint_db=base / "cp.sqlite",
+        schedules_dir=base / "schedules",
+        skills=(),
+        mcps={},
+        permissions={},
+        hooks={},
+        agents={},
+        rag_ollama_base_url="http://localhost:11434",
+        rag_embed_model="embed",
+        execution_max_steps=200,
+        tui={},
+    )
+    fields.update(overrides)
+    return Config(**fields)
+
+
+def test_doctor_report_model_params_from_config():
+    """AC#344-可观测#1：无 live 模型实例 → 报告配置生效值（三键齐全）。"""
+    import shutil
+
+    base = _doctor_scratch("cfg")
+    try:
+        cfg = _mk_doctor_config(base, temperature=0.6, reasoning_effort="low", context_limit=65536)
+        text = commands.format_doctor_report(cfg, _FakeDoctorAgent(), "default")
+        assert "模型参数:" in text
+        assert "temperature=0.6" in text
+        assert "reasoning_effort=low" in text
+        assert "context_limit=65536" in text
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_doctor_report_temperature_unset_and_ctx_zero_labels():
+    """AC#344-可观测#2：temperature 未设 → 「未设置（网关默认）」；context_limit=0 → 未启用压缩。"""
+    import shutil
+
+    base = _doctor_scratch("labels")
+    try:
+        cfg = _mk_doctor_config(base, temperature=None, reasoning_effort="high", context_limit=0)
+        text = commands.format_doctor_report(cfg, _FakeDoctorAgent(), "default")
+        assert "temperature=未设置（网关默认）" in text
+        assert "reasoning_effort=high" in text
+        assert "context_limit=0（未启用压缩）" in text
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_doctor_report_model_params_prefer_live_model():
+    """AC#344-可观测#3：挂 live 模型实例 → 读实例真值（反映 /model 切换后的档位）。"""
+    import shutil
+    from types import SimpleNamespace
+
+    base = _doctor_scratch("live")
+    try:
+        cfg = _mk_doctor_config(base, temperature=0.6, reasoning_effort="high", context_limit=131072)
+        agent = _FakeDoctorAgent()
+        agent._jarvis_model = SimpleNamespace(temperature=0.2, reasoning_effort="medium")
+        text = commands.format_doctor_report(cfg, agent, "default")
+        assert "temperature=0.2" in text
+        assert "reasoning_effort=medium" in text
+        assert "temperature=0.6" not in text  # live 值压过配置值
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_doctor_report_healed_effort_labeled():
+    """AC#344-可观测#4：400 自愈后 live reasoning_effort=None → 标注「配置 high 未生效」。"""
+    import shutil
+    from types import SimpleNamespace
+
+    base = _doctor_scratch("healed")
+    try:
+        cfg = _mk_doctor_config(base, reasoning_effort="high")
+        agent = _FakeDoctorAgent()
+        agent._jarvis_model = SimpleNamespace(temperature=None, reasoning_effort=None)
+        text = commands.format_doctor_report(cfg, agent, "default")
+        assert "reasoning_effort=未设置（配置 high 未生效）" in text
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_dispatch_doctor(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "src.config.load_config",

@@ -232,11 +232,15 @@ def _make_model(config: Config, model_id: str | None = None) -> BaseChatModel:
     _ctx = int(getattr(config, "context_limit", 0) or 0)
     # #343: JarvisChatOpenAI = ChatOpenAI + reasoning 捕获/回传（捕获恒开；
     # 回传由 model.reasoning_passthrough 开关控制，缺省 True）。
+    # #344: temperature 不再写死 0——配置未设（None）时不传该参数（网关/模型自己的
+    # 默认；恢复旧行为在 jarvis.json model 段配 "temperature": 0）。reasoning_effort
+    # 缺省 high；网关对该参数 400 时 JarvisChatOpenAI 去掉参数重试一次（见 model_client.py）。
     return JarvisChatOpenAI(
         base_url=config.base_url,
         api_key=SecretStr(config.api_key),
         model=model_id or config.model_id,
-        temperature=0,
+        temperature=getattr(config, "temperature", None),
+        reasoning_effort=getattr(config, "reasoning_effort", "high"),
         # HTTP 层瞬断自愈（流中断后的业务级重试在 src/resilience.py 决策表）。
         max_retries=3,
         timeout=120,

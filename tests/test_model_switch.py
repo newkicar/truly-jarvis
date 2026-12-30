@@ -285,6 +285,60 @@ def test_model_command_live_fail_no_ctx():
     assert "无重建上下文" in text
 
 
+# ---------------------------------------------------------------- #344: 切换一致性（配置默认档位）
+
+
+def test_model_command_no_tier_applies_config_default(monkeypatch):
+    """AC#344-切换#1：无显式档位且无候选默认 → 应用配置默认 Config.reasoning_effort。"""
+    _patch_harness(monkeypatch)
+    cfg = SimpleNamespace(models=[], reasoning_effort="high")
+    m = SimpleNamespace(model_name="old", reasoning_effort=None)
+    agent = SimpleNamespace(_jarvis_model=m)
+    text, new = model_command(agent, cfg, "/model glm-5")
+    assert new is None
+    assert m.reasoning_effort == "high"  # 配置默认挂上（旧行为：保持不挂）
+    assert "high" in text
+
+
+def test_model_command_explicit_tier_beats_config_default(monkeypatch):
+    """AC#344-切换#2：切换命令显式档位 > 配置默认。"""
+    _patch_harness(monkeypatch)
+    cfg = SimpleNamespace(models=[], reasoning_effort="high")
+    m = SimpleNamespace(model_name="old", reasoning_effort=None)
+    agent = SimpleNamespace(_jarvis_model=m)
+    model_command(agent, cfg, "/model glm-5 low")
+    assert m.reasoning_effort == "low"
+
+
+def test_model_command_candidate_default_beats_config_default(monkeypatch):
+    """AC#344-切换#3：候选表默认档位 > 配置默认（models 段 reasoning 字段语义不变）。"""
+    _patch_harness(monkeypatch)
+    cfg = SimpleNamespace(models=[{"name": "m2", "reasoning": "medium"}], reasoning_effort="high")
+    m = SimpleNamespace(model_name="old", reasoning_effort=None)
+    agent = SimpleNamespace(_jarvis_model=m)
+    model_command(agent, cfg, "/model m2")
+    assert m.reasoning_effort == "medium"
+
+
+def test_model_command_cfg_without_attr_keeps_legacy_no_tier(monkeypatch):
+    """AC#344-切换#4：配置对象无 reasoning_effort 属性（fake/旧装配）→ 不挂档位（旧行为保持）。"""
+    _patch_harness(monkeypatch)
+    m = SimpleNamespace(model_name="old", reasoning_effort=None)
+    agent = SimpleNamespace(_jarvis_model=m)
+    model_command(agent, SimpleNamespace(models=[]), "/model glm-5")
+    assert m.reasoning_effort is None
+
+
+def test_model_command_config_default_invalid_value_not_applied(monkeypatch):
+    """AC#344-切换#5：配置值非法（值域外）→ fail-safe 不挂档位（config 解析期已 warning）。"""
+    _patch_harness(monkeypatch)
+    cfg = SimpleNamespace(models=[], reasoning_effort="ultra")
+    m = SimpleNamespace(model_name="old", reasoning_effort=None)
+    agent = SimpleNamespace(_jarvis_model=m)
+    model_command(agent, cfg, "/model glm-5")
+    assert m.reasoning_effort is None
+
+
 # ---------------------------------------------------------------- dispatch /model 分支
 
 

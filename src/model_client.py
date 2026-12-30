@@ -30,18 +30,38 @@ interleaved thinking）。``langchain_openai.ChatOpenAI`` 只对官方 OpenAI AP
 ``reasoning_passthrough`` 开关控制（``Config.reasoning_passthrough`` ←
 jarvis.json ``model.reasoning_passthrough``，缺省 True；false = 给不支持该
 字段的网关留逃生门，只关回传、不关捕获）。
+
+Issue #344 增补（模型参数适配）：``JarvisChatOpenAI`` 兼管 ``reasoning_effort``
+的 **400 自愈**——部分网关不支持该参数会直接 400；四条请求路径
+（``_generate`` / ``_agenerate`` / ``_stream`` / ``_astream``）捕获指向该参数的
+``openai.BadRequestError``（含 langchain 包装的 ``OpenAIInvalidRequestError``，
+为其子类）后去掉参数重试**一次** + warning（去掉 = 置 ``reasoning_effort=None``，
+payload 此后不再携带该参数，天然无循环；/model 显式档位会重新挂上，再拒再去）。
 """
 from __future__ import annotations
 
 import logging
 from typing import Any
 
+import openai
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_openai import ChatOpenAI
 
 logger = logging.getLogger(__name__)
 
 REASONING_KEY = "reasoning_content"
+
+# #344: 网关拒绝 reasoning_effort 的 400 错误信息标记（小写子串匹配）。
+# chat-completions 形态通常原样带字段名；Responses API 形态可能带
+# reasoning.effort / reasoning effort 变体。宁可漏判（错误原样上抛）不可
+# 误判（无关 400 被静默重试）。
+_EFFORT_REJECT_MARKERS = ("reasoning_effort", "reasoning effort", "reasoning.effort")
+
+
+def _is_reasoning_effort_rejection(exc: BaseException) -> bool:
+    """400 错误信息是否指向 reasoning_effort 参数（网关不支持该参数）。"""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _EFFORT_REJECT_MARKERS)
 
 
 def _extract_reasoning_text(container: Any) -> str:
@@ -182,9 +202,10 @@ def _inject_reasoning(payload: dict, messages: list) -> int:
 
 
 class JarvisChatOpenAI(ChatOpenAI):
-    """捕获并回传网关 ``reasoning_content`` 的 ChatOpenAI（Issue #343）。
+    """捕获并回传网关 ``reasoning_content`` 的 ChatOpenAI（Issue #343/#344）。
 
-    除 reasoning 处理外与 ChatOpenAI 行为完全一致（构造参数原样透传）。
+    除 reasoning 处理与 reasoning_effort 400 自愈外与 ChatOpenAI 行为完全一致
+    （构造参数原样透传）。
     """
 
     # 回传开关（jarvis.json model.reasoning_passthrough；False = 不写回字段）
@@ -226,3 +247,60 @@ class JarvisChatOpenAI(ChatOpenAI):
         except Exception as exc:  # noqa: BLE001 - 回传失败不中断请求（fail-open）
             logger.warning("reasoning 回传注入异常，本轮跳过回传: %s", exc)
         return payload
+
+    # ------------------------------------------------------------ #344: 400 自愈
+
+    def _heal_reasoning_effort(self, exc: BaseException) -> bool:
+        """网关对 reasoning_effort 返回 400 → 去掉参数 + warning，返回 True（调用方重试一次）。
+
+        只重试一次、不循环：去掉 = 置 ``reasoning_effort=None``，payload 此后不再
+        携带该参数，同实例后续请求天然不会再撞同一个 400（sticky）。用户经 /model
+        显式设档位时 model_switch 重新写属性挂回参数，再拒再去——每次显式设定
+        至多一次自动重试。错误信息不指向该参数 → 返回 False（错误原样上抛）。
+        """
+        if self.reasoning_effort is None or not _is_reasoning_effort_rejection(exc):
+            return False
+        logger.warning(
+            "网关不支持 reasoning_effort（400: %s）；已去掉该参数并重试一次，"
+            "本实例后续请求不再携带（/model 显式档位可重新挂上）",
+            exc,
+        )
+        self.reasoning_effort = None
+        return True
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        try:
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        except openai.BadRequestError as exc:
+            if self._heal_reasoning_effort(exc):
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            raise
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        try:
+            return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        except openai.BadRequestError as exc:
+            if self._heal_reasoning_effort(exc):
+                return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            raise
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        try:
+            yield from super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+        except openai.BadRequestError as exc:
+            # 400 发生在请求阶段（首个 chunk 发出之前），重试不会重复已产出的 chunk
+            if self._heal_reasoning_effort(exc):
+                yield from super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+                return
+            raise
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        try:
+            async for chunk in super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs):
+                yield chunk
+        except openai.BadRequestError as exc:
+            if self._heal_reasoning_effort(exc):
+                async for chunk in super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs):
+                    yield chunk
+                return
+            raise

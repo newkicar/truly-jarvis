@@ -91,8 +91,11 @@ JARVIS 是**通用个人 agent**（可探讨技术、学习知识、共创方案
   "model": {
     "base_url_env": "BASE_URL",      // 从 .env 读，不硬编码 key
     "api_key_env": "API_KEY",
-    "model_id_env": "MODEL_ID"
+    "model_id_env": "MODEL_ID",
+    "reasoning_effort": "high"       // #344: low|medium|high，缺省 high；网关 400 时自动去掉重试一次
+    // "temperature": 0              // #344: 可选 float；未设置 = 不传该参数（网关/模型默认）
   },
+  "context_limit": 131072,           // #344: 应按实际模型窗口填写（设小过早压缩、设大撞网关上限；0=不启用）
 "obsidian_vault": "E:\\Thomas\\Obsidian_warehouse",  // 可改、可增（多个目录）
   "memory_dir": "memory",            // 信息记忆（用户偏好/行业）→ 项目目录
   "schedules_dir": "schedules",      // 定时任务配置目录（每任务一个 JSON，二期）

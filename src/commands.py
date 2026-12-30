@@ -989,6 +989,30 @@ def _checkpoint_highwater_doctor_lines(config, agent) -> list[str]:
     return [f"高水位:   {line}"]
 
 
+def _model_params_doctor_text(config, agent) -> str:
+    """#344: 生效模型参数行（/doctor）。
+
+    temperature / reasoning_effort 优先读 live 模型实例（反映 /model 切换与
+    400 自愈后的真实状态），无模型实例回落配置值；context_limit 读配置。
+    temperature 未设 = 不传该参数（网关/模型默认，#344 行为变更）。
+    """
+    model = getattr(agent, "_jarvis_model", None)
+
+    def _pick(attr: str, default):
+        if model is not None and hasattr(model, attr):
+            return getattr(model, attr)
+        return getattr(config, attr, default)
+
+    temp = _pick("temperature", None)
+    temp_label = "未设置（网关默认）" if temp is None else f"{float(temp):g}"
+    effort_cfg = getattr(config, "reasoning_effort", "high")
+    effort = _pick("reasoning_effort", effort_cfg)
+    effort_label = str(effort) if effort is not None else f"未设置（配置 {effort_cfg} 未生效）"
+    ctx = int(getattr(config, "context_limit", 0) or 0)
+    ctx_label = str(ctx) if ctx > 0 else "0（未启用压缩）"
+    return f"temperature={temp_label} / reasoning_effort={effort_label} / context_limit={ctx_label}"
+
+
 def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int | None = None) -> str:
     """生成 /doctor 只读诊断报告（CLI/TUI 共用）。"""
     stuck = turn_needs_finalize(agent, thread_id)
@@ -1008,6 +1032,8 @@ def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int |
         f"模型:       {config.model_id}",
         f"端点:       {config.base_url}",
         f"API Key:    {_mask_secret(config.api_key)}",
+        # #344: 生效模型参数（temperature 未设 = 不传该参数；reasoning_effort 缺省 high）
+        f"模型参数:   {_model_params_doctor_text(config, agent)}",
         mcp_tools_line,
         f"Checkpoint: {config.checkpoint_db}",
         *_checkpoint_highwater_doctor_lines(config, agent),
