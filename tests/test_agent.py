@@ -475,7 +475,11 @@ def test_harness_suffix_has_adversarial_clauses():
     assert "必须真的调用工具" in JARVIS_HARNESS_SUFFIX, "光说不做条款"
     assert "报错原文里写着根因" in JARVIS_HARNESS_SUFFIX, "读报错条款"
     assert "方法类别" in JARVIS_HARNESS_SUFFIX, "换方案=换类别条款"
-    assert "harness 拦截" in JARVIS_HARNESS_SUFFIX, "拦截配合条款"
+    #347 守卫降噪：与守卫计数绑定的条款已删除（doom 拦截走 HITL 询问、
+    # Stagnation/NoProgress 改用户侧提示——机制不再写入 suffix，防回填）
+    assert "harness 拦截" not in JARVIS_HARNESS_SUFFIX, "拦截机制条款已删"
+    assert "搜索停滞" not in JARVIS_HARNESS_SUFFIX, "搜索停滞铁律已删"
+    assert "无进展铁律" not in JARVIS_HARNESS_SUFFIX, "无进展铁律已删"
     assert "禁止" in JARVIS_HARNESS_SUFFIX and "虚拟前缀" in JARVIS_HARNESS_SUFFIX, "shell 路径条款"
 
 

@@ -41,7 +41,7 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 # ---- AC1 快照锁常量（#346 开工基线 4a4a49a；助手模式提示词/纪律/描述逐字冻结。
 # 有意修改助手模式时须同步更新本组哈希并在 PR 说明——锁测试的职责所在）----
 _ASSISTANT_PROMPT_SHA = "bb7c12490cf22258a86e8094eef3d45f3c12464eec485fc5d990941946e85421"
-_ASSISTANT_SUFFIX_SHA = "e5d2362c99fd41b54313d2f4772a265dc26c6ff0d4e639e46bfc4168a6eb5a98"
+_ASSISTANT_SUFFIX_SHA = "6a966d9ff86c16c5d3a0f03a08f134c59e74315200a0f400aadf97560d1de684"
 _ASSISTANT_OVERRIDES_SHA = "06a6f6255317263cdd398acd2d2c40572a98e459c82fe447accba34da2f241cf"
 _ASSISTANT_MAIN_TOOLS = [
     "complete_goal",
