@@ -34,6 +34,7 @@ from typing import Any, Callable, NamedTuple
 
 from langchain.agents.middleware import TodoListMiddleware
 
+from src.execute_workdir import ExecuteWorkdirMiddleware
 from src.resilience import (
     NoProgressGuardMiddleware,
     StagnationGuardMiddleware,
@@ -87,6 +88,12 @@ _SLOTS: tuple[_Slot, ...] = (
     _Slot(
         "boundary", _ALL, "singleton", ToolErrorBoundaryMiddleware,
         "异常兜底最外层：任何工具/内层中间件的异常都转成错误数据，不炸穿整轮（#181）",
+    ),
+    _Slot(
+        "execute_workdir", _ALL, "singleton", ExecuteWorkdirMiddleware,
+        "execute workdir 参数透传（ContextVar seam，#348）：deepagents ExecuteSchema 无此"
+        "字段，中间件从原始 args 提取、工具执行前 set/后 reset；子代理也有 execute → _ALL；"
+        "无状态单例",
     ),
     _Slot(
         "result_guard", _ALL, "prepared", None,

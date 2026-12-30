@@ -26,7 +26,7 @@ CODING_SYSTEM_PROMPT = """你是 JARVIS 编码模式——编码代理，用工�
 
 CODING_HARNESS_SUFFIX = """\
 ## Harness（编码执行纪律，逐条强制）
-- **路径约定**：文件工具（ls/read/write/edit/glob/grep）接受任意磁盘路径——绝对路径直接用，相对路径以项目根为基准；/workspace/（=项目根）、/memories/、/skills/ 等前缀仍是快捷方式（自动映射对应目录）。execute 的 shell 工作目录就是项目根本身——shell 命令里用真实/相对路径，**禁止**带 /workspace/ 等虚拟前缀（shell 不认识，cmd 会把它当开关静默忽略）。
+- **路径约定**：文件工具（ls/read/write/edit/glob/grep）接受任意磁盘路径——绝对路径直接用，相对路径以项目根为基准；/workspace/（=项目根）、/memories/、/skills/ 等前缀仍是快捷方式（自动映射对应目录）。execute 的 shell 工作目录缺省为项目根，可用 workdir 参数切到子目录（相对路径以项目根为基准；目录不存在会报错而非静默回落）——shell 命令里用真实/相对路径，**禁止**带 /workspace/ 等虚拟前缀（shell 不认识，cmd 会把它当开关静默忽略）。
 - **Windows 多行禁令**：本机 shell 是 cmd，只支持单行命令——多行命令会被静默截断（症状「exit 0 但无输出」，成功但没输出其实是失败）；多行脚本先 write_file 落盘（如 tmp_fix.py），再单行 execute：python tmp_fix.py；python -c 只许单行；多个操作用 && 单行链接。
 - **报错原文里写着根因**：工具失败后，先引用报错原文的关键行，再决定动作。没读报错就重试 = 瞎撞。
 - 完成声明必须附验证证据（测试/命令输出原文）；无法验证时明确说明未验证，不谎称已完成。"""
@@ -38,6 +38,14 @@ CODING_TOOL_DESCRIPTION_OVERRIDES = {
     "execute": (
         "Run a shell command on the local machine. "
         "Use to run tests, build, inspect files, or gather facts (paths, command output). "
+        "Optional `workdir` argument: run in a subdirectory (relative paths resolve "
+        "against the project root; default = project root); a missing or non-directory "
+        "workdir returns an error instead of falling back. "
+        "Optional `timeout` argument in seconds (default 120, max 3600); a timeout "
+        "returns elapsed time and the captured output tail with exit code 124. "
+        "Output longer than 100K characters is dumped in full to .jarvis/tool-output/ "
+        "— the result keeps the tail plus the dump path; read that file with read_file "
+        "(offset/limit) when you need more. "
         "Check the command output before claiming success; on failure diagnose the cause, "
         "fix it and re-run with a changed approach instead of repeating the same call. "
         "On Windows the shell is cmd: single-line commands only — multi-line commands are "

@@ -26,7 +26,15 @@ text=True 无 errors 参数，父进程开 UTF-8 模式时 GBK 控制台输出�
 7. virtual_mode=False 路径解析规则（#10「绝对路径按原样解析」契约，i252 根因修复 2026-12-19）：
    POSIX 下 deepagents 给相对写补的 / 仅重锚到 cwd（目标不存在且单组件 /foo 或父目录不存在）；
    父目录已存在的新文件绝对路径（/tmp/x/probe.txt 形态）与已存在绝对路径原样返回。
-   详见 resolve_virtual_mode_false_path。
+    详见 resolve_virtual_mode_false_path。
+ 8. #348 workdir 参数：execute 接受 workdir（显式参数 > ExecuteWorkdirMiddleware
+    ContextVar > 项目根）；相对路径以项目根为基准，目录不存在/不是目录返回可行动
+    错误（不静默回落项目根）。deepagents ExecuteSchema 无此字段，广告面在工具描述。
+ 9. #348 结构化超时：超时不再只回一句 Error——含超时上限/已运行秒数/已捕获输出
+    尾部（exit 124 不变）。
+10. #348 输出落盘：输出超 max_output_bytes 时全文落盘
+    .jarvis/tool-output/<时间戳>-execute.log（清理保留最近 50 个，src/tool_output.py），
+    结果只回尾部 50 行 + 全文路径 + 原始大小/总行数，模型可 read_file 按需读。
 """
 from __future__ import annotations
 
@@ -36,11 +44,14 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from deepagents.backends.local_shell import DEFAULT_EXECUTE_TIMEOUT, LocalShellBackend
 from deepagents.backends.protocol import ExecuteResponse
+
+from src.tool_output import dump_tool_output, tool_output_dir
 
 if TYPE_CHECKING:
     from src.hard_sandbox import HardSandbox
@@ -56,6 +67,10 @@ _IS_WINDOWS = os.name == "nt"
 # 测试 monkeypatch 目标：直接改本模块属性（见 tests/test_shell_backend.py）。
 # _IS_POSIX：测试 monkeypatch 目标，同 _IS_WINDOWS（见 tests/test_shell_backend.py）。
 _IS_POSIX = os.name == "posix"
+
+# #348：结构化超时消息保留的输出尾部字节上限；输出超限时结果保留的尾部行数。
+TIMEOUT_TAIL_BYTES = 4096
+EXECUTE_OUTPUT_TAIL_LINES = 50
 
 
 class _TrackedProc:
@@ -84,6 +99,21 @@ def _current_owner_key() -> str:
         return get_current_thread_id() or ""
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _current_workdir() -> str | None:
+    """ExecuteWorkdirMiddleware 为当前 execute 设置的 workdir（#348）。
+
+    函数内延迟导入 execute_workdir（其顶层拖 langchain middleware 依赖；
+    shell_backend 是底层 shell 层，与 _current_owner_key 同纪律）。无中间件
+    上下文（直调/未挂载）= None → 用项目根。
+    """
+    try:
+        from src.execute_workdir import workdir_context
+
+        return workdir_context.get()
+    except Exception:
+        return None
 
 
 _ACTIVE_PROCS: dict[int, _TrackedProc] = {}
@@ -180,6 +210,51 @@ def resolve_virtual_mode_false_path(
     return (cwd / rel).resolve()
 
 
+def _resolve_workdir(workdir: str, root: Path) -> tuple[str, str]:
+    """解析 workdir 为存在目录：返回 (目录路径, "")；失败返回 ("", 错误消息)。
+
+    相对路径以 root（项目根）为基准，绝对路径原样。目录不存在/不是目录 →
+    可行动错误（原参数 + 解析后路径 + 基准说明），不静默回落项目根（#348 AC）。
+    """
+    p = Path(workdir)
+    if not p.is_absolute():
+        p = root / p
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    if not p.exists():
+        virtual_hint = (
+            "\n提示：shell 不认识 /workspace/ 等虚拟前缀——workdir 请用项目根相对路径"
+            "（如 tmp/x）或真实磁盘路径。"
+            if workdir.startswith("/")
+            else ""
+        )
+        return "", (
+            f"Error: workdir 目录不存在: {workdir!r}（解析为 {p}；相对路径以项目根 "
+            f"{root} 为基准）。本次命令未执行——请先用 ls/glob 确认路径，"
+            f"或省略 workdir 使用项目根。{virtual_hint}"
+        )
+    if not p.is_dir():
+        return "", f"Error: workdir 不是目录: {p}——请传目录路径。"
+    return str(p), ""
+
+
+def _tail_bytes(s: str, n: int) -> str:
+    """字节安全尾部 n 字节（不截断半个多字节字符）。"""
+    return s.encode("utf-8", "replace")[-n:].decode("utf-8", "ignore")
+
+
+def _combine_stream(out: str | None, err: str | None) -> str:
+    """stdout + stderr（stderr 逐行加 [stderr] 前缀）；两者皆空 → ""。"""
+    parts: list[str] = []
+    if out:
+        parts.append(out)
+    if err:
+        parts.extend(f"[stderr] {line}" for line in err.strip().split("\n"))
+    return "\n".join(parts)
+
+
 class InheritedEnvShellBackend(LocalShellBackend):
     """继承父进程环境的本地 shell backend（Windows 中文环境安全）。"""
 
@@ -263,6 +338,7 @@ class InheritedEnvShellBackend(LocalShellBackend):
         command: str,
         *,
         timeout: int | None = None,
+        workdir: str | None = None,
     ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
             return ExecuteResponse(
@@ -293,6 +369,15 @@ class InheritedEnvShellBackend(LocalShellBackend):
             msg = f"timeout must be positive, got {effective_timeout}"
             raise ValueError(msg)
 
+        # #348：workdir 三级解析——显式参数 > ExecuteWorkdirMiddleware ContextVar
+        # > 项目根。目录不存在/不是目录 → 可行动错误，不静默回落（AC）。
+        wd_cwd = str(self.cwd)
+        wd_raw = workdir if workdir is not None else _current_workdir()
+        if wd_raw is not None:
+            wd_cwd, wd_error = _resolve_workdir(wd_raw, self.cwd)
+            if wd_error:
+                return ExecuteResponse(output=wd_error, exit_code=1, truncated=False)
+
         # #121 P4a：执行前软沙箱预判（T0 纯读返回 None 零成本；不碰 git）。
         sandbox_pre = (
             self.soft_sandbox.before_execute(command)
@@ -315,7 +400,7 @@ class InheritedEnvShellBackend(LocalShellBackend):
                 encoding=_console_encoding(),
                 errors="replace",  # GBK/UTF-8 混杂输出不炸管道（deepagents 未传此参）
                 env=self._env,
-                cwd=str(self.cwd),
+                cwd=wd_cwd,  # #348：workdir 解析结果（缺省 = 项目根 self.cwd）
                 start_new_session=(_IS_POSIX and hard_pre_exec is None),  # #126 P4b 硬沙箱 preexec 自调 setsid，与 start_new_session 互斥；Windows 为 no-op
                 preexec_fn=hard_pre_exec,  # #126 P4b：POSIX 子进程侧 Landlock+seccomp；None=旧行为，Windows 上 Popen 忽略此参
             )
@@ -333,6 +418,7 @@ class InheritedEnvShellBackend(LocalShellBackend):
         # AssignProcessToJobObject）；POSIX/降级 → ""。失败注记一次性 latch。
         hard_attach_note = hard_sbx.attach(holder.proc) if hard_sbx is not None else ""
         timed_out = False
+        t_start = time.monotonic()  # #348：结构化超时的已运行秒数
         try:
             try:
                 out, err = holder.proc.communicate(timeout=effective_timeout)
@@ -345,16 +431,21 @@ class InheritedEnvShellBackend(LocalShellBackend):
                 _ACTIVE_PROCS.pop(holder.proc.pid, None)
 
         if timed_out:
-            if timeout is not None:
-                msg = (
-                    f"Error: Command timed out after {effective_timeout} seconds "
-                    "(custom timeout). The command may be stuck or require more time."
-                )
-            else:
-                msg = (
-                    f"Error: Command timed out after {effective_timeout} seconds. "
-                    "For long-running commands, re-run using the timeout parameter."
-                )
+            # #348：结构化超时——超时上限/已运行秒数/已捕获输出尾部（不再一句 Error）。
+            elapsed = time.monotonic() - t_start
+            advice = (
+                "The command may be stuck or require more time."
+                if timeout is not None
+                else f"For long-running commands, raise the timeout parameter (default {effective_timeout}s)."
+            )
+            msg = (
+                f"[timeout] Command timed out (timed out): timeout={effective_timeout}s, "
+                f"elapsed≈{elapsed:.1f}s, process tree killed, exit code 124. {advice}"
+            )
+            combined = _combine_stream(out, err)
+            if combined:
+                tail = _tail_bytes(combined, TIMEOUT_TAIL_BYTES)
+                msg += f"\nCaptured output tail (last {TIMEOUT_TAIL_BYTES} bytes):\n{tail}"
             return ExecuteResponse(output=msg, exit_code=124, truncated=False)
 
         if holder.killed:
@@ -367,19 +458,24 @@ class InheritedEnvShellBackend(LocalShellBackend):
                 truncated=False,
             )
 
-        output_parts: list[str] = []
-        if out:
-            output_parts.append(out)
-        if err:
-            stderr_lines = err.strip().split("\n")
-            output_parts.extend(f"[stderr] {line}" for line in stderr_lines)
-
-        output = "\n".join(output_parts) if output_parts else "<no output>"
+        output = _combine_stream(out, err) or "<no output>"
 
         truncated = False
         if len(output) > self._max_output_bytes:
-            output = output[: self._max_output_bytes]
-            output += f"\n\n... Output truncated at {self._max_output_bytes} bytes."
+            # #348：输出超限——全文落盘 .jarvis/tool-output/，结果只回尾部 N 行 +
+            # 全文路径 + 原始大小/总行数（清理策略保留最近 50 个，src/tool_output.py）。
+            dump_path = dump_tool_output(tool_output_dir(self.cwd), "execute", output)
+            lines = output.splitlines()
+            tail = "\n".join(lines[-EXECUTE_OUTPUT_TAIL_LINES:])
+            note = (
+                f"\n\n[output 超限] 总 {len(output)} 字符 / {len(lines)} 行，"
+                f"超过上限 {self._max_output_bytes}，仅保留最后 {EXECUTE_OUTPUT_TAIL_LINES} 行。"
+            )
+            if dump_path is not None:
+                note += f"\n全文已落盘：{dump_path}——用 read_file 按需读（offset/limit 分页）。"
+            else:
+                note += "\n落盘失败（目录不可写），仅尾部可用。"
+            output = tail + note
             truncated = True
 
         if holder.proc.returncode != 0:
