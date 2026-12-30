@@ -7,3 +7,4 @@
 | 日期 | 错误类别 | 表现 | 根因 | 次数 | 转化成的检查 | 验收命令 |
 |---|---|---|---|---|---|---|
 |  |  |  |  | 1 | 待转化 |  |
+| 2026-12-30 | 新代码路径处理 | #349 eval CLI 首跑（`python -m src.evals --out evals-out`，相对 out_root）bug_fix/rename_signature 的 tests_pass 检查失败：`can't open file '<项目根>\evals-out\runs\<task>\ws\evals-out\runs\<task>\ws\test_calc.py'`（路径二次拼接）；pytest 用绝对路径掩盖，CLI 首跑即暴露 | `_run_fixture_test`（src/evals/tasks.py，#349 新代码）把相对脚本路径连同 `cwd=ws` 传 subprocess——`ctx.ws` 跟随 out_root 为相对路径时，python 在 cwd 下对相对路径二次解析（ws/<相对路径>）而找不到文件；相对 ws 必须先 `Path(ws).resolve()` 再拼脚本路径 | 1 | `test_run_fixture_test_relative_ws` 回归测试（tests/test_evals.py，以相对 ws 直调 `_run_fixture_test` 复现原形状，修复前红/修复后绿） | `python -m pytest tests/test_evals.py::test_run_fixture_test_relative_ws -q` |
