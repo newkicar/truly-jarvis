@@ -99,8 +99,8 @@ def _memory_full_inject_chars(contents: list[tuple[str, str]]) -> int:
 
 
 def _section_memory(config: Config) -> BudgetSection:
-    """memory 段：逐文件列名+大小；合计 = 当前注入形态（full 全文常驻）估算。"""
-    from src.agent import _collect_memory_files
+    """memory 段：逐文件列名+大小；合计 = 当前注入模式估算（index 缺省索引 / full 逃生门全文）。"""
+    from src.agent import _collect_memory_files, build_memory_index_text
 
     files = _collect_memory_files(config, None)
     sub_lines: list[str] = []
@@ -114,6 +114,13 @@ def _section_memory(config: Config) -> BudgetSection:
             continue
         contents.append((entry, text))
         sub_lines.append(f"- {_memory_display_name(config, entry)}: {len(text)} 字")
+    if getattr(config, "memory_inject", "index") != "full":
+        return BudgetSection(
+            "memory",
+            len(build_memory_index_text(config, files)),
+            note=f"index 模式（常驻索引，全文按需 read_file），{len(files)} 文件",
+            sub_lines=tuple(sub_lines),
+        )
     try:
         chars = _memory_full_inject_chars(contents)
     except Exception:  # noqa: BLE001 - 模板不可得时回落正文字数合计
