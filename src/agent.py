@@ -189,7 +189,10 @@ def build_main_prompt(*, config: Config | None = None, now: datetime | None = No
     if config is not None:
         from src.project_paths import load_project_instructions
 
-        instructions = load_project_instructions(config.project_root)
+        # #345 第三步：单文件体积护栏（instructions.max_kb，缺省 32KB）
+        instructions = load_project_instructions(
+            config.project_root, max_kb=config.instructions_max_kb
+        )
         if instructions:
             parts.append(f"## 项目指令（AGENTS.md，优先级高于你的默认习惯）\n{instructions}")
     return "\n\n".join(parts)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -233,34 +234,104 @@ INSTRUCTIONS_FILENAME = "AGENTS.md"
 # 旧版本 /init 生成的指令文件名；加载器作为回落（AGENTS.md 缺失/为空时读取），/init 不自动生成
 LEGACY_INSTRUCTIONS_FILENAME = "JARVIS.md"
 
+# #345 第三步：指令文件单文件体积护栏（jarvis.json instructions.max_kb 可覆盖）。
+# 超限截断注入 + 显式标记 + 启动告警；AGENTS.md 文件本身不改（内容由用户维护）。
+INSTRUCTIONS_DEFAULT_MAX_KB = 32
 
-def _read_instructions_level(base_dir: Path, label: str) -> str | None:
-    """读一级指令文件：AGENTS.md 优先，legacy JARVIS.md 回落；该级不存在或全空返回 None。"""
+logger = logging.getLogger(__name__)
+
+
+def _read_instructions_raw(base_dir: Path) -> tuple[Path, str] | None:
+    """一级指令文件发现（AGENTS.md 优先、legacy JARVIS.md 回落）→ (路径, 正文)；无 → None。"""
     for name in (INSTRUCTIONS_FILENAME, LEGACY_INSTRUCTIONS_FILENAME):
         f = base_dir / name
         if f.is_file():
             text = f.read_text(encoding="utf-8", errors="replace").strip()
             if text:
-                return f"### {label}（{f}）\n{text}"
+                return f, text
     return None
 
 
-def load_project_instructions(project_root: Path | None = None) -> str:
+def apply_instructions_cap(
+    f: Path,
+    text: str,
+    max_kb: int = INSTRUCTIONS_DEFAULT_MAX_KB,
+    *,
+    warn: bool = True,
+) -> str:
+    """#345 第三步：单文件体积护栏。超过 max_kb → UTF-8 边界截断 + 显式标记；未超原样返回。
+
+    标记写明三要素：已截断、原文件路径、read_file 读全文方式；
+    截断时发启动告警（logging.warning）；计量场景传 warn=False 防重复告警。
+    """
+    max_bytes = max(1, int(max_kb)) * 1024
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    if warn:
+        logger.warning(
+            "指令文件超过体积护栏，注入已截断: %s（原 %d 字节 > 上限 %dKB）；"
+            "建议拆分内容或调整 jarvis.json 的 instructions.max_kb",
+            f,
+            len(encoded),
+            max_kb,
+        )
+    return (
+        truncated
+        + f"\n\n[⚠ 截断提示：以上内容来自 {f}（原 {len(encoded)} 字节），"
+        + f"超过 {max_kb}KB 护栏已截断。读全文请用 read_file: {f}"
+        + "（确需全文参与上下文可调大 jarvis.json 的 instructions.max_kb）]"
+    )
+
+
+def instructions_injected_chars(base_dir: Path, max_kb: int = INSTRUCTIONS_DEFAULT_MAX_KB) -> int:
+    """该级指令文件实际注入的正文字符数（含截断标记）；无文件 → 0。计量用（#345 第一步共用）。"""
+    found = _read_instructions_raw(base_dir)
+    if found is None:
+        return 0
+    f, text = found
+    return len(apply_instructions_cap(f, text, max_kb, warn=False))
+
+
+def _read_instructions_level(
+    base_dir: Path,
+    label: str,
+    max_kb: int = INSTRUCTIONS_DEFAULT_MAX_KB,
+) -> str | None:
+    """读一级指令文件：AGENTS.md 优先，legacy JARVIS.md 回落；该级不存在或全空返回 None。
+
+    #345 第三步：全局 / 项目两级各自独立套用体积护栏（超限截断 + 标记）。
+    """
+    found = _read_instructions_raw(base_dir)
+    if found is None:
+        return None
+    f, text = found
+    text = apply_instructions_cap(f, text, max_kb)
+    return f"### {label}（{f}）\n{text}"
+
+
+def load_project_instructions(
+    project_root: Path | None = None,
+    max_kb: int = INSTRUCTIONS_DEFAULT_MAX_KB,
+) -> str:
     """发现并读取项目指令文件（AGENTS.md 分层：全局 + 项目级，对齐业界约定）。
 
     - 全局：~/.jarvis/AGENTS.md（用户跨项目约定）
     - 项目级：{project_root}/AGENTS.md（本项目技术约定）
     - 每级 AGENTS.md 优先；旧版 legacy JARVIS.md 作回落（该级 AGENTS.md 缺失/为空时读取）
+    - #345 第三步：每级单文件体积护栏 max_kb（缺省 32，Config.instructions_max_kb 传入），
+      超限截断 + 显式标记（不修改文件本身）
 
     两级都可选；都存在则拼接（全局在前）。文件缺失返回空串。
     build_agent 启动时调用一次（会话中途编辑文件需重启生效）。
     """
     sections: list[str] = []
-    global_section = _read_instructions_level(user_home(), "全局用户约定")
+    global_section = _read_instructions_level(user_home(), "全局用户约定", max_kb)
     if global_section:
         sections.append(global_section)
     root = (project_root or get_project_root()).resolve()
-    project_section = _read_instructions_level(root, "本项目约定")
+    project_section = _read_instructions_level(root, "本项目约定", max_kb)
     if project_section:
         sections.append(project_section)
     return "\n\n".join(sections)

@@ -314,6 +314,9 @@ class Config:
     # （全文由模型 read_file /memories/ 按需读）；full=逃生门恢复旧行为（deepagents
     # memory= 全文常驻注入）
     memory_inject: str = "index"
+    # #345 第三步：指令文件（AGENTS.md）单文件体积护栏 KB（jarvis.json instructions.max_kb）；
+    # 超限截断注入 + 显式标记 + 启动告警（文件本身不改）
+    instructions_max_kb: int = 32
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -630,6 +633,19 @@ def load_config(  # noqa: C901
         )
         memory_inject = "index"
 
+    # #345 第三步：指令文件体积护栏（instructions.max_kb，缺省 32KB/文件）
+    instructions_cfg = data.get("instructions", {})
+    if not isinstance(instructions_cfg, dict):
+        logging.warning("instructions 段应为对象，回落缺省配置: %r", instructions_cfg)
+        instructions_cfg = {}
+    try:
+        instructions_max_kb = int(instructions_cfg.get("max_kb", 32))
+    except (TypeError, ValueError):
+        logging.warning("instructions.max_kb 非整数，回落缺省 32: %r", instructions_cfg.get("max_kb"))
+        instructions_max_kb = 32
+    if instructions_max_kb <= 0:
+        logging.warning("instructions.max_kb 应为正整数，回落缺省 32: %r", instructions_max_kb)
+        instructions_max_kb = 32
 
     try:
         auto_compaction = int(data.get("auto_compaction", 0) or 0)
@@ -783,6 +799,7 @@ def load_config(  # noqa: C901
         pricing=pricing_cfg,
         models=models,
         memory_inject=memory_inject,
+        instructions_max_kb=instructions_max_kb,
     )
     ensure_user_home()
     set_runtime_project_root(cfg.project_root)

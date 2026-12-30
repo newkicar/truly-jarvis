@@ -18,11 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.config import Config
-from src.project_paths import (
-    INSTRUCTIONS_FILENAME,
-    LEGACY_INSTRUCTIONS_FILENAME,
-    user_home,
-)
+from src.project_paths import user_home
 
 logger = logging.getLogger(__name__)
 
@@ -37,18 +33,11 @@ class BudgetSection:
     sub_lines: tuple[str, ...] = ()
 
 
-def _read_level_file_chars(base_dir: Path) -> int:
-    """一级指令文件（AGENTS.md 优先、legacy JARVIS.md 回落）正文字符数；无 → 0。"""
-    for name in (INSTRUCTIONS_FILENAME, LEGACY_INSTRUCTIONS_FILENAME):
-        f = base_dir / name
-        if f.is_file():
-            try:
-                text = f.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                return 0
-            if text:
-                return len(text)
-    return 0
+def _read_level_file_chars(base_dir: Path, max_kb: int) -> int:
+    """一级指令文件实际注入字符数（#345 第三步护栏后口径，含截断标记）；无 → 0。"""
+    from src.project_paths import instructions_injected_chars
+
+    return instructions_injected_chars(base_dir, max_kb)
 
 
 def _section_main_prompt(config: Config) -> BudgetSection:
@@ -64,12 +53,12 @@ def _section_environment_block(config: Config) -> BudgetSection:
 
 
 def _section_global_agents(config: Config) -> BudgetSection:
-    chars = _read_level_file_chars(user_home())
+    chars = _read_level_file_chars(user_home(), config.instructions_max_kb)
     return BudgetSection("全局 AGENTS", chars, note="" if chars else "未配置")
 
 
 def _section_project_agents(config: Config) -> BudgetSection:
-    chars = _read_level_file_chars(Path(config.project_root))
+    chars = _read_level_file_chars(Path(config.project_root), config.instructions_max_kb)
     return BudgetSection("项目 AGENTS", chars, note="" if chars else "未配置")
 
 
