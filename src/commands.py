@@ -1044,6 +1044,11 @@ def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int |
     for skill_line in skill_lines[1:]:
         lines.append(f"  {skill_line}")
 
+    # #345 第一步：系统侧上下文预算计量（先量再砍；逐段 fail-soft 不炸穿诊断）
+    from src.context_budget import format_context_budget_lines
+
+    lines.extend(format_context_budget_lines(config))
+
     lines.extend(
         [
             "",
