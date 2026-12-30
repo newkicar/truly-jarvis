@@ -105,6 +105,16 @@ class ApprovalCard(QFrame):
             rlab.setMinimumWidth(0)
             outer.addWidget(rlab)
 
+        note = getattr(inv, "note", None)
+        if note:
+            #347: 守卫询问注记（doom「已同参连发 N 次」）；不可信文本走纯文本通道
+            nlab = QLabel(str(note))
+            nlab.setObjectName("card-label")
+            nlab.setTextFormat(Qt.TextFormat.PlainText)
+            nlab.setWordWrap(True)
+            nlab.setMinimumWidth(0)
+            outer.addWidget(nlab)
+
         if getattr(inv, "path", None):
             # gui-ux21：存 raw 路径，按卡片宽度自适应断行（_rewrap 重排）
             self._raw_path = str(inv.path)

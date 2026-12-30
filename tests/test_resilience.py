@@ -174,7 +174,8 @@ def _tool_request(name: str, args: dict):
     return type("Req", (), {"tool_call": {"id": "c1", "name": name, "args": args}})()
 
 
-def test_doom_loop_augments_third_identical_failure():
+def test_doom_loop_third_failure_verbatim_content_user_notified(guard_notifies):
+    """#347: 第 3 次同参失败工具结果零追加（模型侧零感知），用户侧收到通知。"""
     mw = resilience.DoomLoopMiddleware(threshold=3)
 
     def failing_handler(req):
@@ -186,8 +187,13 @@ def test_doom_loop_augments_third_identical_failure():
     out2 = mw.wrap_tool_call(req, failing_handler)
     assert out2.content == "command failed"
     out3 = mw.wrap_tool_call(req, failing_handler)
-    assert "连续 3 次" in out3.content
-    assert "禁止原样重试" in out3.content
+    # AC：工具结果文本与守卫关闭时逐字一致（无任何追加文本）
+    assert out3.content == "command failed"
+    assert "禁止原样重试" not in out3.content
+    # 用户侧收到通知（达阈值恰好一次）
+    assert len(guard_notifies) == 1
+    msg, tid = guard_notifies[0]
+    assert "execute" in msg and "3 次" in msg
 
 
 def test_doom_loop_success_resets_streak():
@@ -204,7 +210,8 @@ def test_doom_loop_success_resets_streak():
     mw.wrap_tool_call(req, handler_err)
     mw.wrap_tool_call(req, handler_ok)  # 成功清零（轮询合法）
     out = mw.wrap_tool_call(req, handler_err)
-    assert "禁止原样重试" not in out.content
+    #347: 结果零追加（成功清零后重新武装，也不会有任何附加文本）
+    assert out.content == "fail"
 
 
 def test_doom_loop_different_args_are_different_signatures():
@@ -218,12 +225,14 @@ def test_doom_loop_different_args_are_different_signatures():
     mw.wrap_tool_call(_tool_request("execute", {"command": "git status"}), failing_handler)
     mw.wrap_tool_call(_tool_request("execute", {"command": "curl example.com"}), failing_handler)
     out = mw.wrap_tool_call(_tool_request("execute", {"command": "git status"}), failing_handler)
-    assert "禁止原样重试" not in out.content
+    #347: 结果零追加（参数实质不同重新武装，也不会有任何附加文本）
+    assert out.content == "fail"
 
 
-def test_doom_loop_counts_execute_exit_code_failures():
+def test_doom_loop_counts_execute_exit_code_failures(guard_notifies):
     """deepagents execute 失败时 status 仍是 success，失败只体现在内容尾部
-    "[Command failed with exit code N]"——doom loop 必须识别这种失败形态（坦克大战事故）。"""
+    "[Command failed with exit code N]"——doom loop 必须识别这种失败形态（坦克大战事故）。
+    #347: 识别照旧，但结果零追加、用户侧通知。"""
     mw = resilience.DoomLoopMiddleware(threshold=3)
 
     def exit_fail_handler(req):
@@ -237,7 +246,10 @@ def test_doom_loop_counts_execute_exit_code_failures():
     mw.wrap_tool_call(req, exit_fail_handler)
     mw.wrap_tool_call(req, exit_fail_handler)
     out = mw.wrap_tool_call(req, exit_fail_handler)
-    assert "禁止原样重试" in out.content
+    # AC：结果与守卫关闭时逐字一致（exit-code 失败形态仍被计数，但不追加文本）
+    assert out.content == "[stderr] 命令语法不正确。\n\nExit code: 1\n[Command failed with exit code 1]"
+    assert len(guard_notifies) == 1
+    assert "3 次" in guard_notifies[0][0]
 
 
 def test_doom_loop_command_succeeded_marker_is_success():
@@ -250,10 +262,11 @@ def test_doom_loop_command_succeeded_marker_is_success():
     out = None
     for _ in range(4):
         out = mw.wrap_tool_call(req, exit_ok_handler)
-    assert out is not None and "禁止原样重试" not in out.content
+    #347: 成功形态零追加（[Command succeeded] 不算失败，计数恒零）
+    assert out is not None and out.content == "done\n[Command succeeded with exit code 0]"
 
 
-def test_doom_loop_exit_code_nonzero_triggers_at_threshold():
+def test_doom_loop_exit_code_nonzero_triggers_at_threshold(guard_notifies):
     mw = resilience.DoomLoopMiddleware(threshold=2)
 
     def exit_fail_handler(req):
@@ -262,14 +275,20 @@ def test_doom_loop_exit_code_nonzero_triggers_at_threshold():
     req = _tool_request("execute", {"command": "bad"})
     mw.wrap_tool_call(req, exit_fail_handler)
     out = mw.wrap_tool_call(req, exit_fail_handler)
-    assert "禁止原样重试" in out.content
+    # #347: 阈值照旧触发，但结果零追加、用户侧通知
+    assert out.content == "boom\n[Command failed with exit code 2]"
+    assert len(guard_notifies) == 1
+    assert "2 次" in guard_notifies[0][0]
 
 
 # ---------------------------------------------------------------- doom-loop 拦本次（拦「本次」+ 自动恢复，无永久锁）
 
 
-def test_doom_loop_block_not_executed():
-    """8x 同名同参失败：handler 恰好执行 4 次；第 5-8 次拦「本次」（不执行），拦截连击 8 次出暂停信号。"""
+def test_doom_loop_block_not_executed(guard_notifies):
+    """8x 同名同参失败：handler 恰好执行 4 次；第 5-8 次拦「本次」（不执行），拦截连击 8 次出暂停信号。
+
+    #347: 前 4 次失败结果零追加（用户侧通知 2 次）；拦截文案明确标注 harness 叫停、
+    不冒充工具故障。"""
     mw = resilience.DoomLoopMiddleware()
     calls = []
 
@@ -280,12 +299,16 @@ def test_doom_loop_block_not_executed():
     req = _tool_request("execute", {"command": "stuck"})
     outs = [mw.wrap_tool_call(req, exit_fail_handler) for _ in range(8)]
     assert len(calls) == 4, "前 4 次真实执行，第 5-8 次拦本次"
-    assert "连续 3 次" in outs[2].content
-    assert "连续 4 次" in outs[3].content
+    #347: 第 3/4 次失败结果与守卫关闭时逐字一致；用户侧通知 2 次
+    assert outs[2].content == "boom\n[Command failed with exit code 1]"
+    assert outs[3].content == "boom\n[Command failed with exit code 1]"
+    assert len(guard_notifies) == 2
     for r in outs[4:]:
         assert r.status == "error"
         assert "[harness 拦截本次]" in r.content
         assert "连续 4 次" in r.content
+        #347 AC：拦截文案明确标注 harness 叫停，不冒充工具错误
+        assert "harness 叫停，不是工具故障" in r.content
     assert "这是第 2 次被拦截" not in outs[4].content
     assert "这是第 2 次被拦截" in outs[5].content
     assert "暂停信号" not in outs[6].content
@@ -455,6 +478,281 @@ def test_doom_loop_on_streak_thread_scope_from_state():
 
     mw.wrap_tool_call(_Req(), failing)
     assert events and events[0][2] == "tx-1"
+
+
+# ---------------------------------------------------------------- #347 doom HITL 询问（计数归 harness、纠偏归人）
+
+
+def _stateful_tool_request(name: str, args: dict, *, n_tool_calls: int = 1, thread_id: str = "t1"):
+    """带 state 的真实形态 request：批次大小（messages 末条 tool_calls）与
+    线程作用域（configurable.thread_id）均可读——询问路径的判定输入。"""
+    tool_calls = [
+        {"name": name, "args": args, "id": f"call-{i}", "type": "tool_call"}
+        for i in range(n_tool_calls)
+    ]
+    msg = AIMessage(content="", tool_calls=tool_calls)
+    state = {"messages": [msg], "configurable": {"thread_id": thread_id}}
+    return type("Req", (), {"tool_call": tool_calls[0], "state": state})()
+
+
+def _arm_doom(mw, req, handler, times=4):
+    """先制造 times 次同参失败（S 达 block_at），第 times+1 次调用触发处置分派。"""
+    for _ in range(times):
+        mw.wrap_tool_call(req, handler)
+
+
+def _failing_execute(req):
+    return ToolMessage(content="boom\n[Command failed with exit code 1]", name="execute", tool_call_id="call-0")
+
+
+def test_doom_ask_approve_executes_and_resets(monkeypatch):
+    """AC：交互前端达阈值 → HITL 询问；批准 → 工具正常执行且计数清零。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    captured = {}
+
+    def fake_interrupt(payload):
+        captured["payload"] = payload
+        return {"decisions": [{"type": "approve"}]}
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", fake_interrupt)
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    assert len(calls) == 4, "前 4 次真实执行（未达阈值）"
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 5, "批准后第 5 次真实执行"
+    # 计数清零：执行失败后从 S=1 重新武装（而非继续累加到 5）
+    st = mw._state[("execute", "t1")]
+    assert st["S"] == 1 and st["C"] == 1 and st["B"] == 0
+    assert out.content == "boom\n[Command failed with exit code 1]"
+    # 询问 payload 走 action_requests 形状（三前端零改动渲染）
+    payload = captured["payload"]
+    assert payload["action_requests"][0]["name"] == "execute"
+    assert payload["action_requests"][0]["args"] == {"command": "stuck"}
+
+
+def test_doom_ask_payload_carries_guard_note(monkeypatch):
+    """询问 payload 的 note 携带 doom 上下文（「已同参连发 N 次」），经
+    ToolInvocation.from_action 进入前端审批注记通道。"""
+    from src import commands
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    captured = {}
+
+    def fake_interrupt(payload):
+        captured["payload"] = payload
+        return {"decisions": [{"type": "reject"}]}
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", fake_interrupt)
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, _failing_execute)
+    mw.wrap_tool_call(req, _failing_execute)
+
+    action = captured["payload"]["action_requests"][0]
+    assert "已同参连发 4 次" in action["note"]
+    # 前端渲染链：from_action 读入 note 字段
+    inv = commands.ToolInvocation.from_action(action)
+    assert inv.note == action["note"]
+    assert inv.name == "execute"
+
+
+def test_doom_ask_reject_returns_user_stop_label(monkeypatch):
+    """AC：拒绝 → 结果明确标注用户叫停（不是伪造的工具错误），工具不执行。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    monkeypatch.setattr(
+        resilience, "_doom_interrupt", lambda payload: {"decisions": [{"type": "reject"}]}
+    )
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 4, "拒绝后工具不执行"
+    assert out.status == "error"
+    assert "[用户叫停]" in out.content
+    assert "用户叫停，不是工具故障" in out.content
+    assert "[harness 拦截本次]" not in out.content, "拒绝不冒充 harness 拦截"
+    # goal 暂停语义保留：拒绝计入 B/C 连击 + on_block 外发
+    st = mw._state[("execute", "t1")]
+    assert st["B"] == 1 and st["C"] == 5
+
+
+def test_doom_ask_reject_pause_signal_at_eight(monkeypatch):
+    """用户反复拒绝 C>=8 → 拒绝结果附暂停信号（goal 自动暂停语义保留）。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    blocks = []
+    mw._on_block = lambda sig, tid, c, exact: blocks.append(c)
+    monkeypatch.setattr(
+        resilience, "_doom_interrupt", lambda payload: {"decisions": [{"type": "reject"}]}
+    )
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, _failing_execute)  # S=4, C=4
+    outs = [mw.wrap_tool_call(req, _failing_execute) for _ in range(4)]  # C=5..8
+    assert "暂停信号" not in outs[2].content
+    assert "暂停信号" in outs[3].content, "C=8 拒绝附暂停信号"
+    assert blocks == [5, 6, 7, 8], "on_block 随拒绝外发（goal 暂停 watch 消费）"
+
+
+def test_doom_ask_edit_executes_with_new_args(monkeypatch):
+    """编辑参数 = 实质变化：按新参数执行（新参数是新尝试），计数清零。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    monkeypatch.setattr(
+        resilience,
+        "_doom_interrupt",
+        lambda payload: {
+            "decisions": [
+                {"type": "edit", "edited_action": {"name": "execute", "args": {"command": "git status"}}}
+            ]
+        },
+    )
+    seen = []
+
+    def handler(req):
+        seen.append(dict(req.tool_call["args"]))
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    mw.wrap_tool_call(req, handler)
+    assert seen[-1] == {"command": "git status"}, "第 5 次按编辑后参数执行"
+    st = mw._state[("execute", "t1")]
+    assert st["S"] == 1, "编辑执行失败后从 S=1 重新武装"
+
+
+def test_doom_no_hitl_marker_blocks(monkeypatch):
+    """headless/evals（state 无 doom_hitl 标记）→ 保持拦截路径，不询问。"""
+
+    def boom(payload):
+        raise AssertionError("无询问通道时不得 interrupt")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    mw = resilience.DoomLoopMiddleware(permission_state={})  # 无标记
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 4
+    assert out.status == "error" and "[harness 拦截本次]" in out.content
+
+
+def test_doom_sched_thread_blocks(monkeypatch):
+    """定时任务 sched-* 线程即使共享带标记的 state 也保持拦截（无人审批）。"""
+    from src.permissions import enable_doom_hitl
+
+    def boom(payload):
+        raise AssertionError("sched 线程不得 interrupt")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    req = _stateful_tool_request("execute", {"command": "stuck"}, thread_id="sched-task1")
+    _arm_doom(mw, req, _failing_execute)
+    out = mw.wrap_tool_call(req, _failing_execute)
+    assert out.status == "error" and "[harness 拦截本次]" in out.content
+
+
+def test_doom_multi_call_batch_blocks(monkeypatch):
+    """多调用并行批次达阈值 → 保持拦截（flat resume 契约无法稳定分派多 interrupt）。"""
+
+    def boom(payload):
+        raise AssertionError("多调用批次不得 interrupt")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    req = _stateful_tool_request("execute", {"command": "stuck"}, n_tool_calls=2)
+    _arm_doom(mw, req, _failing_execute)
+    out = mw.wrap_tool_call(req, _failing_execute)
+    assert out.status == "error" and "[harness 拦截本次]" in out.content
+
+
+def test_doom_yolo_auto_approves_without_interrupt(monkeypatch):
+    """YOLO 会话（免审批）下询问属审批形态 → 自动按批准处理，不弹问。"""
+    from src.permissions import enable_doom_hitl, yolo_on
+
+    def boom(payload):
+        raise AssertionError("YOLO 下不得弹问")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    state = {}
+    enable_doom_hitl(state)
+    yolo_on(state, "t1")
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return ToolMessage(content="done\n[Command succeeded with exit code 0]", name="execute", tool_call_id="call-0")
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, _failing_execute)  # 4 次失败执行（S=4）
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 1, "YOLO 自动放行第 5 次执行（仅成功 handler 计数）"
+    assert out.content.startswith("done")
+    assert mw._state[("execute", "t1")]["S"] == 0, "成功后计数清零"
+
+
+async def test_doom_ask_async_approve_executes(monkeypatch):
+    """异步路径（awrap_tool_call）同语义：批准放行 + 计数清零。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    monkeypatch.setattr(
+        resilience, "_doom_interrupt", lambda payload: {"decisions": [{"type": "approve"}]}
+    )
+    calls = []
+
+    async def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    for _ in range(4):
+        await mw.awrap_tool_call(req, handler)
+    assert len(calls) == 4
+    out = await mw.awrap_tool_call(req, handler)
+    assert len(calls) == 5
+    assert out.content == "boom\n[Command failed with exit code 1]"
+    assert mw._state[("execute", "t1")]["S"] == 1
 
 
 # ---------------------------------------------------------------- run_agent_turn 重试集成

@@ -355,6 +355,11 @@ def main(argv=None) -> int:  # noqa: C901
             hooks=config.hooks,
             project_root=config.project_root,
         )
+        #347: 交互前端（CLI/TUI）登记 doom HITL 询问能力（doom 守卫达阈值弹审批询问；
+        # headless/定时任务无此标记保持拦截路径）。
+        from src.permissions import enable_doom_hitl
+
+        enable_doom_hitl(permission_state)
         # #254: 动态 MCP 工具注册进共享权限 state（plan/side 门 + deny 检查 +
         # interrupt_on 拦截面）；缺省 allow 保 Act 现状，零新中间件。
         register_dynamic_tools(

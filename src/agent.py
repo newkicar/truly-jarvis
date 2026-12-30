@@ -926,6 +926,8 @@ def _build_middleware_stack(
             on_streak=_goal_execute_failure_watch(),
             # #66: 拦截信号（同名同参精确命中连击 8）-> 目标自动暂停 pending flag
             on_block=_goal_doom_pause_watch(),
+            #347: 共享权限状态——交互前端登记 doom_hitl 标记后达阈值走 HITL 询问
+            permission_state=permission_state,
         ),
         # #08: manual-only skill（disable-model-invocation）不进模型上下文；仅主代理挂
         "jarvis_skills": _build_skills_middleware(backend, config, profile_spec, skills),

@@ -248,6 +248,23 @@ def yolo_active(state: dict, thread_id: str) -> bool:
     threads = state.get(YOLO_THREADS_KEY)
     return bool(threads is not None and tid in threads)
 
+
+DOOM_HITL_KEY = "doom_hitl"
+#347: 交互前端（TUI/CLI/GUI）能力标记——doom 守卫达阈值时走既有 HITL 通道询问用户。
+# headless/evals 自建 state 不登记（无标记 → DoomLoop 保持拦截路径，fail-safe）；
+# 定时任务 sched-* 线程即使共享本 state 也被 DoomLoop 前缀排除（无人审批）。
+
+
+def enable_doom_hitl(state: dict | None) -> None:
+    """登记本进程的 doom HITL 询问能力（交互前端启动时调用，幂等）。"""
+    if state is not None:
+        state[DOOM_HITL_KEY] = True
+
+
+def doom_hitl_enabled(state: dict | None) -> bool:
+    """state 是否登记了 doom HITL 询问能力（缺键 → False，旧引用防御）。"""
+    return bool((state or {}).get(DOOM_HITL_KEY))
+
 def proxy_on(state: dict, thread_id: str) -> bool:
     """为指定 thread 开启替我审批（幂等）。空 id 为 no-op，返回 False。
 

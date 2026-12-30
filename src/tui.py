@@ -2773,6 +2773,10 @@ class JarvisApp(App):
 
         tid = thread_id if thread_id is not None else (self.thread_id or "")
         note, override = self._proxy_review_note(inv.name, tid)
+        #347: 守卫询问注记（doom「已同参连发 N 次」）优先于 proxy 回落注记——
+        # 它解释「为何弹问」，是用户此刻最需要的信息。
+        if inv.note:
+            note = inv.note
         # #52/#54: proxy 模式下 N 档回落审批卡标 [代批]
         from src.permissions import proxy_active
 
