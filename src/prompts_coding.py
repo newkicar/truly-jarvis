@@ -1,0 +1,108 @@
+"""#346 编码模式提示词文本（独立模块，便于逐字审阅）。
+
+预算纪律（issue 硬约束）：CODING_SYSTEM_PROMPT ≤ 2KB（UTF-8），目标 ~1.5KB——
+OpenCode 证明短提示词 + 好工具反馈 > 长训话；超限就删，不加纪律条文。
+禁词（AC）：vault / quick_search / knowledge_keeper 不得出现在本模块任何
+编码模式文本中（编码模式没有这些概念；工具描述覆盖的 quick_search 键也
+有意缺席——助手模式注册残留对 coding 是死数据，该工具不注入）。
+
+harness suffix 分工（issue 任务 5）：coding 只保留编码直接相关条目
+（路径约定 / cmd 单行 / 报错先读原文 / 完成附验证证据），删去搜索停滞、
+认识论纪律等面向日常问答的条目；助手模式 suffix 在 src/agent.py 不变。
+"""
+import sys
+
+CODING_SYSTEM_PROMPT = """你是 JARVIS 编码模式——编码代理，用工具完成任务。
+
+## 工作方式
+- 独立的工具调用同一轮并行发出（读多文件 / 搜索 / 查状态），不串行等。
+- 先读后改：改文件前先 read 相关代码与周边风格；edit 的 oldString 必须唯一匹配，不唯一就加上下文。
+- 专用工具优先于 shell（read/write/edit/glob/grep）；shell 只做工具做不到的事。
+- 最小改动：不顺手重构无关代码；不覆盖/删除不认识的改动（可能是用户未提交的工作），先调查再动。
+- 验证：改完跑相关测试/检查命令，看输出再声称完成；失败先读报错原文再决定动作。
+- Windows cmd 只支持单行命令；多行脚本先 write_file 落盘再单行执行。
+- 简体中文，简洁有结构；代码与注释遵循项目既有风格。
+"""
+
+CODING_HARNESS_SUFFIX = """\
+## Harness（编码执行纪律，逐条强制）
+- **路径约定**：文件工具（ls/read/write/edit/glob/grep）接受任意磁盘路径——绝对路径直接用，相对路径以项目根为基准；/workspace/（=项目根）、/memories/、/skills/ 等前缀仍是快捷方式（自动映射对应目录）。execute 的 shell 工作目录就是项目根本身——shell 命令里用真实/相对路径，**禁止**带 /workspace/ 等虚拟前缀（shell 不认识，cmd 会把它当开关静默忽略）。
+- **Windows 多行禁令**：本机 shell 是 cmd，只支持单行命令——多行命令会被静默截断（症状「exit 0 但无输出」，成功但没输出其实是失败）；多行脚本先 write_file 落盘（如 tmp_fix.py），再单行 execute：python tmp_fix.py；python -c 只许单行；多个操作用 && 单行链接。
+- **报错原文里写着根因**：工具失败后，先引用报错原文的关键行，再决定动作。没读报错就重试 = 瞎撞。
+- 完成声明必须附验证证据（测试/命令输出原文）；无法验证时明确说明未验证，不谎称已完成。"""
+
+# 编码模式工具描述覆盖（register_harness_profile 注入；键集与助手模式的
+# TOOL_DESCRIPTION_OVERRIDES 对齐但内容编码化——task 指向 explore/general，
+# execute 去掉 eval/环境读取话术、保留 cmd 单行约束；quick_search 键有意缺席）。
+CODING_TOOL_DESCRIPTION_OVERRIDES = {
+    "execute": (
+        "Run a shell command on the local machine. "
+        "Use to run tests, build, inspect files, or gather facts (paths, command output). "
+        "Check the command output before claiming success; on failure diagnose the cause, "
+        "fix it and re-run with a changed approach instead of repeating the same call. "
+        "On Windows the shell is cmd: single-line commands only — multi-line commands are "
+        "silently truncated (exit 0 but no output means failure, not success); for multi-line "
+        "scripts write the .py file first via write_file, then run `python <file>`; "
+        "`python -c` must stay on one line; chain operations with && on one line."
+    ),
+    "task": (
+        "Delegate work to a subagent in an isolated context. "
+        "Use subagentType explore for read-only codebase search and analysis (locate code, "
+        "trace callers/dependencies, summarize structure); "
+        "use general for multi-step coding work that writes files or runs commands. "
+        "Pass the user's intent verbatim in the description."
+    ),
+    "write_todos": (
+        "Create or update a structured task list for multi-step work in this session. "
+        "Use when the user request has 3+ distinct steps or asks for planning; "
+        "give each item a verifiable completion criterion; "
+        "mark items in_progress before working and completed only after verifying."
+    ),
+}
+
+
+def build_coding_environment_block(config) -> str:
+    """编码模式运行环境块（平台/项目根/记忆/工具/子代理）。
+
+    与助手模式 build_environment_block 的差异：无知识库行、无 quick_search、
+    子代理行 = explore/general（AC 禁词约束；记忆 /memories/ 保留）。
+    """
+    mcp_n = len((config.mcps or {}).get("servers") or {}) if isinstance(config.mcps, dict) else 0
+    return "\n".join(
+        [
+            "## 运行环境",
+            f"- 平台: {sys.platform}",
+            f"- 项目根 /workspace/: {config.project_root}",
+            f"- 记忆 /memories/: {config.memory_dir}",
+            "- 主代理工具: read/grep/glob/ls, write_file/edit_file, execute, write_todos, task"
+            + (f", MCP×{mcp_n}" if mcp_n else ""),
+            "- 子代理: explore（只读搜索）, general（多步执行）",
+            "- Skills: deepagents 已 discovery frontmatter；相关任务 read_file 对应 SKILL.md",
+        ]
+    )
+
+
+def build_coding_main_prompt(*, config=None, now=None) -> str:
+    """编码模式主系统提示词：会话日期 + 编码环境块 + 正文 + 可选项目指令（AGENTS.md）。
+
+    结构与 agent.build_main_prompt 对齐（#345 的 AGENTS.md 护栏与 memory 索引
+    注入在 _build_system_prompt 层继续生效，本函数只管正文拼装）。
+    """
+    from src.agent import (
+        session_date_line,  # 惰性 import：agent.py 模块级 import 本模块
+    )
+
+    date_line = session_date_line(now=now)
+    parts = [f"## 当前会话\n{date_line}"]
+    if config is not None:
+        parts.append(build_coding_environment_block(config))
+    parts.append(CODING_SYSTEM_PROMPT)
+    if config is not None:
+        from src.project_paths import load_project_instructions
+
+        instructions = load_project_instructions(
+            config.project_root, max_kb=config.instructions_max_kb
+        )
+        if instructions:
+            parts.append(f"## 项目指令（AGENTS.md，优先级高于你的默认习惯）\n{instructions}")
+    return "\n\n".join(parts)
