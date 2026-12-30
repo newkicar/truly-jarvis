@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 
 from src.config_agents import build_config_subagents
+from src.execute_workdir import ExecuteWorkdirMiddleware
 from src.permissions import (
     PermissionDenyMiddleware,
     build_permission_deny_middleware,
@@ -37,13 +38,16 @@ def test_build_config_subagents_appends_valid_agent(deny_mw):
     assert specs[0]["description"] == "只读代码审查"
     assert "审查员" in specs[0]["system_prompt"]
     # 契约（#298/ADR-0027 规范序）：ToolErrorBoundary 在最外层（异常→数据），
-    # sanitize 400 自愈升位规范槽 3，deny 规范槽 6，#193 截断护栏殿后
+    # execute_workdir（#348）规范槽 2，sanitize 400 自愈/deny/#193 截断护栏殿后
+    # （result_guard/media 未 prepared 跳过 → 过滤栈 = boundary → workdir →
+    # sanitize → deny → truncation）
     mws = specs[0]["middleware"]
-    assert len(mws) == 4
+    assert len(mws) == 5
     assert isinstance(mws[0], ToolErrorBoundaryMiddleware)
-    assert isinstance(mws[1], SanitizeHistoryMiddleware)
-    assert mws[2] is deny_mw
-    assert isinstance(mws[3], TruncationGuardMiddleware)
+    assert isinstance(mws[1], ExecuteWorkdirMiddleware)
+    assert isinstance(mws[2], SanitizeHistoryMiddleware)
+    assert mws[3] is deny_mw
+    assert isinstance(mws[4], TruncationGuardMiddleware)
 
 
 def test_build_config_subagents_skips_reserved_names(deny_mw):
@@ -82,13 +86,14 @@ def test_build_config_subagents_per_agent_permissions(deny_mw):
     )
     assert len(specs) == 1
     assert "interrupt_on" in specs[0]
-    # #298 规范序：boundary → sanitize → per-agent deny → truncation
-    # （_guarded 坍缩后与默认分支同栈，仅 deny 实例来源不同）
+    # #298 规范序：boundary → execute_workdir（#348）→ sanitize → per-agent
+    # deny → truncation（_guarded 坍缩后与默认分支同栈，仅 deny 实例来源不同）
     mws = specs[0]["middleware"]
     assert isinstance(mws[0], ToolErrorBoundaryMiddleware)
-    assert isinstance(mws[1], SanitizeHistoryMiddleware)
-    assert isinstance(mws[2], PermissionDenyMiddleware)
-    assert mws[2] is not deny_mw  # per-agent state 独立构建
+    assert isinstance(mws[1], ExecuteWorkdirMiddleware)
+    assert isinstance(mws[2], SanitizeHistoryMiddleware)
+    assert isinstance(mws[3], PermissionDenyMiddleware)
+    assert mws[3] is not deny_mw  # per-agent state 独立构建
 
 
 def test_build_agent_appends_config_subagents(tmp_path, monkeypatch):
