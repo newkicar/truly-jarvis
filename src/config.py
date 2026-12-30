@@ -310,6 +310,13 @@ class Config:
     execution_read_file_block_above_mb: int = 10
     # #144 P0 护栏套件模块 D：checkpoint 库高水位报警阈值（GB；finalize_turn 每步只读 stat + /doctor 展示；只报警不 GC）
     execution_checkpoint_warn_gb: int = 1
+    # #345 第二步：memory 注入模式（jarvis.json memory.inject）——index=缺省只常驻索引
+    # （全文由模型 read_file /memories/ 按需读）；full=逃生门恢复旧行为（deepagents
+    # memory= 全文常驻注入）
+    memory_inject: str = "index"
+    # #345 第三步：指令文件（AGENTS.md）单文件体积护栏 KB（jarvis.json instructions.max_kb）；
+    # 超限截断注入 + 显式标记 + 启动告警（文件本身不改）
+    instructions_max_kb: int = 32
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -613,6 +620,32 @@ def load_config(  # noqa: C901
     if not isinstance(dream_cfg, dict):
         dream_cfg = {}
 
+    # #345 第二步：memory 注入模式（memory.inject：index 缺省常驻索引 / full 逃生门全文常驻）
+    memory_cfg = data.get("memory", {})
+    if not isinstance(memory_cfg, dict):
+        logging.warning("memory 段应为对象，回落缺省配置: %r", memory_cfg)
+        memory_cfg = {}
+    memory_inject = str(memory_cfg.get("inject", "index")).strip().lower()
+    if memory_inject not in ("index", "full"):
+        logging.warning(
+            "memory.inject 非法（应为 index/full），回落缺省 index: %r",
+            memory_cfg.get("inject"),
+        )
+        memory_inject = "index"
+
+    # #345 第三步：指令文件体积护栏（instructions.max_kb，缺省 32KB/文件）
+    instructions_cfg = data.get("instructions", {})
+    if not isinstance(instructions_cfg, dict):
+        logging.warning("instructions 段应为对象，回落缺省配置: %r", instructions_cfg)
+        instructions_cfg = {}
+    try:
+        instructions_max_kb = int(instructions_cfg.get("max_kb", 32))
+    except (TypeError, ValueError):
+        logging.warning("instructions.max_kb 非整数，回落缺省 32: %r", instructions_cfg.get("max_kb"))
+        instructions_max_kb = 32
+    if instructions_max_kb <= 0:
+        logging.warning("instructions.max_kb 应为正整数，回落缺省 32: %r", instructions_max_kb)
+        instructions_max_kb = 32
 
     try:
         auto_compaction = int(data.get("auto_compaction", 0) or 0)
@@ -765,6 +798,8 @@ def load_config(  # noqa: C901
         execution_checkpoint_keep=checkpoint_keep,
         pricing=pricing_cfg,
         models=models,
+        memory_inject=memory_inject,
+        instructions_max_kb=instructions_max_kb,
     )
     ensure_user_home()
     set_runtime_project_root(cfg.project_root)

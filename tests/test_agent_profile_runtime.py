@@ -271,6 +271,7 @@ class TestDefaultPathGate:
     def test_default_memory_files(self, monkeypatch):
         home, ws = _new_home(), _new_workspace()
         cfg = _cfg(monkeypatch, home, ws)
+        cfg = dataclasses.replace(cfg, memory_inject="full")  # memory= 清单路径（index 缺省见 test_context_memory_index）
         (cfg.memory_dir).mkdir(parents=True, exist_ok=True)
         (cfg.memory_dir / "notes.md").write_text("n", encoding="utf-8")
         (cfg.memory_dir / "dream").mkdir(parents=True, exist_ok=True)
@@ -334,6 +335,7 @@ class TestBuildAgentWithSpec:
     def test_spec_memory_dirs_injected(self, monkeypatch):
         home, ws = _new_home(), _new_workspace()
         cfg = _cfg(monkeypatch, home, ws)
+        cfg = dataclasses.replace(cfg, memory_inject="full")  # memory= 清单路径（index 缺省见 test_context_memory_index）
         p = _profile(namespace="ns1")
         spec = bake_spec(cfg, p, str(ws), task_id="t1")
         agent_dir = home / "agents" / "ns1" / "memory"

@@ -189,7 +189,10 @@ def build_main_prompt(*, config: Config | None = None, now: datetime | None = No
     if config is not None:
         from src.project_paths import load_project_instructions
 
-        instructions = load_project_instructions(config.project_root)
+        # #345 第三步：单文件体积护栏（instructions.max_kb，缺省 32KB）
+        instructions = load_project_instructions(
+            config.project_root, max_kb=config.instructions_max_kb
+        )
         if instructions:
             parts.append(f"## 项目指令（AGENTS.md，优先级高于你的默认习惯）\n{instructions}")
     return "\n\n".join(parts)
@@ -663,6 +666,64 @@ def _collect_memory_files(config, profile_spec):
     return memory_files
 
 
+# #345 第二步：index 模式索引条目的首行摘要长度上限
+MEMORY_INDEX_SUMMARY_MAX = 60
+
+
+def _memory_entry_path(entry: str) -> Path:
+    """memory 清单条目 → 原生 Path（#366：禁止分隔符转换，唯一入口）。
+
+    _collect_memory_files 条目统一为正斜杠形态；Windows pathlib 原生认 '/'、
+    Linux '/' 即原生分隔符，两平台 Path(entry) 均正确。硬编码
+    replace("/", "\\") 会在 Linux 把 posix 绝对路径变成含反斜杠的相对路径
+    （读取失败 + 反斜杠污染索引文本，PR #366 Linux CI 退回根因）。
+    """
+    return Path(entry)
+
+
+def _memory_virtual_path(config, entry: str) -> str:
+    """索引展示路径：memory_dir 内 → /memories/<相对路径>；外（profile 记忆目录）→ posix 全路径。"""
+    p = _memory_entry_path(entry)
+    try:
+        rel = p.resolve().relative_to(Path(config.memory_dir).resolve())
+        return "/memories/" + rel.as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def _memory_first_line_summary(text: str) -> str:
+    """首行标题/一句话摘要：首个非空行去 markdown 前缀（#/-/ *），截断到上限。"""
+    for line in text.splitlines():
+        s = line.strip().lstrip("#").lstrip("-* ").strip()
+        if s:
+            return s[:MEMORY_INDEX_SUMMARY_MAX] + ("…" if len(s) > MEMORY_INDEX_SUMMARY_MAX else "")
+    return "（空文件）"
+
+
+def build_memory_index_text(config: Config, memory_files: list[str]) -> str:
+    """#345 第二步：memory 索引文本（index 模式缺省注入，替代全文常驻）。
+
+    每文件一行「虚拟路径（N 字）：首行摘要」，尾部一行说明全文读取方式
+    （read_file /memories/<文件名>）。空清单 → 空串（不注入该段）。
+    dream 知识文件（memory/dream/knowledge.md）已在 _collect_memory_files
+    清单内，随索引自然出现。
+    """
+    if not memory_files:
+        return ""
+    lines = ["## 长期记忆索引"]
+    for entry in memory_files:
+        vpath = _memory_virtual_path(config, entry)
+        p = _memory_entry_path(entry)
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            lines.append(f"- {vpath}（读取失败）")
+            continue
+        lines.append(f"- {vpath}（{len(text)} 字）：{_memory_first_line_summary(text)}")
+    lines.append("全文用 read_file 读：/memories/<文件名>（记忆目录外的文件按索引所示绝对路径）。")
+    return "\n".join(lines)
+
+
 def _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox):
     """构造 CompositeBackend + skills 源清单（#08：一次构造共享）。"""
     backend = _make_backend(
@@ -830,9 +891,11 @@ def _build_jump_in_middleware(jump_in_registry, permission_state):
     return MessageQueueJumpInMiddleware(jump_in_registry, permission_state)
 
 
-def _build_system_prompt(config, profile_spec):
-    """组装主 system prompt（基础 + ticket 02 profile 后缀与冲突注记）。"""
+def _build_system_prompt(config, profile_spec, memory_index_text: str = ""):
+    """组装主 system prompt（基础 + #345 memory 索引段 + ticket 02 profile 后缀与冲突注记）。"""
     system_prompt = build_main_prompt(config=config)
+    if memory_index_text:
+        system_prompt = system_prompt + "\n\n" + memory_index_text
     if profile_spec is not None:
         from src.profiles.spec import PROFILE_CONFLICT_NOTE
 
@@ -929,6 +992,14 @@ def build_agent(
         config, guards, deny_middleware
     )
     memory_files = _collect_memory_files(config, profile_spec)
+    # #345 第二步：memory 注入模式——index（缺省：停用 memory= 全文注入，
+    # 索引文本拼进 system prompt，全文由模型 read_file 按需读）；
+    # full（逃生门）：恢复旧行为（deepagents memory= 全文常驻）。
+    memory_arg: list | None = memory_files
+    memory_index_text = ""
+    if config.memory_inject != "full":
+        memory_arg = None
+        memory_index_text = build_memory_index_text(config, memory_files)
     soft_sandbox, hard_sandbox = _build_sandboxes(config, permission_state)
     backend, skills = _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox)
     main_tools = _build_main_tools(config, mcp_tools, permission_state, profile_spec)
@@ -943,7 +1014,7 @@ def build_agent(
         skills,
         jump_in_registry,
     )
-    system_prompt = _build_system_prompt(config, profile_spec)
+    system_prompt = _build_system_prompt(config, profile_spec, memory_index_text)
     compiled = create_deep_agent(
         model=model,
         backend=backend,
@@ -960,7 +1031,7 @@ def build_agent(
         system_prompt=system_prompt,
         tools=main_tools,
         middleware=middleware,  # type: ignore[list-item]
-        memory=memory_files,
+        memory=memory_arg,
         interrupt_on=interrupt_on,  # HITL 审批（javis.json permissions）
         checkpointer=checkpointer,
         store=store,

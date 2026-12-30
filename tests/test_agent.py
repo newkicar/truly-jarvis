@@ -230,12 +230,13 @@ def test_build_agent_registers_skill_sources(tmp_path, monkeypatch):
 
 
 def test_build_agent_loads_memory_md_files(tmp_path, monkeypatch):
-    """memory/ 下的记忆 md（除 README）应作为 memory= 注入 create_deep_agent。"""
+    """memory/ 下的记忆 md（除 README）应作为 memory= 注入 create_deep_agent
+    （full 逃生门模式；index 缺省模式见 tests/test_context_memory_index.py）。"""
     import src.agent as agent_mod
     from src.agent import create_deep_agent
 
     monkeypatch.setenv("JARVIS_HOME", str(tmp_path / "jh"))
-    cfg = make_fake_config(tmp_path)
+    cfg = dataclasses.replace(make_fake_config(tmp_path), memory_inject="full")
     (cfg.memory_dir).mkdir(parents=True, exist_ok=True)
     (cfg.memory_dir / "README.md").write_text("# 说明\n", encoding="utf-8")
     (cfg.memory_dir / "user-profile.md").write_text("# 用户资料\n- 偏好：表格\n", encoding="utf-8")
@@ -497,12 +498,13 @@ def test_build_main_prompt_includes_project_instructions(tmp_path):
 
 
 def test_build_agent_injects_dream_knowledge_when_present(tmp_path, monkeypatch):
-    """memory/dream/knowledge.md 存在时须显式补注入 memory=（顶层 glob 非递归）。"""
+    """memory/dream/knowledge.md 存在时须显式补注入（full 模式 memory= 清单；
+    index 缺省模式见 tests/test_context_memory_index.py）。"""
     import src.agent as agent_mod
     from src.agent import create_deep_agent
 
     monkeypatch.setenv("JARVIS_HOME", str(tmp_path / "jh"))
-    cfg = make_fake_config(tmp_path)
+    cfg = dataclasses.replace(make_fake_config(tmp_path), memory_inject="full")
     dream_dir = cfg.memory_dir / "dream"
     dream_dir.mkdir(parents=True, exist_ok=True)
     (dream_dir / "knowledge.md").write_text("# 梦境知识库\n- 条目A\n", encoding="utf-8")
@@ -524,7 +526,7 @@ def test_build_agent_no_dream_injection_when_absent(tmp_path, monkeypatch):
     from src.agent import create_deep_agent
 
     monkeypatch.setenv("JARVIS_HOME", str(tmp_path / "jh"))
-    cfg = make_fake_config(tmp_path)
+    cfg = dataclasses.replace(make_fake_config(tmp_path), memory_inject="full")
     cfg.memory_dir.mkdir(parents=True, exist_ok=True)
     (cfg.memory_dir / "user-profile.md").write_text("# 用户资料\n", encoding="utf-8")
 
