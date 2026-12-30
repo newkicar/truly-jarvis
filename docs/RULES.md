@@ -5,6 +5,7 @@
 | `py-ruff-project-config` | 项目本地检查器运行固定版本 Ruff，并加载项目 Ruff 配置。 | `python .engineering-kit/python-style`。 |
 | `py-import-order` | 检查器强制启用 Ruff `I`，约束导入分组与排序。 | 在 Python 文件中打乱 import 顺序，运行检查器应失败。 |
 | `py-function-complexity` | 检查器强制启用 Ruff `C90`，函数圈复杂度上限为 10。 | 构造复杂度超过 10 的函数，运行检查器应报告 `C901`。 |
+| `shell-redirect-msys` | bash（git-bash/MSYS）环境的 stderr 重定向一律用 `2>/dev/null`；`2>nul` 仅 cmd.exe 语义，在 bash 下会创建名为 nul 的文件。执行者 = 各 Agent 自查 + PR 附加核查的 `git status --short` 无 `?? nul` 项 | 在 bash 下运行含 `2>nul` 的命令后 `git status --short` 应出现 `?? nul`（证明该写法有害），改用 `2>/dev/null` 后不出现 |
 
 项目 Ruff 配置仍控制其他规则；`select` 和 `ignore` 不会关闭上述 kit 门槛。确需例外时，在具体导入或函数上使用 `# noqa: I001` 或 `# noqa: C901`，说明原因并在 [决策日志](DECISION_LOG.tsv) 记录。
 
