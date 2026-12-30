@@ -812,6 +812,60 @@ def _stagnation_ok_handler():
     return handler
 
 
+@pytest.fixture
+def guard_notifies():
+    """#347 守卫降噪：捕获达阈值的用户侧通知 (message, thread_id)。
+
+    登记捕获函数、teardown 注销——未登记时守卫只打日志（现状通道）。
+    """
+    captured: list[tuple[str, str]] = []
+
+    def fn(message: str, thread_id: str) -> None:
+        captured.append((message, thread_id))
+
+    resilience.register_guard_notifier(fn)
+    try:
+        yield captured
+    finally:
+        resilience.unregister_guard_notifier(fn)
+
+
+def test_guard_notifier_registry_idempotent(guard_notifies):
+    """同一函数重复登记只保留一份（通知恰好一次，不重复轰炸用户）。"""
+    before = len(resilience._guard_notifiers)
+    resilience.register_guard_notifier(resilience._guard_notifiers[-1])
+    assert len(resilience._guard_notifiers) == before
+
+
+def test_guard_notify_swallows_notifier_exceptions():
+    """通知器故障吞没：一个 raise 不影响其余通知器，也不影响工具链。"""
+    seen: list[str] = []
+
+    def bad(message, thread_id):
+        raise RuntimeError("toast exploded")
+
+    def good(message, thread_id):
+        seen.append(message)
+
+    resilience.register_guard_notifier(bad)
+    resilience.register_guard_notifier(good)
+    try:
+        resilience._notify_guard("msg", "t1")  # 不得 raise
+    finally:
+        resilience.unregister_guard_notifier(bad)
+        resilience.unregister_guard_notifier(good)
+    assert seen == ["msg"]
+
+
+def test_guard_notify_always_logs(caplog):
+    """未登记通知器（CLI/headless）也恒打日志——issue #347 的最低通道。"""
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        resilience._notify_guard("[守卫] x 已近似连发 4 次", "t-log")
+    assert any("[guard]" in r.getMessage() and "t-log" in r.getMessage() for r in caplog.records)
+
+
 def _stagnation_requests(thread_id=None):
     def make(name, args, req_id="c1"):
         req = type("Req", (), {"tool_call": {"id": req_id, "name": name, "args": args}})()
@@ -860,8 +914,8 @@ def test_token_similarity_empty_arg_dicts_similar():
     ) == 1.0
 
 
-def test_stagnation_guard_ignores_legitimate_polling():
-    # 合法轮询：各次调用 id 显著不同（Jaccard ≈ 3/7 < 0.5）→ streak 立即清零、零引导、
+def test_stagnation_guard_ignores_legitimate_polling(guard_notifies):
+    # 合法轮询：各次调用 id 显著不同（Jaccard ≈ 3/7 < 0.5）→ streak 立即清零、零通知、
     # 工具永远执行；旧 3 位短数字 id 用例（Jaccard 恰 0.5）按新 0.5 阈值属「近似」，
     # 边界语义见 test_stagnation_guard_boundary_half_similarity_counts_near。
     mw = resilience.StagnationGuardMiddleware()
@@ -878,13 +932,13 @@ def test_stagnation_guard_ignores_legitimate_polling():
             make("quick_search", {"job": "ci-status", "id": i}), handler
         )
         assert out.content == "ok"
-        assert "[系统提示]" not in out.content
     assert len(calls) == 5
+    assert guard_notifies == []
 
 
-def test_stagnation_guard_boundary_half_similarity_counts_near():
+def test_stagnation_guard_boundary_half_similarity_counts_near(guard_notifies):
     # Jaccard 恰 0.5（共享 job 词 + 单数字 id）：阈值判定 >= 0.5 视为「近似」，
-    # streak 逐次累积（0,1,2,3,4），第 5 次（n=4）追加软引导——
+    # streak 逐次累积（0,1,2,3,4），第 5 次（n=4）触发用户侧通知——
     # 固化 0.7→0.5 阈值切换的边界语义（0.5 恰为近似，不是实质变化）。
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
@@ -898,15 +952,16 @@ def test_stagnation_guard_boundary_half_similarity_counts_near():
         )
         for i in ("123", "456", "789", "101112", "202030")
     ]
-    for r in results[:4]:
-        assert "[系统提示]" not in r.content
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
+    for r in results:
+        assert r.content == "ok"  # #347: 结果永不追加文本（模型侧零感知）
+    assert len(guard_notifies) == 1
+    msg, tid = guard_notifies[0]
+    assert "quick_search" in msg and "4 次" in msg
+    assert tid == "default"
 
 
-def test_stagnation_guard_soft_guidance_at_fourth_near_dup():
-    """近似参数第 5 次起软引导（n=4）；前 4 次零引导；永不拦截。"""
+def test_stagnation_guard_user_notify_at_fourth_near_dup(guard_notifies):
+    """近似参数第 5 次起用户侧通知（n=4）；前 4 次零通知；结果零追加；永不拦截。"""
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     seq = [_BASE, _BASE + " 2026", _BASE + " 2026年", _BASE + " 2026年10月", _BASE + " 2026年10月25日"]
@@ -920,15 +975,14 @@ def test_stagnation_guard_soft_guidance_at_fourth_near_dup():
         mw.wrap_tool_call(make("quick_search", {"query": q}), handler) for q in seq
     ]
     assert len(executed) == 5
-    for r in results[:4]:
-        assert "[系统提示]" not in r.content
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
+    for r in results:
+        assert r.content == "result"  # #347: 软引导退出工具结果
+    assert len(guard_notifies) == 1
+    assert "4 次" in guard_notifies[0][0]
 
 
-def test_stagnation_guard_never_blocks_all_calls_execute():
-    """7 连近似：全部真实执行（永不拦截）；第 5 次 n=4、第 7 次 n=6 软引导。"""
+def test_stagnation_guard_never_blocks_all_calls_execute(guard_notifies):
+    """7 连近似：全部真实执行（永不拦截）；第 5 次 n=4、第 7 次 n=6 各发一次用户通知。"""
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     seq = [
@@ -952,15 +1006,15 @@ def test_stagnation_guard_never_blocks_all_calls_execute():
     assert len(executed) == 7, "所有调用都真实执行（永不拦截）"
     for r in results:
         assert r.status != "error"
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
-    assert results[6].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=6, tool="quick_search")
-    )
+        assert r.content == "result"
+    # streak>=4 的每次调用都通知（与旧「每次追加软引导」同频，仅换通道）
+    assert len(guard_notifies) == 3
+    assert "4 次" in guard_notifies[0][0]
+    assert "5 次" in guard_notifies[1][0]
+    assert "6 次" in guard_notifies[2][0]
 
 
-def test_stagnation_guard_reset_on_distinct_args():
+def test_stagnation_guard_reset_on_distinct_args(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     handler = _stagnation_ok_handler()
@@ -969,21 +1023,23 @@ def test_stagnation_guard_reset_on_distinct_args():
             make("quick_search", {"query": [_BASE, _BASE + " 2026", _BASE + " 2026年", _BASE + " 2026年10月"][i]}),
             handler,
         )
-        assert "[系统提示]" not in r.content
+        assert r.content == "result"
+    assert guard_notifies == []
     out5 = mw.wrap_tool_call(
         make("quick_search", {"query": _BASE + " 2026年10月25日"}), handler
     )
-    assert out5.content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
+    assert out5.content == "result"
+    assert len(guard_notifies) == 1
     for i in range(3):
         r = mw.wrap_tool_call(
             make("quick_search", {"query": f"东京 地铁 路线 车站{i}"}), handler
         )
-        assert "[系统提示]" not in r.content
+        assert r.content == "result"
+    # 实质不同参数清零 streak 后，不再产生新通知
+    assert len(guard_notifies) == 1
 
 
-def test_stagnation_guard_tools_independent():
+def test_stagnation_guard_tools_independent(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     handler = _stagnation_ok_handler()
@@ -1001,13 +1057,15 @@ def test_stagnation_guard_tools_independent():
     for i in range(5):
         resA.append(mw.wrap_tool_call(make("quick_search", {"query": seqA[i]}), handler))
         resB.append(mw.wrap_tool_call(make("deep_search", {"query": seqB[i]}), handler))
-    for r in resA[:4] + resB[:4]:
-        assert "[系统提示]" not in r.content
-    assert "[系统提示]" in resA[4].content
-    assert "[系统提示]" in resB[4].content
+    for r in resA + resB:
+        assert r.content == "result"
+    # 两工具各自第 5 次触发 → 各一条通知，消息带各自工具名
+    assert len(guard_notifies) == 2
+    tools = {m.split(" ")[1] for m, _ in guard_notifies}
+    assert tools == {"quick_search", "deep_search"}
 
 
-def test_stagnation_guard_thread_isolation():
+def test_stagnation_guard_thread_isolation(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make_a = _stagnation_requests(thread_id="a")
     make_b = _stagnation_requests(thread_id="b")
@@ -1017,14 +1075,15 @@ def test_stagnation_guard_thread_isolation():
     for i in range(5):
         res_a.append(mw.wrap_tool_call(make_a("quick_search", {"query": seq[i]}), handler))
         res_b.append(mw.wrap_tool_call(make_b("quick_search", {"query": seq[i]}), handler))
-    for r in res_a[:4] + res_b[:4]:
-        assert "[系统提示]" not in r.content
-    assert "[系统提示]" in res_a[4].content
-    assert "[系统提示]" in res_b[4].content
-    assert res_a[4].status != "error" and res_b[4].status != "error"
+    for r in res_a + res_b:
+        assert r.content == "result"
+        assert r.status != "error"
+    assert len(guard_notifies) == 2
+    tids = {tid for _, tid in guard_notifies}
+    assert tids == {"a", "b"}
 
 
-def test_stagnation_guard_async_path():
+def test_stagnation_guard_async_path(guard_notifies):
     import asyncio
 
     mw = resilience.StagnationGuardMiddleware()
@@ -1052,13 +1111,14 @@ def test_stagnation_guard_async_path():
 
     results = asyncio.run(run())
     assert len(executed) == 7
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
-    assert results[6].status != "error"
+    for r in results:
+        assert r.content == "result"  # 异步路径同样零追加
+        assert r.status != "error"
+    assert len(guard_notifies) == 3  # streak 4/5/6 各一次
+    assert "4 次" in guard_notifies[0][0]
 
 
-def test_stagnation_guard_changchun_report_regression():
+def test_stagnation_guard_changchun_report_regression(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     executed = 0
@@ -1085,18 +1145,20 @@ def test_stagnation_guard_changchun_report_regression():
         for qq in seq
     ]
     assert executed == 9
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
     for r in results:
+        assert r.content == "result"  # #347: 上下文只留真实信息
         assert r.status != "error"
+    # streak 4..8 各通知一次（与旧行为同频，仅通道从结果文本换成用户侧）
+    assert len(guard_notifies) == 5
+    assert "4 次" in guard_notifies[0][0]
+    assert "8 次" in guard_notifies[-1][0]
 
 
 # ---------------------------------------------------------------- 无进展守卫（NoProgressGuard，执行韧性四期）
 
 
-def test_no_progress_guard_soft_guidance_on_tenth_no_output():
-    """连续 10 次空输出（<no output>）→ 第 10 次结果尾部追加 harness 提醒；1-9 次原样；永不拦截。"""
+def test_no_progress_guard_user_notify_on_tenth_no_output(guard_notifies):
+    """连续 10 次空输出（<no output>）→ 第 10 次触发用户侧通知；1-9 次零通知；结果零追加；永不拦截。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     executed = []
@@ -1110,15 +1172,16 @@ def test_no_progress_guard_soft_guidance_on_tenth_no_output():
         for _ in range(10)
     ]
     assert len(executed) == 10, "全部真实执行（永不拦截）"
-    for r in results[:9]:
-        assert "无进展提醒" not in r.content
-    assert results[9].content.endswith(
-        resilience.NO_PROGRESS_SOFT_GUIDANCE.format(n=10, tool="execute")
-    )
+    for r in results:
+        assert r.content == "<no output>"  # #347: 提醒退出工具结果
+    assert len(guard_notifies) == 1
+    msg, tid = guard_notifies[0]
+    assert "execute" in msg and "10 次" in msg
+    assert tid == "default"
 
 
-def test_no_progress_guard_soft_guidance_on_repeated_identical_results():
-    """相同非空结果：首调不算无进展，第 11 次调用提醒（n=10）；永不拦截。"""
+def test_no_progress_guard_user_notify_on_repeated_identical_results(guard_notifies):
+    """相同非空结果：首调不算无进展，第 11 次调用通知（n=10）；永不拦截。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     executed = []
@@ -1132,15 +1195,14 @@ def test_no_progress_guard_soft_guidance_on_repeated_identical_results():
         for i in range(11)
     ]
     assert len(executed) == 11
-    for r in results[:10]:
-        assert "无进展提醒" not in r.content
-    assert results[10].content.endswith(
-        resilience.NO_PROGRESS_SOFT_GUIDANCE.format(n=10, tool="quick_search")
-    )
+    for r in results:
+        assert r.content == "result"
+    assert len(guard_notifies) == 1
+    assert "10 次" in guard_notifies[0][0]
 
 
-def test_no_progress_guard_progress_resets_streak():
-    """空→空→全新非空结果（清零）→空：第二次空 streak=1，全程无提醒。"""
+def test_no_progress_guard_progress_resets_streak(guard_notifies):
+    """空→空→全新非空结果（清零）→空：第二次空 streak=1，全程无通知。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     contents = iter(["<no output>", "<no output>", "fresh data", "<no output>"])
@@ -1157,11 +1219,12 @@ def test_no_progress_guard_progress_resets_streak():
     ]
     assert executed == 4
     for r in results:
-        assert "无进展提醒" not in r.content
+        assert r.content in ("<no output>", "fresh data")
+    assert guard_notifies == []
 
 
-def test_no_progress_guard_thread_isolation():
-    """streak 按 thread 隔离：A 第 10 次出提醒且全程真实执行，B 同工具首调无提醒。"""
+def test_no_progress_guard_thread_isolation(guard_notifies):
+    """streak 按 thread 隔离：A 第 10 次出通知且全程真实执行，B 同工具首调无通知。"""
     mw = resilience.NoProgressGuardMiddleware()
     make_a = _stagnation_requests(thread_id="a")
     make_b = _stagnation_requests(thread_id="b")
@@ -1173,18 +1236,18 @@ def test_no_progress_guard_thread_isolation():
         mw.wrap_tool_call(make_a("execute", {"command": "x"}), handler)
         for _ in range(10)
     ]
-    assert res_a[9].content.endswith(
-        resilience.NO_PROGRESS_SOFT_GUIDANCE.format(n=10, tool="execute")
-    )
     for r in res_a:
+        assert r.content == "<no output>"
         assert r.status != "error"
+    assert len(guard_notifies) == 1
+    assert guard_notifies[0][1] == "a"
     r_b = mw.wrap_tool_call(make_b("execute", {"command": "x"}), handler)
     assert r_b.status != "error"
-    assert "无进展提醒" not in r_b.content
+    assert len(guard_notifies) == 1  # B 首调不触发
 
 
-def test_no_progress_guard_tool_isolation():
-    """streak 按工具名隔离：execute 攒满 4，read_file 首调不受影响。"""
+def test_no_progress_guard_tool_isolation(guard_notifies):
+    """streak 按工具名隔离：execute 攒到阈值前，read_file 首调不受影响。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     executed = []
@@ -1201,7 +1264,8 @@ def test_no_progress_guard_tool_isolation():
     r = mw.wrap_tool_call(make("read_file", {"file_path": "f.md"}), handler)
     assert "read_file" in executed
     assert r.status != "error"
-    assert "无进展提醒" not in r.content
+    assert r.content == "file data"
+    assert guard_notifies == []
 
 
 # ---------------------------------------------------------------------------

@@ -497,19 +497,52 @@ class DoomLoopMiddleware(AgentMiddleware):
         self._state.clear()
 
 
+# ---------------------------------------------------------------------------
+# 守卫用户侧通知（#347 守卫降噪：计数归 harness、纠偏归人、上下文只留真实信息）
+# ---------------------------------------------------------------------------
+
+_guard_notifiers: list[Callable[[str, str], None]] = []
+# 登记制用户侧通知器 (message, thread_id)：TUI 在 on_mount 登记 toast 通道
+# （call_from_thread → app.notify），on_unmount 注销；未登记 = 只打日志
+# （CLI/headless 现状——issue #347 允许「找不到现成通道就先只打日志」）。
+# 模型侧零感知：Stagnation/NoProgress 达阈值不再往工具结果追加任何文本。
+
+
+def register_guard_notifier(fn: Callable[[str, str], None]) -> None:
+    """登记守卫用户侧通知器（幂等：同一函数重复登记只保留一份）。"""
+    if fn not in _guard_notifiers:
+        _guard_notifiers.append(fn)
+
+
+def unregister_guard_notifier(fn: Callable[[str, str], None]) -> None:
+    """注销守卫用户侧通知器（未登记 = no-op）。"""
+    try:
+        _guard_notifiers.remove(fn)
+    except ValueError:
+        pass
+
+
+def _notify_guard(message: str, thread_id: str) -> None:
+    """守卫达阈值的用户侧提示（#347）：日志恒打 + 已登记通知器 best-effort。
+
+    通知器异常吞没（通知故障不得影响工具链）；thread_id 供前端按会话过滤/标注。
+    """
+    logging.info("[guard] %s（thread=%s）", message, thread_id)
+    for fn in list(_guard_notifiers):
+        try:
+            fn(message, thread_id)
+        except Exception:  # 通知器故障不得影响工具链
+            logging.warning("guard notifier 异常（吞没）", exc_info=True)
+
+
 STAGNATION_WINDOW = 6
 STAGNATION_SOFT = 4
-# 软引导阈值：同一工具近似参数调用连续累积 N 次，第 N 次起在结果尾部追加「换方法类别」提醒；
-# 不拦截（对标 codex：不限制合法调用频率），只提示模型正在原地打转。
+# 软引导阈值：同一工具近似参数调用连续累积 N 次，第 N 次起在 TUI 侧提示用户
+# （#347：提醒退出工具结果，模型侧零感知）；不拦截（对标 codex：不限制合法
+# 调用频率），只提示正在原地打转。
 STAGNATION_JACCARD = 0.5
 # 参数近似判定阈值（token 集 Jaccard）：>= 视为「近似参数」（累加），< 视为实质不同（立即清零）。
 
-STAGNATION_SOFT_GUIDANCE = (
-    "\n\n[系统提示] {tool} 已连续 {n} 次以高度相似的参数被调用——"
-    "只是微调参数、未获得新信息。请停止逐词追加，改为：① 用已获取的信息直接作答；"
-    "② 换方法类别（换工具 / 换数据源 / 换入口——微调参数不算换方案）；"
-    "③ 仍卡住则停下向用户报告「已尝试什么、缺什么、卡点」。"
-)
 
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -588,15 +621,16 @@ def _request_scope(request) -> tuple[str, str]:
 
 
 class StagnationGuardMiddleware(AgentMiddleware):
-    """停滞防御（doom-loop 的泛化）：同一工具以高度相似参数成功 N 次连发 -> 软引导；不拦截。
+    """停滞防御（doom-loop 的泛化）：同一工具以高度相似参数成功 N 次连发 -> 用户侧提示；不拦截。
 
     补 DoomLoopMiddleware 的盲区：DoomLoop 只抓「失败连击」；
     「调用全成功 + 参数每次加一个词」（逐词堆砌式搜索）才是烧穿步数预算的常见
     现实病灶——检测器必须认「成功但不前进」。检测器保持愚蠢：参数 token 集
     （只取值；点号 id 作为一个 token；JSON 键不参与；ASCII 字母数字 + CJK 双字）
     做 Jaccard，滑窗 STAGNATION_WINDOW、阈值 STAGNATION_JACCARD；
-    不拦截，只软引导（对标 codex：不限制合法调用频率）——
-    第 STAGNATION_SOFT（4）次起在结果尾部追加「换方法类别」提示，工具永远执行。
+    不拦截（对标 codex：不限制合法调用频率）——工具永远执行。
+    #347 守卫降噪：第 STAGNATION_SOFT（4）次起不再往工具结果追加软引导文本
+    （模型侧零感知），改为经 _notify_guard 在用户侧提示（TUI toast / 日志）。
     作用域 = thread_id，各会话独立计数；不同工具独立计数；
     参数显著不同（相似度 < 阈值）立即清零 streak，合法批量工作 / fan-out 不误伤。
     实例有状态，不共享（每个 agent 各自构造）。
@@ -648,9 +682,12 @@ class StagnationGuardMiddleware(AgentMiddleware):
     def _post(self, request, tool, scope, tokens, streak, result):
         self._record(scope, tool, tokens)
         if streak >= self.soft:
-            content = getattr(result, "content", "")
-            if isinstance(content, str):
-                result.content = f"{content}{STAGNATION_SOFT_GUIDANCE.format(n=streak, tool=tool)}"
+            #347: 软引导退出工具结果——模型侧零感知，达阈值只提示用户。
+            _notify_guard(
+                f"[守卫] {tool} 已近似连发 {streak} 次；"
+                "可提示模型换方法类别或直接用已有信息作答",
+                scope,
+            )
         return result
 
     def wrap_tool_call(self, request, handler):
@@ -671,17 +708,10 @@ class StagnationGuardMiddleware(AgentMiddleware):
 # ---------------------------------------------------------------------------
 
 NO_PROGRESS_SOFT = 10
-# 软引导阈值：同一工具结果连续 N 次未带来新信息，第 N 次起在结果尾部追加「换方法类别」提醒；
-# 不拦截（对标 codex：不限制合法调用频率）——连到 10 次只提醒，工具永远执行。
+# 软引导阈值：同一工具结果连续 N 次未带来新信息，第 N 次起在 TUI 侧提示用户
+# （#347：提醒退出工具结果，模型侧零感知）；不拦截（对标 codex：不限制合法
+# 调用频率）——连到 10 次只提醒，工具永远执行。
 NO_PROGRESS_NO_OUTPUT = "<no output>"
-
-NO_PROGRESS_SOFT_GUIDANCE = (
-    "\n\n[harness 无进展提醒] {tool} 的结果已连续 {n} 次未带来新信息"
-    "（空白或与前次结果相同——含 shell 静默截断 / 多行命令被截导致空输出的情形）。"
-    "注意：微调参数不是换方案。请换方法类别"
-    "（换工具 / 换数据源 / 脚本落盘再执行 / 直接用已有信息作答）；"
-    "仍不行则向用户报告「已尝试清单 + 缺什么 + 卡点」。"
-)
 
 
 def result_fingerprint(content: object) -> str:
@@ -710,14 +740,15 @@ def is_no_progress(prev_fp: str | None, fp: str, content: object) -> bool:
     return False
 
 class NoProgressGuardMiddleware(AgentMiddleware):
-    """无进展守卫（结果级，执行韧性四期）：连续 10 次结果无新信息 -> 软引导；不拦截。
+    """无进展守卫（结果级，执行韧性四期）：连续 10 次结果无新信息 -> 用户侧提示；不拦截。
 
     补 DoomLoop / Stagnation 的盲区：二者看「参数」（精确重复 / 近似重复），
     不看「结果」——同一类命令靠微调参数连续成功、或 cmd 多行截断的
     空输出（exit 0 + <no output>，甚至不算失败）都能穿过参数级检测器。
     检测器保持愚蠢：结果内容指纹 + 空输出标记；
-    不拦截，只软引导（对标 codex：不限制合法调用频率）——
-    第 NO_PROGRESS_SOFT（10）次起在结果尾部追加「换方法类别」提示，工具永远执行。
+    不拦截（对标 codex：不限制合法调用频率）——工具永远执行。
+    #347 守卫降噪：第 NO_PROGRESS_SOFT（10）次起不再往工具结果追加提醒文本
+    （模型侧零感知），改为经 _notify_guard 在用户侧提示（TUI toast / 日志）。
     作用域 = thread_id × 工具名（各会话 / 各工具独立计数）；有进展立即清零 streak，
     合法批量工作（每次结果不同的 grep / 翻页类调用）不误伤。
     实例有状态，不共享（每个 agent 各自构造）；见 AGENTS.md 执行韧性四期。
@@ -737,15 +768,18 @@ class NoProgressGuardMiddleware(AgentMiddleware):
         content = getattr(result, "content", "")
         fp = result_fingerprint(content)
         prev = self._last_fp.get(scope, {}).get(tool)
-        # 永远存「加软引导前的原始内容」指纹，不污染后续比对。
+        # 永远存「原始内容」指纹（#347 起结果不再被追加文本，天然不污染比对）。
         self._last_fp.setdefault(scope, {})[tool] = fp
         streaks = self._streaks.setdefault(scope, {})
         if is_no_progress(prev, fp, content):
             streak = streaks.get(tool, 0) + 1
             streaks[tool] = streak
-            if streak >= self.soft and isinstance(content, str):
-                result.content = content + NO_PROGRESS_SOFT_GUIDANCE.format(
-                    n=streak, tool=tool
+            if streak >= self.soft:
+                #347: 提醒退出工具结果——模型侧零感知，达阈值只提示用户。
+                _notify_guard(
+                    f"[守卫] {tool} 的结果已连续 {streak} 次未带来新信息；"
+                    "可提示模型换方法类别或直接用已有信息作答",
+                    scope,
                 )
         else:
             streaks[tool] = 0

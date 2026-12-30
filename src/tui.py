@@ -32,7 +32,15 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
-from src import commands, goals, ime_shim, shell_backend, slash_policy, tui_format
+from src import (
+    commands,
+    goals,
+    ime_shim,
+    resilience,
+    shell_backend,
+    slash_policy,
+    tui_format,
+)
 from src.clipboard_image import (
     build_multimodal_content,
     image_fallback_text,
@@ -2040,6 +2048,20 @@ class JarvisApp(App):
         self.query_one("#input", JarvisTextArea).focus()
         if self._startup_prompt:
             self.call_after_refresh(self._submit_startup_prompt)
+        #347 守卫降噪：登记用户侧通知器（Stagnation/NoProgress 达阈值 → toast）
+        resilience.register_guard_notifier(self._guard_notify)
+
+    def on_unmount(self, event: events.Unmount) -> None:
+        #347: 注销守卫通知器（防跨 app 实例泄漏；App 收尾路径同样触发）
+        resilience.unregister_guard_notifier(self._guard_notify)
+
+    def _guard_notify(self, message: str, thread_id: str) -> None:
+        """守卫用户侧提示（#347）：worker 线程直调（Textual notify 线程安全）。
+
+        markup=False——消息含 [守卫] 方括号前缀，Rich markup 解析会炸/吞字。
+        thread_id 暂不参与过滤（toast 全局可见即可；会话过滤留后续）。
+        """
+        self.notify(message, timeout=6, markup=False)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         # tui-ux16: 点击「有新消息」hint → 跳到日志底部
