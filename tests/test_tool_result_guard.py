@@ -66,10 +66,13 @@ def _handler(called: list, content: object = "ok"):
     return _h
 
 
-def _guard(dir: str, limit_kb: int = 256, block_mb: int = 10) -> ToolResultGuardMiddleware:
+def _guard(
+    dir: str, limit_kb: int = 256, block_mb: int = 10, dump_dir: str | None = None
+) -> ToolResultGuardMiddleware:
     return ToolResultGuardMiddleware(
         limit_kb=limit_kb, block_mb=block_mb,
         path_roots=[dir], virtual_roots={"/workspace/": dir},
+        dump_dir=dump_dir,
     )
 
 
@@ -211,7 +214,7 @@ def test_l2_truncates_large_str():
         assert out is not result
         assert out.status != "error"
         content = out.content
-        assert content.startswith(s[:8192]) and content.endswith(s[-4096:])
+        assert content.startswith(s[:4096]) and content.endswith(s[-8192:])
         assert f"原始结果 {300 * 1024} 字节" in content
         assert "> 限额 256KB" in content
     finally:
@@ -256,6 +259,62 @@ def test_l2_exact_limit_not_truncated():
         result = ToolMessage(content=s, name="execute", tool_call_id="t1")
         out = guard.wrap_tool_call(_req("irrelevant"), lambda r: result)
         assert out is result  # `>` 判：恰好 256KB 不截断
+    finally:
+        c.teardown()
+
+
+def test_l2_default_64kb_truncates_100kb_but_explicit_256_does_not():
+    """#348 AC：100KB 结果在缺省 64KB 下截断；显式配 256 的旧配置不受影响。"""
+    c = _Case()
+    try:
+        s = "k" * (100 * 1024)
+        default_guard = _guard(c.dir, limit_kb=64)  # 缺省档（config 缺省已测 = 64）
+        result = ToolMessage(content=s, name="execute", tool_call_id="t1")
+        out = default_guard.wrap_tool_call(_req("irrelevant"), lambda r: result)
+        assert out is not result  # 64KB 缺省：100KB 截断
+        assert "限额 64KB" in out.content
+        explicit_guard = _guard(c.dir, limit_kb=256)  # 显式旧配置档
+        out2 = explicit_guard.wrap_tool_call(_req("irrelevant"), lambda r: result)
+        assert out2 is result  # 显式 256：100KB 不截断（旧配置不受影响）
+    finally:
+        c.teardown()
+
+
+def test_l2_dump_writes_full_content_and_marker_has_path():
+    """#348：截断前全文落盘（工具名命名），标记行含路径；头尾仍在结果里。"""
+    c = _Case()
+    try:
+        dump_dir = os.path.join(c.dir, "tool-output")
+        s = "HEAD-MARK." + "m" * (300 * 1024) + ".TAIL-MARK"
+        guard = _guard(c.dir, dump_dir=dump_dir)
+        result = ToolMessage(content=s, name="execute", tool_call_id="t1")
+        out = guard.wrap_tool_call(_req("irrelevant"), lambda r: result)
+        assert out is not result
+        logs = list(Path(dump_dir).glob("*.log"))
+        assert len(logs) == 1
+        assert logs[0].name.endswith("-execute.log")  # <时间戳>-<工具名>.log
+        assert logs[0].read_text(encoding="utf-8") == s  # 全文完整
+        assert str(logs[0]) in out.content  # 标记行含落盘路径
+        assert out.content.startswith("HEAD-MARK.")  # 头保留
+        assert out.content.endswith(".TAIL-MARK")  # 尾保留
+    finally:
+        c.teardown()
+
+
+def test_l2_dump_failure_degrades_gracefully():
+    """落盘目录不可写 → 标记行降级，截断照常，不炸工具主流程。"""
+    c = _Case()
+    try:
+        blocker = os.path.join(c.dir, "blocker")
+        with open(blocker, "w", encoding="utf-8") as f:
+            f.write("x")
+        guard = _guard(c.dir, dump_dir=blocker)  # 目录位置是文件 → mkdir 失败
+        s = "y" * (300 * 1024)
+        result = ToolMessage(content=s, name="execute", tool_call_id="t1")
+        out = guard.wrap_tool_call(_req("irrelevant"), lambda r: result)
+        assert out is not result
+        assert "落盘失败" in out.content
+        assert out.content.startswith("y" * 100)  # 头尾仍可用
     finally:
         c.teardown()
 
@@ -474,7 +533,7 @@ def test_config_defaults_when_absent(monkeypatch: pytest.MonkeyPatch):
         home_dir = os.path.join(c.dir, "jarvis_home")
         os.makedirs(home_dir)
         cfg = _config_env(case_dir, monkeypatch, {"max_steps": 100}, home_dir)
-        assert cfg.execution_tool_result_limit_kb == 256
+        assert cfg.execution_tool_result_limit_kb == 64  # #348：缺省 256→64
         assert cfg.execution_read_file_block_above_mb == 10
         assert cfg.execution_checkpoint_warn_gb == 1
     finally:
@@ -519,7 +578,7 @@ def test_config_non_integer_fallback(monkeypatch: pytest.MonkeyPatch):
             "read_file_block_above_mb": "x",
             "checkpoint_warn_gb": None,
         }, home_dir)
-        assert cfg.execution_tool_result_limit_kb == 256
+        assert cfg.execution_tool_result_limit_kb == 64  # #348：缺省 256→64
         assert cfg.execution_read_file_block_above_mb == 10
         assert cfg.execution_checkpoint_warn_gb == 1
     finally:

@@ -20,6 +20,8 @@ from collections.abc import Callable
 from langchain.agents.middleware.types import AgentMiddleware
 from langgraph.errors import GraphInterrupt
 
+from src.tool_output import dump_tool_output
+
 RETRY_INITIAL_DELAY = 2.0
 RETRY_BACKOFF_FACTOR = 2.0
 RETRY_JITTER = 0.25
@@ -1003,17 +1005,19 @@ class NoProgressGuardMiddleware(AgentMiddleware):
 # checkpoint 库膨胀 252GB。两级防御：
 #   L1 预拦截：read_file 目标 > block_mb 的二进制文件不执行，返回错误数据 +
 #      换方案引导（execute 抽大纲落盘小 .md 再读）；文本文件与不可解析路径放行。
-#   L2 截断：任何工具结果 payload > limit_kb 时，替换为 头 8KB + 标记（含原始
-#      字节数）+ 尾 4KB 的字符串内容（字节安全切分），正常结果零改动零开销。
+#   L2 截断：任何工具结果 payload > limit_kb 时，全文先落盘
+#      .jarvis/tool-output/（#348，与 execute 超限同目录同命名），结果替换为
+#      头 4KB + 标记（含原始字节数 + 落盘路径）+ 尾 8KB 的字符串内容（字节安全
+#      切分），正常结果零改动零开销。
 # 无状态 -> 一份实例共享主代理 + 全部子代理（media_guard 同款纪律）。
 # ---------------------------------------------------------------------------
 
-TOOL_RESULT_HEAD_BYTES = 8192
-TOOL_RESULT_TAIL_BYTES = 4096
+TOOL_RESULT_HEAD_BYTES = 4096
+TOOL_RESULT_TAIL_BYTES = 8192
 
 TOOL_RESULT_GUARD_MARKER = (
-    "\n[#144 工具结果护栏：原始结果 {n} 字节 > 限额 {limit_kb}KB，仅保留头 8KB + 尾 4KB；"
-    "完整内容请改用 execute 把输出写进小文件再按需 read_file]\n"
+    "\n[#144 工具结果护栏：原始结果 {n} 字节 > 限额 {limit_kb}KB，仅保留头 4KB + 尾 8KB；"
+    "{dump_note}]\n"
 )
 
 # 已知二进制后缀（L1 判定；已知文本后缀永不阻断；未知后缀首 8KB 嗅探 NUL 字节）
@@ -1086,25 +1090,30 @@ class ToolResultGuardMiddleware(AgentMiddleware):
     L1（wrap_tool_call 预检）：read_file 目标文件 > block_mb MB 且为二进制 ->
     不执行 handler，直接返回 error ToolMessage + 抽大纲引导；文本文件（后缀表）
     与路径不可解析（虚拟前缀映射失败等）放行——L2 兜底。
-    L2（handler 之后）：任何工具结果 payload > limit_kb KB -> 内容替换为
-    头 8KB + 护栏标记（含原始字节数）+ 尾 4KB 的字符串（字节安全切分）；
-    未超限结果按原对象返回（零开销）。
+    L2（handler 之后）：任何工具结果 payload > limit_kb KB -> 全文先落盘
+    dump_dir（#348，.jarvis/tool-output/，与 execute 超限同目录同命名；
+    dump_dir=None 或落盘失败时标记行降级不含路径），内容替换为
+    头 4KB + 护栏标记（含原始字节数 + 落盘路径）+ 尾 8KB 的字符串
+    （字节安全切分）；未超限结果按原对象返回（零开销）。
     阈值可经 jarvis.json execution.tool_result_limit_kb /
     execution.read_file_block_above_mb 覆盖。无状态，实例可共享。
     """
 
     def __init__(
         self,
-        limit_kb: int = 256,
+        limit_kb: int = 64,
         block_mb: int = 10,
         path_roots: tuple[str, ...] = (),
         virtual_roots: dict[str, str] | None = None,
+        dump_dir: str | None = None,
     ):
         super().__init__()
         self.limit_kb = max(1, int(limit_kb))
         self.block_mb = max(1, int(block_mb))
         self.path_roots = [str(r) for r in path_roots]
         self.virtual_roots = dict(virtual_roots or {})
+        # #348：L2 截断前全文落盘目录（None = 不落盘，标记行降级）。
+        self.dump_dir = str(dump_dir) if dump_dir else None
 
     @property
     def name(self) -> str:
@@ -1183,9 +1192,22 @@ class ToolResultGuardMiddleware(AgentMiddleware):
             if isinstance(content, str)
             else json.dumps(content, ensure_ascii=False, default=str)
         )
+        # #348：截断前全文落盘（目录/命名与 execute 超限一致），标记行带路径；
+        # 落盘失败降级为不含路径——绝不因落盘问题中断工具主流程。
+        dump_note = "未配置落盘目录，仅头尾可用"
+        if self.dump_dir is not None:
+            tool_name = str(getattr(result, "name", "") or "tool")
+            dump_path = dump_tool_output(self.dump_dir, tool_name, s)
+            dump_note = (
+                f"完整内容已落盘：{dump_path}——用 read_file 按需读（offset/limit 分页）"
+                if dump_path is not None
+                else "落盘失败（目录不可写），仅头尾可用"
+            )
         truncated = (
             _utf8_head(s, TOOL_RESULT_HEAD_BYTES)
-            + TOOL_RESULT_GUARD_MARKER.format(n=payload, limit_kb=self.limit_kb)
+            + TOOL_RESULT_GUARD_MARKER.format(
+                n=payload, limit_kb=self.limit_kb, dump_note=dump_note
+            )
             + _utf8_tail(s, TOOL_RESULT_TAIL_BYTES)
         )
         return result.model_copy(update={"content": truncated})

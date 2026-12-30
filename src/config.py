@@ -52,7 +52,7 @@ GLOBAL_DEFAULTS: dict = {
         "auto_compact_on_overflow": True,
         "auto_compact_max_attempts": 1,
         "checkpoint_keep": 50,
-        "tool_result_limit_kb": 256,
+        "tool_result_limit_kb": 64,
         "read_file_block_above_mb": 10,
         "checkpoint_warn_gb": 1,
     },
@@ -313,7 +313,8 @@ class Config:
     # #111: /model 模型候选表（jarvis.json models 段；条目 {name, reasoning?}；缺省空 = 现状零变化）
     models: list = field(default_factory=list)
     # #144 P0 护栏套件模块 A：工具结果护栏（jarvis.json execution 段；ToolResultGuardMiddleware L1/L2 阈值）
-    execution_tool_result_limit_kb: int = 256
+    # #348：缺省 256→64（显式配 256 的旧配置不受影响；截断前全文落盘 .jarvis/tool-output/）
+    execution_tool_result_limit_kb: int = 64
     execution_read_file_block_above_mb: int = 10
     # #144 P0 护栏套件模块 D：checkpoint 库高水位报警阈值（GB；finalize_turn 每步只读 stat + /doctor 展示；只报警不 GC）
     execution_checkpoint_warn_gb: int = 1
@@ -633,10 +634,10 @@ def load_config(  # noqa: C901
     checkpoint_keep = max(1, min(checkpoint_keep, 10000))
     # #144 P0 护栏套件模块 A/D：工具结果护栏阈值 + checkpoint 高水位阈值（三键均可 jarvis.json 覆盖）
     try:
-        tool_result_limit_kb = int(execution_cfg.get("tool_result_limit_kb", 256))
+        tool_result_limit_kb = int(execution_cfg.get("tool_result_limit_kb", 64))
     except (TypeError, ValueError):
-        logging.warning("execution.tool_result_limit_kb 非整数，回落默认 256: %r", execution_cfg.get("tool_result_limit_kb"))
-        tool_result_limit_kb = 256
+        logging.warning("execution.tool_result_limit_kb 非整数，回落默认 64: %r", execution_cfg.get("tool_result_limit_kb"))
+        tool_result_limit_kb = 64
     tool_result_limit_kb = max(1, min(tool_result_limit_kb, 10240))
     try:
         read_file_block_above_mb = int(execution_cfg.get("read_file_block_above_mb", 10))

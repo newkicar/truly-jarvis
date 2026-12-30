@@ -546,6 +546,10 @@ def _build_guard_middlewares(config):
     media_guard = None if config.model_image_input == "on" else MediaGuardMiddleware()
     # #144 模块 A：工具结果尺寸护栏（L1 read_file 大二进制预拦截 + L2 全工具结果截断）。
     # 无状态，一份实例共享主代理 + 全部子代理（media_guard 同款纪律）。
+    # #348：L2 截断前全文落盘 .jarvis/tool-output/（与 execute 超限同目录同命名），
+    # 标记行带路径，模型可 read_file 按需读。
+    from src.tool_output import tool_output_dir
+
     _result_guard_vroots = {"/workspace/": str(root), "/memories/": str(config.memory_dir)}
     if config.vault_path is not None:
         _result_guard_vroots["/vault/"] = str(config.vault_path)
@@ -554,6 +558,7 @@ def _build_guard_middlewares(config):
         block_mb=config.execution_read_file_block_above_mb,
         path_roots=[str(root)],
         virtual_roots=_result_guard_vroots,
+        dump_dir=str(tool_output_dir(root)),
     )
     return {
         "deprecated_guard": deprecated_guard,
