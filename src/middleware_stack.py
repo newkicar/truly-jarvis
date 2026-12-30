@@ -26,6 +26,12 @@ config_agents.py），各抄各的子集与位置，已实证多次漂移（Sani
   base 栈内置层则原地替换（compaction 层同名 "SummarizationMiddleware" 即此
   机制，**其在 list 中的位置无关**，终栈位置由原生层决定）；未命中者按 list
   顺序落在核心栈之后。故本 registry 产出的 list 相对序 = 终栈相对序。
+- **冻结面清单（改本注册表——增删槽/调序/改成员——必查同步）**：tests/
+  test_middleware_stack.py（注册表契约）+ test_config_agents.py（config_agent
+  实装形状）+ test_issue181_build_agent.py（主代理实装形状）+
+  test_plugin_security.py（boundary/truncation 地板位置）。#346/#348 教训：
+  扩展共享表未全面检索其全部冻结断言必漏更（docs/agent-mistakes.md 同类
+  两条台账）。
 """
 from __future__ import annotations
 
@@ -34,6 +40,7 @@ from typing import Any, Callable, NamedTuple
 
 from langchain.agents.middleware import TodoListMiddleware
 
+from src.execute_workdir import ExecuteWorkdirMiddleware
 from src.resilience import (
     NoProgressGuardMiddleware,
     StagnationGuardMiddleware,
@@ -87,6 +94,12 @@ _SLOTS: tuple[_Slot, ...] = (
     _Slot(
         "boundary", _ALL, "singleton", ToolErrorBoundaryMiddleware,
         "异常兜底最外层：任何工具/内层中间件的异常都转成错误数据，不炸穿整轮（#181）",
+    ),
+    _Slot(
+        "execute_workdir", _ALL, "singleton", ExecuteWorkdirMiddleware,
+        "execute workdir 参数透传（ContextVar seam，#348）：deepagents ExecuteSchema 无此"
+        "字段，中间件从原始 args 提取、工具执行前 set/后 reset；子代理也有 execute → _ALL；"
+        "无状态单例",
     ),
     _Slot(
         "result_guard", _ALL, "prepared", None,

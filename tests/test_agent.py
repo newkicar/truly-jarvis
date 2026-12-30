@@ -828,3 +828,49 @@ def test_goal_execute_failure_watch_no_goal_or_paused_is_noop(goal_store):
     for _ in range(5):
         watch(sig, True, "tx")
     assert g.goal_status(thread_id="tx").status == g.GOAL_PAUSED
+
+
+# ---------------------------------------------------------------------------
+# #348：四文件工具描述覆写（read_file/edit_file/grep/glob）
+# ---------------------------------------------------------------------------
+
+
+def test_file_tool_description_overrides_effective():
+    """#348 AC：四个文件工具描述覆写生效（工具列表 description 含关键句）。
+
+    走与图构建同款机制（_apply_tool_description_overrides +
+    FilesystemMiddleware 工具面）：覆写 dict 落到真实工具实例。
+    """
+    from deepagents._tools import _apply_tool_description_overrides
+    from deepagents.backends.filesystem import FilesystemBackend
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    from src.agent import TOOL_DESCRIPTION_OVERRIDES
+
+    mw = FilesystemMiddleware(backend=FilesystemBackend(root_dir=".", virtual_mode=True))
+    tools = _apply_tool_description_overrides(mw.tools, TOOL_DESCRIPTION_OVERRIDES)
+    desc = {t.name: t.description for t in tools}
+    # grep：字面量非正则（issue 点名关键句）
+    assert "字面量" in desc["grep"]
+    assert "不是正则" in desc["grep"]
+    # read：分页参数 + 先 grep 定位再读片段
+    assert "offset" in desc["read_file"] and "limit" in desc["read_file"]
+    assert "grep" in desc["read_file"]
+    # edit：唯一匹配 + 失败加上下文重试
+    assert "唯一匹配" in desc["edit_file"]
+    assert "上下文" in desc["edit_file"]
+    # glob：模式示例
+    assert "**/*.py" in desc["glob"]
+    # 每条 ≤3 句（只写模型决策需要的信息，不写教程）
+    for name in ("read_file", "edit_file", "grep", "glob"):
+        assert desc[name].count("。") <= 3, name
+
+
+def test_coding_file_tool_description_overrides_aligned():
+    """coding 模式键集与助手模式对齐（四文件工具在且内容一致）。"""
+    from src.agent import TOOL_DESCRIPTION_OVERRIDES
+    from src.prompts_coding import CODING_TOOL_DESCRIPTION_OVERRIDES
+
+    for name in ("read_file", "edit_file", "grep", "glob"):
+        assert name in CODING_TOOL_DESCRIPTION_OVERRIDES, name
+        assert CODING_TOOL_DESCRIPTION_OVERRIDES[name] == TOOL_DESCRIPTION_OVERRIDES[name]

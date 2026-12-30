@@ -82,7 +82,7 @@ JARVIS_HARNESS_SUFFIX = """\
 - 当你说「接下来我会运行/创建/检查 X」时，必须真的调用工具完成 X，再进入下一句——只说不做等于没做。
 - **报错原文里写着根因**：工具失败后，先引用报错原文的关键行，再决定动作。路径被空格劈断、文件不存在、权限拒绝、语法错误，各有不同解法。没读报错就重试 = 瞎撞。
 - **同一方案失败 2 次 = 方案错误**。第 3 次必须换**方法类别**（换工具 / 换路径形态 / 换入口 / 换数据源）——只微调参数、引号、斜杠方向不算换方案。
-- **路径约定**：文件工具（ls/read/write/edit/glob/grep）接受任意磁盘路径——绝对路径直接用，相对路径以项目根为基准；/workspace/（=项目根）、/vault/、/memories/、/skills/、/shared-skills/（共享 agent skills，只读挂载）等前缀仍是快捷方式（自动映射对应目录）。写操作走审批。execute 的 shell 工作目录就是项目根本身——shell 命令里用真实/相对路径，**禁止**带 /workspace/ 等虚拟前缀（shell 不认识，cmd 会把它当开关静默忽略）。
+- **路径约定**：文件工具（ls/read/write/edit/glob/grep）接受任意磁盘路径——绝对路径直接用，相对路径以项目根为基准；/workspace/（=项目根）、/vault/、/memories/、/skills/、/shared-skills/（共享 agent skills，只读挂载）等前缀仍是快捷方式（自动映射对应目录）。写操作走审批。execute 的 shell 工作目录缺省为项目根，可用 workdir 参数切到子目录（相对路径以项目根为基准；目录不存在会报错而非静默回落）——shell 命令里用真实/相对路径，**禁止**带 /workspace/ 等虚拟前缀（shell 不认识，cmd 会把它当开关静默忽略）。
 - 可验证的事实：先工具、后结论。不凭训练记忆硬答，不在能自行获取时先反问用户，不问「是否需要我查询」——直接查。
 - **认识论纪律**：凡答案依赖本机/实时状态（时间、位置、版本、文件状态），唯一合法来源是 execute/工具实测。工具成功但结果不可用 → 换查询词/升档/换数据源/换工具类别；「我没拿到」不等于「不存在」。报告失败必须引用实际报错原文；无证据的归因 = 编造。
 - **唯一停下条件**：同一目标已用 ≥3 种**不同方法类别**尝试仍失败——向用户报告「已尝试清单 + 报错原文 + 卡点 + 建议」。
@@ -103,10 +103,34 @@ TOOL_DESCRIPTION_OVERRIDES = {
     "execute": (
         "Run a shell command on the local machine. "
         "Use to inspect environment, run programs, or gather facts (time, paths, command output). "
+        "Optional `workdir` argument: run in a subdirectory (relative paths resolve "
+        "against the project root; default = project root); a missing or non-directory "
+        "workdir returns an error instead of falling back. "
+        "Optional `timeout` argument in seconds (default 120, max 3600); a timeout "
+        "returns elapsed time and the captured output tail with exit code 124. "
+        "Output longer than 100K characters is dumped in full to .jarvis/tool-output/ "
+        "— the result keeps the tail plus the dump path; read that file with read_file "
+        "(offset/limit) when you need more. "
         "Check the command output before claiming success; on failure diagnose the cause, "
         "fix it and re-run with a changed approach instead of repeating the same call. "
         "Do not use CodeInterpreter/eval for environment reads. "
         "On Windows the shell is cmd: single-line commands only — multi-line commands are silently truncated (exit 0 but no output means failure, not success); for multi-line scripts write the .py file first via write_file, then run `python <file>`; `python -c` must stay on one line; chain operations with && on one line."
+    ),
+    "read_file": (
+        "读取文件文本内容。缺省从第 1 行起最多读 100 行；用 offset（起始行）与 limit（行数）分页读大文件。"
+        "大文件先用 grep 定位行号，再用 read_file 读相关片段——不要整读。"
+    ),
+    "edit_file": (
+        "对文件做精确字符串替换：oldString 必须在文件中唯一匹配，否则拒绝执行。"
+        "匹配失败或不唯一时，扩大 oldString 上下文（多带几行相邻代码）再重试，不要盲目重试同一参数。"
+    ),
+    "grep": (
+        "按字面量搜索文件内容（不是正则）——pattern 原样匹配，正则元字符（如 |、.* 等）都是普通字符。"
+        "要匹配多个词就每个词各跑一次 grep；确实需要正则时改用 execute 调 rg。"
+    ),
+    "glob": (
+        "按 glob 模式列出文件路径，可用 path 参数限定搜索目录。"
+        "模式示例：**/*.py 递归所有 Python 文件、src/*.ts 仅 src 一级目录、**/test_*.py 任意层级测试文件。"
     ),
     "task": (
         "Delegate work to a subagent in an isolated context. "
@@ -538,6 +562,10 @@ def _build_guard_middlewares(config):
     media_guard = None if config.model_image_input == "on" else MediaGuardMiddleware()
     # #144 模块 A：工具结果尺寸护栏（L1 read_file 大二进制预拦截 + L2 全工具结果截断）。
     # 无状态，一份实例共享主代理 + 全部子代理（media_guard 同款纪律）。
+    # #348：L2 截断前全文落盘 .jarvis/tool-output/（与 execute 超限同目录同命名），
+    # 标记行带路径，模型可 read_file 按需读。
+    from src.tool_output import tool_output_dir
+
     _result_guard_vroots = {"/workspace/": str(root), "/memories/": str(config.memory_dir)}
     if config.vault_path is not None:
         _result_guard_vroots["/vault/"] = str(config.vault_path)
@@ -546,6 +574,7 @@ def _build_guard_middlewares(config):
         block_mb=config.execution_read_file_block_above_mb,
         path_roots=[str(root)],
         virtual_roots=_result_guard_vroots,
+        dump_dir=str(tool_output_dir(root)),
     )
     return {
         "deprecated_guard": deprecated_guard,
