@@ -741,11 +741,17 @@ class MainWindow(QMainWindow):
                     pre = replay.thread_record(agent, tid)
                 except Exception:  # noqa: BLE001 — 快照失败不挡压缩
                     pre = []
+            agent_box = [agent]  # #346: /mode（及 /model 重建回落）换引用，CLI/TUI 同构
             text, new_tid, replay_cid = commands.dispatch_command(
                 agent, tid, raw, None,
                 vault_path=self.presenter.runtime.config.vault_path,
                 permission_state=state,
+                agent_box=agent_box,
             )
+            if agent_box[0] is not agent:
+                # 重建型命令（/mode #346、/model #111 回落）→ runtime.agent 指向新 agent
+                # （worker 线程写字段；主线程读发生在门释放后 / 下一回合取用时）
+                self.presenter.runtime.agent = agent_box[0]
             if replay_cid:
                 self.presenter.start_replay(new_tid or tid, replay_cid)
             elif new_tid:
@@ -765,7 +771,8 @@ class MainWindow(QMainWindow):
                     pass
             # /yolo、/proxy 改的是共享 permission_state：worker 完成后回主线程重同步
             # 菜单勾选 / [YOLO][PROXY] 徽标（_refresh_mode_badges 单一同步点；状态栏由 notify 承载）
-            if first in ("/yolo", "/proxy"):
+            # #346: /mode 重建换 agent → 同点刷新 [CODING] 徽章
+            if first in ("/yolo", "/proxy", "/mode"):
                 b.sync_modes.emit()
             # diagnosing-bugs /goal 修复：/goal 族 → 状态行常驻目标行（status 信号按槽路由，
             # 非瞬态 notify）+ 徽标刷新（[GOAL]）+ 链重启（create/resume kick 经 start_turn）
@@ -1310,6 +1317,11 @@ class MainWindow(QMainWindow):
             # [PROXY] 规范未点名（D6 只裁 Plan/Act/YOLO/GOAL）：取 warning 族
             # （§3 角色表「活跃但需克制」），同时清掉最后一处徽标 ok 消费点（D4 收敛）。
             html += f' <span style="color: {tok["warning"]}; font-weight: bold;">[PROXY]</span>'
+        # #346: [CODING] 徽章（编码模式 = agent 身份族；/mode 重建换 agent 后刷新）
+        from src import mode_switch as _mode_switch
+
+        if _mode_switch.current_mode(self.presenter.runtime.agent) == "coding":
+            html += f' <span style="color: {tok["agent"]}; font-weight: bold;">[CODING]</span>'
         # #goal：goal 标签+状态徽标（thread 级存储）；#119 改为 _mode_tid() 主线 tid 查询，与 Plan/YOLO/PROXY 侧边隔离一致
         # （side 会话强制只读不写 goal 记录，徽标显主线 goal 状态；空状态 tid=""与旧行为一致）
         from src import goals as _goals
