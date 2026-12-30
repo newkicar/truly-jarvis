@@ -109,6 +109,8 @@ def build_runtime(
             hooks=config.hooks,
             project_root=config.project_root,
         )
+        #347: GUI（交互前端）登记 doom HITL 询问能力（审批卡展示守卫注记）。
+        permissions.enable_doom_hitl(permission_state)
         registry = JumpInRegistry()
         agent = build_agent(
             config,

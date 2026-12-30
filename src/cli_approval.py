@@ -68,6 +68,9 @@ def _cli_prompt_header(
     # #20: proxy-review 回落注记（裁决 ask 时说明为何未自动放行）
     if review_note:
         print(f"    [proxy-review] {review_note}")
+    #347: 守卫询问注记（doom「已同参连发 N 次」；note 自带 [守卫] 前缀标签）
+    if getattr(inv, "note", None):
+        print(f"    {inv.note}")
     preview = permission_preview(inv, vault_path=vault_path, workspace_root=workspace_root)
     if preview:
         print(preview)

@@ -224,26 +224,32 @@ class StepBudgetMiddleware(AgentMiddleware):
 
 
 DOOM_LOOP_THRESHOLD = 3
-# 软引导阈值：同名/近似参数连续 N 次失败，第 N 次起在失败结果尾部追加「禁止原样重试」。
+# 用户询问阈值（#347）：S >= block_at 且参数近似 → 交互前端走 HITL 询问（见
+# _ask_available）；无询问通道的场景（headless/定时任务）走拦本次。
 DOOM_BLOCK_AT = 4
 # 拦「本次」阈值：S >= 4（即已连续 4 次失败）且本次参数与上次执行近似 -> 不执行本次调用。
 DOOM_LOOP_JACCARD = 0.5
 # 参数近似判定阈值（token 集 Jaccard）：>= 视为「同/近似参数」，< 视为实质变化（自动恢复）。
 DOOM_PAUSE_AT = 8
-# 同名同参被拦截连击 C >= 8：拦截结果追加 harness 暂停信号，活动目标由 goals 自动暂停。
+# 同名同参被拦截/拒绝连击 C >= 8：活动目标由 goals 自动暂停（_goal_doom_pause_watch）。
 
-DOOM_LOOP_GUIDANCE = (
-    "\n\n[系统提示] 该调用已连续 {n} 次以相同参数失败。禁止原样重试。"
-    "请先诊断根因（读报错信息、检查前置条件），再换一种方案；"
-    "若连续换方案仍失败，停下向用户报告已尝试清单与卡点。"
-)
+#347 守卫降噪：原 DOOM_LOOP_GUIDANCE（S>=3 在失败结果尾部追加「禁止原样重试」）
+# 已删除——软引导退出工具结果，达阈值改经 _notify_guard 在用户侧提示（模型侧零感知）。
 
 DOOM_BLOCK_GUIDANCE = (
     "[harness 拦截本次] 该工具已连续 {n} 次以相同/近似参数失败，本次调用未执行。"
+    "这是 harness 叫停，不是工具故障——工具层没有发生任何错误。"
     "拦截只针对本次，工具不会被永久锁定：一旦参数发生实质变化（换工具 / 换方法类别 / "
     "换入口；微调参数或引号不算），下一次调用会自动恢复执行。"
     "请先诊断根因（读报错信息、检查前置条件），换一种方法类别再试；"
     "仍无进展则停下向用户报告「已尝试清单 + 报错原文 + 卡点」。"
+)
+
+#347：HITL 询问被拒绝 → 明确标注用户叫停（不是伪造的工具错误）。
+DOOM_USER_STOP = (
+    "[用户叫停] 本次调用被用户拒绝执行——是用户叫停，不是工具故障，工具层没有发生错误。"
+    "不要以相同/近似参数重试同一目标；若仍需推进，请换一种方法类别"
+    "（换工具 / 换数据源 / 换入口），或停下向用户报告「已尝试清单 + 缺什么 + 卡点」听候指示。"
 )
 
 DOOM_BLOCK_ESCALATION = (
@@ -323,20 +329,43 @@ class ToolErrorBoundaryMiddleware(AgentMiddleware):
             return self._to_error_message(request, exc)
 
 
+def _doom_interrupt(payload: dict):
+    """#347 doom HITL 询问的唯一 interrupt 入口（测试 monkeypatch seam）。
+
+    首轮抛 GraphInterrupt（图暂停、interrupt 上浮到前端审批通道）；
+    resume 后重入返回决策值（{"decisions": [{"type": ...}]}）。
+    """
+    from langgraph.types import interrupt
+
+    return interrupt(payload)
+
+
 class DoomLoopMiddleware(AgentMiddleware):
-    """复读机防御（对标 opencode doom_loop）：同名/近似参数连续 N 次失败 -> 软引导；
-    第 4 次连发拦截「本次」调用，参数实质变化即自动恢复，工具永不锁定。
+    """复读机防御（对标 opencode doom_loop）：同名/近似参数连续 N 次失败 -> 用户侧提示；
+    达拦「本次」阈值后，交互前端走既有 HITL 审批询问用户，无询问通道的场景拦「本次」。
 
     原则「提示词是建议，代码才是边界」——但边界只锁「本次」调用，不锁工具本身。
     检测器保持愚蠢：参数 token 集（只取值；点号 id 作为一个 token；JSON 键不参与）
-    做 Jaccard 相似度，三档处置：
-    - threshold（默认 3）：软引导——连续 3 次失败，失败结果尾部附加「禁止原样重试」提示；
-    - block_at（默认 4）：拦本次——第 5 次调用时若 S>=4 且参数与上次**执行**的调用近似
-      （Jaccard >= DOOM_LOOP_JACCARD），不执行工具、返回 error ToolMessage；
+    做 Jaccard 相似度，三档处置（#347 起计数归 harness、纠偏归人、上下文只留真实信息）：
+    - threshold（默认 3）：用户侧提示——连续 3 次失败经 _notify_guard 提示用户
+      （不再往失败结果追加任何文本，模型侧零感知）；
+    - block_at（默认 4）：第 5 次调用时若 S>=4 且参数与上次**执行**的调用近似
+      （Jaccard >= DOOM_LOOP_JACCARD）：
+      * 交互前端（permission_state 带 doom_hitl 标记 + 非 sched-* 线程 + 单调用批次）
+        → interrupt() 走既有 HITL 审批通道询问「已同参连发 N 次，是否继续」；
+        批准 → 放行本次并清零计数；拒绝 → 返回明确标注用户叫停的结果
+        （不是伪造的工具错误）；
+      * 其余场景（headless/evals/定时任务/多调用并行批次）→ 不执行工具、
+        返回明确标注 harness 叫停的 error ToolMessage；
       下一次调用参数实质变化（与上次执行的参数明显不同、低于阈值）即自动恢复执行，
       工具不会被永久锁定；
-    - 同名同参被拦截连击 C >= DOOM_PAUSE_AT：拦截结果追加 harness 暂停信号，
-      消费方（goals.after_turn）对活动目标自动暂停，/goal resume 可续跑。
+    - 同名同参被拦截/拒绝连击 C >= DOOM_PAUSE_AT：消费方（goals.after_turn）
+      对活动目标自动暂停，/goal resume 可续跑（算法不变，只换呈现）。
+
+    多 interrupt 约束：同一并行批次多个调用同时达阈值时各自 interrupt 会在同一
+    task 产生多个 pending interrupt，flat resume 契约无法稳定分派——故只在
+    **单调用批次**（_batch_size == 1）走询问，多调用批次保持拦截路径
+    （模型下次单调用即有询问机会）。
 
     失败判定有两类信号：
     - ToolMessage.status == "error"（工具层错误）；
@@ -357,6 +386,7 @@ class DoomLoopMiddleware(AgentMiddleware):
         jaccard: float = DOOM_LOOP_JACCARD,
         on_streak: Callable[[tuple[str, str], bool, str], None] | None = None,
         on_block: Callable[[tuple[str, str], str, int, bool], None] | None = None,
+        permission_state: dict | None = None,
     ):
         super().__init__()
         self.threshold = max(2, int(threshold))
@@ -372,6 +402,9 @@ class DoomLoopMiddleware(AgentMiddleware):
         # 拦截事件回调 (signature, thread_id, 连发计数 C, 是否严格同参)；
         # best-effort：异常吞没，不扰动工具链。
         self._on_block = on_block
+        # #347: 共享权限状态引用——doom_hitl 标记（交互前端登记）+ YOLO 判定。
+        # 与 deny/plan middleware 共享同一 dict（agent 重建按引用续接）。
+        self._permission_state = permission_state
 
     @property
     def name(self) -> str:
@@ -401,23 +434,175 @@ class DoomLoopMiddleware(AgentMiddleware):
         tool_call = getattr(request, "tool_call", None) or {}
         return tool_call.get("args") or {}
 
-    def _pre_check(self, request):
-        """第 5 次调用提前拦「本次」：S>=block_at 且参数近似上次执行 -> 不执行。
-
-        拦截只更新 B/C，**不更新 L_*（自动恢复以「上次执行的调用」为基准，
-        而非被拦截的调用）。命中拦截返回 error ToolMessage，否则 None。
-        """
+    def _hit(self, request):
+        """doom 达阈值判定：S>=block_at 且参数近似上次执行 -> (tool, thread_id, st)，否则 None。"""
         tool, thread_id = _request_scope(request)
         st = self._entry(tool, thread_id)
         jacc = token_similarity(arg_tokens(self._args_of(request)), st["L_tokens"])
         if st["S"] >= self.block_at and jacc >= self.jaccard:
-            sig = _tool_signature(request)
-            exact = sig[1] == st["L_canon"] or not st["L_canon"]
-            st["B"] += 1
-            st["C"] = st["C"] + 1 if exact else 0
-            self._emit_block(request, sig, st, exact)
-            return self._block_message(request, st)
+            return tool, thread_id, st
         return None
+
+    def _ask_available(self, thread_id: str) -> bool:
+        """#347: 达阈值询问能否走既有 HITL 通道。
+
+        交互前端（TUI/CLI/GUI）在共享 permission_state 登记 doom_hitl 标记；
+        headless/evals 自建 state 无标记、定时任务 sched-* 线程显式排除
+        ——一律保持拦截路径（fail-safe，旧行为）。
+        """
+        from src.permissions import doom_hitl_enabled
+
+        if not doom_hitl_enabled(self._permission_state):
+            return False
+        return not str(thread_id).startswith("sched-")
+
+    @staticmethod
+    def _batch_size(request) -> int:
+        """当前并行批次的工具调用数；0 = 无法判定（fail-safe：不询问走拦截）。
+
+        同一批次多个调用同时达阈值时各自 interrupt 会在同一 task 产生多个
+        pending interrupt，flat resume 契约（{"decisions": [...]}）无法稳定
+        分派——只在单调用批次询问，多调用批次保持拦截（见类 docstring）。
+        """
+        state = getattr(request, "state", None)
+        if state is None and isinstance(request, dict):
+            state = request.get("state")
+        messages = state.get("messages") if isinstance(state, dict) else None
+        if not messages:
+            return 0
+        for msg in reversed(messages):
+            tool_calls = getattr(msg, "tool_calls", None)
+            if tool_calls:
+                return len(tool_calls)
+        return 0
+
+    def _block_path(self, request, st: dict):
+        """拦「本次」（headless/定时任务/多调用批次）：B/C 计数 + on_block 外发 + 叫停消息。
+
+        拦截只更新 B/C，**不更新 L_*（自动恢复以「上次执行的调用」为基准，
+        而非被拦截的调用）。命中拦截返回 error ToolMessage。
+        """
+        sig = _tool_signature(request)
+        exact = sig[1] == st["L_canon"] or not st["L_canon"]
+        st["B"] += 1
+        st["C"] = st["C"] + 1 if exact else 0
+        self._emit_block(request, sig, st, exact)
+        return self._block_message(request, st)
+
+    def _ask_payload(self, request, tool: str, st: dict) -> dict:
+        """HITL 询问 payload——action_requests 形状与 langchain HITL 中间件一致，
+        三前端（TUI PermissionModal / CLI 审批 / GUI 审批卡）经
+        collect_interrupt_decisions → ToolInvocation.from_action 零改动渲染；
+        note 键（action 项级）携带 doom 上下文（「已同参连发 N 次」），
+        from_action 读入 ToolInvocation.note，前端有注记通道即显示。"""
+        tool_call = getattr(request, "tool_call", None) or {}
+        return {
+            "action_requests": [
+                {
+                    "name": tool,
+                    "args": self._args_of(request),
+                    "id": str(tool_call.get("id", "")),
+                    "note": (
+                        f"[守卫] {tool} 已同参连发 {st['S']} 次失败。"
+                        "批准将放行本次并清零失败计数；拒绝则叫停本次调用。"
+                    ),
+                }
+            ],
+            "review_configs": [],
+        }
+
+    @staticmethod
+    def _parse_decision(decision) -> tuple[str, dict | None]:
+        """解析 resume 值 {"decisions": [{...}]} → (类型, 编辑后参数)。
+
+        approve/edit（含参数）放行；reject 及一切无法识别形态 → 拒绝语义
+        （fail-safe：不执行）。always_approve 在前端归一化为 approve。
+        """
+        if not isinstance(decision, dict):
+            return "reject", None
+        decisions = decision.get("decisions")
+        if not isinstance(decisions, list) or not decisions:
+            return "reject", None
+        first = decisions[0]
+        if not isinstance(first, dict):
+            return "reject", None
+        dtype = first.get("type")
+        if dtype == "approve":
+            return "approve", None
+        if dtype == "edit":
+            edited = first.get("edited_action") or {}
+            args = edited.get("args")
+            return "edit", args if isinstance(args, dict) else None
+        return "reject", None
+
+    def _ask_decision(self, request, tool: str, thread_id: str, st: dict) -> dict:
+        """询问本体：YOLO 会话自动按批准（不弹问）；否则 interrupt 走 HITL 通道。"""
+        from src.permissions import yolo_active
+
+        if self._permission_state is not None and yolo_active(
+            self._permission_state, thread_id
+        ):
+            return {"decisions": [{"type": "approve"}]}
+        return _doom_interrupt(self._ask_payload(request, tool, st))
+
+    def _prepare_approval(self, request, decision) -> bool:
+        """解析 resume 决策并应用 edit 参数变更；True=放行，False=用户叫停。"""
+        dtype, edited_args = self._parse_decision(decision)
+        if dtype == "reject":
+            return False
+        if dtype == "edit" and edited_args is not None:
+            # 编辑参数 = 实质变化：按新参数执行（新参数是新尝试）
+            tool_call = getattr(request, "tool_call", None)
+            if isinstance(tool_call, dict):
+                tool_call["args"] = edited_args
+        return True
+
+    def _ask_and_resolve(self, request, handler, tool: str, thread_id: str, st: dict):
+        """#347: 达阈值 → 既有 HITL 通道询问；批准放行+清零，拒绝=用户叫停标注。
+
+        YOLO（本会话免审批）下询问属审批形态 → 自动按批准处理（不弹问）。
+        """
+        decision = self._ask_decision(request, tool, thread_id, st)
+        if not self._prepare_approval(request, decision):
+            return self._user_stop_message(request, tool, st)
+        # 批准/编辑：放行本次并清零计数（AC：批准后工具正常执行且计数清零）；
+        # 执行结果仍走 _post（成功再清零+刷基线；失败从 S=1 重新武装）。
+        st["S"] = st["C"] = st["B"] = 0
+        return self._post(request, handler(request))
+
+    async def _ask_and_resolve_async(
+        self, request, handler, tool: str, thread_id: str, st: dict
+    ):
+        """_ask_and_resolve 的异步版（仅 handler 执行方式不同，决策/计数逻辑同源）。"""
+        decision = self._ask_decision(request, tool, thread_id, st)
+        if not self._prepare_approval(request, decision):
+            return self._user_stop_message(request, tool, st)
+        st["S"] = st["C"] = st["B"] = 0
+        return self._post(request, await handler(request))
+
+    def _user_stop_message(self, request, tool: str, st: dict):
+        """拒绝 = 用户叫停：明确标注「用户叫停，不是工具故障」（不冒充工具错误）。
+
+        B/C 照拦本次路径增量 + on_block 外发——goal 自动暂停语义保留
+        （用户反复拒绝 C>=8 同样暂停目标）。
+        """
+        from langchain_core.messages import ToolMessage
+
+        tool_call = getattr(request, "tool_call", None) or {}
+        sig = _tool_signature(request)
+        exact = sig[1] == st["L_canon"] or not st["L_canon"]
+        st["B"] += 1
+        st["C"] = st["C"] + 1 if exact else 0
+        self._emit_block(request, sig, st, exact)
+        content = DOOM_USER_STOP
+        if st["C"] >= DOOM_PAUSE_AT:
+            content += DOOM_PAUSE_SIGNAL.format(n=st["C"])
+        return ToolMessage(
+            content=content,
+            name=str(tool_call.get("name", "?")),
+            tool_call_id=str(tool_call.get("id", "")),
+            status="error",
+        )
 
     def _block_message(self, request, st: dict):
         from langchain_core.messages import ToolMessage
@@ -456,9 +641,11 @@ class DoomLoopMiddleware(AgentMiddleware):
         st["L_canon"], st["L_tokens"] = canon, tokens
         self._emit_streak(request, sig, True)
         if st["S"] >= self.threshold:
-            content = getattr(result, "content", "")
-            if isinstance(content, str):
-                result.content = f"{content}{DOOM_LOOP_GUIDANCE.format(n=st['S'])}"
+            #347: 软引导退出工具结果——模型侧零感知，达阈值只提示用户。
+            _notify_guard(
+                f"[守卫] {tool} 已同参连发 {st['S']} 次失败；可提示模型换方法类别",
+                thread_id,
+            )
         return result
 
     def _emit_streak(self, request, sig: tuple[str, str], failed: bool) -> None:
@@ -482,34 +669,73 @@ class DoomLoopMiddleware(AgentMiddleware):
             logging.warning("doom-loop on_block 回调异常（吞没）", exc_info=True)
 
     def wrap_tool_call(self, request, handler):
-        blocked = self._pre_check(request)
-        if blocked is not None:
-            return blocked
-        return self._post(request, handler(request))
+        hit = self._hit(request)
+        if hit is None:
+            return self._post(request, handler(request))
+        tool, thread_id, st = hit
+        if self._ask_available(thread_id) and self._batch_size(request) == 1:
+            return self._ask_and_resolve(request, handler, tool, thread_id, st)
+        return self._block_path(request, st)
 
     async def awrap_tool_call(self, request, handler):
-        blocked = self._pre_check(request)
-        if blocked is not None:
-            return blocked
-        return self._post(request, await handler(request))
+        hit = self._hit(request)
+        if hit is None:
+            return self._post(request, await handler(request))
+        tool, thread_id, st = hit
+        if self._ask_available(thread_id) and self._batch_size(request) == 1:
+            return await self._ask_and_resolve_async(request, handler, tool, thread_id, st)
+        return self._block_path(request, st)
 
     def reset(self) -> None:
         self._state.clear()
 
 
+# ---------------------------------------------------------------------------
+# 守卫用户侧通知（#347 守卫降噪：计数归 harness、纠偏归人、上下文只留真实信息）
+# ---------------------------------------------------------------------------
+
+_guard_notifiers: list[Callable[[str, str], None]] = []
+# 登记制用户侧通知器 (message, thread_id)：TUI 在 on_mount 登记 toast 通道
+# （call_from_thread → app.notify），on_unmount 注销；未登记 = 只打日志
+# （CLI/headless 现状——issue #347 允许「找不到现成通道就先只打日志」）。
+# 模型侧零感知：Stagnation/NoProgress 达阈值不再往工具结果追加任何文本。
+
+
+def register_guard_notifier(fn: Callable[[str, str], None]) -> None:
+    """登记守卫用户侧通知器（幂等：同一函数重复登记只保留一份）。"""
+    if fn not in _guard_notifiers:
+        _guard_notifiers.append(fn)
+
+
+def unregister_guard_notifier(fn: Callable[[str, str], None]) -> None:
+    """注销守卫用户侧通知器（未登记 = no-op）。"""
+    try:
+        _guard_notifiers.remove(fn)
+    except ValueError:
+        pass
+
+
+def _notify_guard(message: str, thread_id: str) -> None:
+    """守卫达阈值的用户侧提示（#347）：日志恒打 + 已登记通知器 best-effort。
+
+    通知器异常吞没（通知故障不得影响工具链）；thread_id 供前端按会话过滤/标注。
+    """
+    logging.info("[guard] %s（thread=%s）", message, thread_id)
+    for fn in list(_guard_notifiers):
+        try:
+            fn(message, thread_id)
+        except Exception:  # 通知器故障不得影响工具链
+            logging.warning("guard notifier 异常（吞没）", exc_info=True)
+
+
 STAGNATION_WINDOW = 6
 STAGNATION_SOFT = 4
-# 软引导阈值：同一工具近似参数调用连续累积 N 次，第 N 次起在结果尾部追加「换方法类别」提醒；
-# 不拦截（对标 codex：不限制合法调用频率），只提示模型正在原地打转。
+# 软引导阈值：同一工具近似参数调用连续累积 N 次，第 N 次起在 TUI 侧提示用户
+# （#347：提醒退出工具结果，模型侧零感知）；不拦截（对标 codex：不限制合法
+# 调用频率），只提示正在原地打转。
 STAGNATION_JACCARD = 0.5
 # 参数近似判定阈值（token 集 Jaccard）：>= 视为「近似参数」（累加），< 视为实质不同（立即清零）。
 
-STAGNATION_SOFT_GUIDANCE = (
-    "\n\n[系统提示] {tool} 已连续 {n} 次以高度相似的参数被调用——"
-    "只是微调参数、未获得新信息。请停止逐词追加，改为：① 用已获取的信息直接作答；"
-    "② 换方法类别（换工具 / 换数据源 / 换入口——微调参数不算换方案）；"
-    "③ 仍卡住则停下向用户报告「已尝试什么、缺什么、卡点」。"
-)
 
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -588,15 +814,16 @@ def _request_scope(request) -> tuple[str, str]:
 
 
 class StagnationGuardMiddleware(AgentMiddleware):
-    """停滞防御（doom-loop 的泛化）：同一工具以高度相似参数成功 N 次连发 -> 软引导；不拦截。
+    """停滞防御（doom-loop 的泛化）：同一工具以高度相似参数成功 N 次连发 -> 用户侧提示；不拦截。
 
     补 DoomLoopMiddleware 的盲区：DoomLoop 只抓「失败连击」；
     「调用全成功 + 参数每次加一个词」（逐词堆砌式搜索）才是烧穿步数预算的常见
     现实病灶——检测器必须认「成功但不前进」。检测器保持愚蠢：参数 token 集
     （只取值；点号 id 作为一个 token；JSON 键不参与；ASCII 字母数字 + CJK 双字）
     做 Jaccard，滑窗 STAGNATION_WINDOW、阈值 STAGNATION_JACCARD；
-    不拦截，只软引导（对标 codex：不限制合法调用频率）——
-    第 STAGNATION_SOFT（4）次起在结果尾部追加「换方法类别」提示，工具永远执行。
+    不拦截（对标 codex：不限制合法调用频率）——工具永远执行。
+    #347 守卫降噪：第 STAGNATION_SOFT（4）次起不再往工具结果追加软引导文本
+    （模型侧零感知），改为经 _notify_guard 在用户侧提示（TUI toast / 日志）。
     作用域 = thread_id，各会话独立计数；不同工具独立计数；
     参数显著不同（相似度 < 阈值）立即清零 streak，合法批量工作 / fan-out 不误伤。
     实例有状态，不共享（每个 agent 各自构造）。
@@ -648,9 +875,12 @@ class StagnationGuardMiddleware(AgentMiddleware):
     def _post(self, request, tool, scope, tokens, streak, result):
         self._record(scope, tool, tokens)
         if streak >= self.soft:
-            content = getattr(result, "content", "")
-            if isinstance(content, str):
-                result.content = f"{content}{STAGNATION_SOFT_GUIDANCE.format(n=streak, tool=tool)}"
+            #347: 软引导退出工具结果——模型侧零感知，达阈值只提示用户。
+            _notify_guard(
+                f"[守卫] {tool} 已近似连发 {streak} 次；"
+                "可提示模型换方法类别或直接用已有信息作答",
+                scope,
+            )
         return result
 
     def wrap_tool_call(self, request, handler):
@@ -671,17 +901,10 @@ class StagnationGuardMiddleware(AgentMiddleware):
 # ---------------------------------------------------------------------------
 
 NO_PROGRESS_SOFT = 10
-# 软引导阈值：同一工具结果连续 N 次未带来新信息，第 N 次起在结果尾部追加「换方法类别」提醒；
-# 不拦截（对标 codex：不限制合法调用频率）——连到 10 次只提醒，工具永远执行。
+# 软引导阈值：同一工具结果连续 N 次未带来新信息，第 N 次起在 TUI 侧提示用户
+# （#347：提醒退出工具结果，模型侧零感知）；不拦截（对标 codex：不限制合法
+# 调用频率）——连到 10 次只提醒，工具永远执行。
 NO_PROGRESS_NO_OUTPUT = "<no output>"
-
-NO_PROGRESS_SOFT_GUIDANCE = (
-    "\n\n[harness 无进展提醒] {tool} 的结果已连续 {n} 次未带来新信息"
-    "（空白或与前次结果相同——含 shell 静默截断 / 多行命令被截导致空输出的情形）。"
-    "注意：微调参数不是换方案。请换方法类别"
-    "（换工具 / 换数据源 / 脚本落盘再执行 / 直接用已有信息作答）；"
-    "仍不行则向用户报告「已尝试清单 + 缺什么 + 卡点」。"
-)
 
 
 def result_fingerprint(content: object) -> str:
@@ -710,14 +933,15 @@ def is_no_progress(prev_fp: str | None, fp: str, content: object) -> bool:
     return False
 
 class NoProgressGuardMiddleware(AgentMiddleware):
-    """无进展守卫（结果级，执行韧性四期）：连续 10 次结果无新信息 -> 软引导；不拦截。
+    """无进展守卫（结果级，执行韧性四期）：连续 10 次结果无新信息 -> 用户侧提示；不拦截。
 
     补 DoomLoop / Stagnation 的盲区：二者看「参数」（精确重复 / 近似重复），
     不看「结果」——同一类命令靠微调参数连续成功、或 cmd 多行截断的
     空输出（exit 0 + <no output>，甚至不算失败）都能穿过参数级检测器。
     检测器保持愚蠢：结果内容指纹 + 空输出标记；
-    不拦截，只软引导（对标 codex：不限制合法调用频率）——
-    第 NO_PROGRESS_SOFT（10）次起在结果尾部追加「换方法类别」提示，工具永远执行。
+    不拦截（对标 codex：不限制合法调用频率）——工具永远执行。
+    #347 守卫降噪：第 NO_PROGRESS_SOFT（10）次起不再往工具结果追加提醒文本
+    （模型侧零感知），改为经 _notify_guard 在用户侧提示（TUI toast / 日志）。
     作用域 = thread_id × 工具名（各会话 / 各工具独立计数）；有进展立即清零 streak，
     合法批量工作（每次结果不同的 grep / 翻页类调用）不误伤。
     实例有状态，不共享（每个 agent 各自构造）；见 AGENTS.md 执行韧性四期。
@@ -737,15 +961,18 @@ class NoProgressGuardMiddleware(AgentMiddleware):
         content = getattr(result, "content", "")
         fp = result_fingerprint(content)
         prev = self._last_fp.get(scope, {}).get(tool)
-        # 永远存「加软引导前的原始内容」指纹，不污染后续比对。
+        # 永远存「原始内容」指纹（#347 起结果不再被追加文本，天然不污染比对）。
         self._last_fp.setdefault(scope, {})[tool] = fp
         streaks = self._streaks.setdefault(scope, {})
         if is_no_progress(prev, fp, content):
             streak = streaks.get(tool, 0) + 1
             streaks[tool] = streak
-            if streak >= self.soft and isinstance(content, str):
-                result.content = content + NO_PROGRESS_SOFT_GUIDANCE.format(
-                    n=streak, tool=tool
+            if streak >= self.soft:
+                #347: 提醒退出工具结果——模型侧零感知，达阈值只提示用户。
+                _notify_guard(
+                    f"[守卫] {tool} 的结果已连续 {streak} 次未带来新信息；"
+                    "可提示模型换方法类别或直接用已有信息作答",
+                    scope,
                 )
         else:
             streaks[tool] = 0

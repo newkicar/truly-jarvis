@@ -174,7 +174,8 @@ def _tool_request(name: str, args: dict):
     return type("Req", (), {"tool_call": {"id": "c1", "name": name, "args": args}})()
 
 
-def test_doom_loop_augments_third_identical_failure():
+def test_doom_loop_third_failure_verbatim_content_user_notified(guard_notifies):
+    """#347: 第 3 次同参失败工具结果零追加（模型侧零感知），用户侧收到通知。"""
     mw = resilience.DoomLoopMiddleware(threshold=3)
 
     def failing_handler(req):
@@ -186,8 +187,13 @@ def test_doom_loop_augments_third_identical_failure():
     out2 = mw.wrap_tool_call(req, failing_handler)
     assert out2.content == "command failed"
     out3 = mw.wrap_tool_call(req, failing_handler)
-    assert "连续 3 次" in out3.content
-    assert "禁止原样重试" in out3.content
+    # AC：工具结果文本与守卫关闭时逐字一致（无任何追加文本）
+    assert out3.content == "command failed"
+    assert "禁止原样重试" not in out3.content
+    # 用户侧收到通知（达阈值恰好一次）
+    assert len(guard_notifies) == 1
+    msg, tid = guard_notifies[0]
+    assert "execute" in msg and "3 次" in msg
 
 
 def test_doom_loop_success_resets_streak():
@@ -204,7 +210,8 @@ def test_doom_loop_success_resets_streak():
     mw.wrap_tool_call(req, handler_err)
     mw.wrap_tool_call(req, handler_ok)  # 成功清零（轮询合法）
     out = mw.wrap_tool_call(req, handler_err)
-    assert "禁止原样重试" not in out.content
+    #347: 结果零追加（成功清零后重新武装，也不会有任何附加文本）
+    assert out.content == "fail"
 
 
 def test_doom_loop_different_args_are_different_signatures():
@@ -218,12 +225,14 @@ def test_doom_loop_different_args_are_different_signatures():
     mw.wrap_tool_call(_tool_request("execute", {"command": "git status"}), failing_handler)
     mw.wrap_tool_call(_tool_request("execute", {"command": "curl example.com"}), failing_handler)
     out = mw.wrap_tool_call(_tool_request("execute", {"command": "git status"}), failing_handler)
-    assert "禁止原样重试" not in out.content
+    #347: 结果零追加（参数实质不同重新武装，也不会有任何附加文本）
+    assert out.content == "fail"
 
 
-def test_doom_loop_counts_execute_exit_code_failures():
+def test_doom_loop_counts_execute_exit_code_failures(guard_notifies):
     """deepagents execute 失败时 status 仍是 success，失败只体现在内容尾部
-    "[Command failed with exit code N]"——doom loop 必须识别这种失败形态（坦克大战事故）。"""
+    "[Command failed with exit code N]"——doom loop 必须识别这种失败形态（坦克大战事故）。
+    #347: 识别照旧，但结果零追加、用户侧通知。"""
     mw = resilience.DoomLoopMiddleware(threshold=3)
 
     def exit_fail_handler(req):
@@ -237,7 +246,10 @@ def test_doom_loop_counts_execute_exit_code_failures():
     mw.wrap_tool_call(req, exit_fail_handler)
     mw.wrap_tool_call(req, exit_fail_handler)
     out = mw.wrap_tool_call(req, exit_fail_handler)
-    assert "禁止原样重试" in out.content
+    # AC：结果与守卫关闭时逐字一致（exit-code 失败形态仍被计数，但不追加文本）
+    assert out.content == "[stderr] 命令语法不正确。\n\nExit code: 1\n[Command failed with exit code 1]"
+    assert len(guard_notifies) == 1
+    assert "3 次" in guard_notifies[0][0]
 
 
 def test_doom_loop_command_succeeded_marker_is_success():
@@ -250,10 +262,11 @@ def test_doom_loop_command_succeeded_marker_is_success():
     out = None
     for _ in range(4):
         out = mw.wrap_tool_call(req, exit_ok_handler)
-    assert out is not None and "禁止原样重试" not in out.content
+    #347: 成功形态零追加（[Command succeeded] 不算失败，计数恒零）
+    assert out is not None and out.content == "done\n[Command succeeded with exit code 0]"
 
 
-def test_doom_loop_exit_code_nonzero_triggers_at_threshold():
+def test_doom_loop_exit_code_nonzero_triggers_at_threshold(guard_notifies):
     mw = resilience.DoomLoopMiddleware(threshold=2)
 
     def exit_fail_handler(req):
@@ -262,14 +275,20 @@ def test_doom_loop_exit_code_nonzero_triggers_at_threshold():
     req = _tool_request("execute", {"command": "bad"})
     mw.wrap_tool_call(req, exit_fail_handler)
     out = mw.wrap_tool_call(req, exit_fail_handler)
-    assert "禁止原样重试" in out.content
+    # #347: 阈值照旧触发，但结果零追加、用户侧通知
+    assert out.content == "boom\n[Command failed with exit code 2]"
+    assert len(guard_notifies) == 1
+    assert "2 次" in guard_notifies[0][0]
 
 
 # ---------------------------------------------------------------- doom-loop 拦本次（拦「本次」+ 自动恢复，无永久锁）
 
 
-def test_doom_loop_block_not_executed():
-    """8x 同名同参失败：handler 恰好执行 4 次；第 5-8 次拦「本次」（不执行），拦截连击 8 次出暂停信号。"""
+def test_doom_loop_block_not_executed(guard_notifies):
+    """8x 同名同参失败：handler 恰好执行 4 次；第 5-8 次拦「本次」（不执行），拦截连击 8 次出暂停信号。
+
+    #347: 前 4 次失败结果零追加（用户侧通知 2 次）；拦截文案明确标注 harness 叫停、
+    不冒充工具故障。"""
     mw = resilience.DoomLoopMiddleware()
     calls = []
 
@@ -280,12 +299,16 @@ def test_doom_loop_block_not_executed():
     req = _tool_request("execute", {"command": "stuck"})
     outs = [mw.wrap_tool_call(req, exit_fail_handler) for _ in range(8)]
     assert len(calls) == 4, "前 4 次真实执行，第 5-8 次拦本次"
-    assert "连续 3 次" in outs[2].content
-    assert "连续 4 次" in outs[3].content
+    #347: 第 3/4 次失败结果与守卫关闭时逐字一致；用户侧通知 2 次
+    assert outs[2].content == "boom\n[Command failed with exit code 1]"
+    assert outs[3].content == "boom\n[Command failed with exit code 1]"
+    assert len(guard_notifies) == 2
     for r in outs[4:]:
         assert r.status == "error"
         assert "[harness 拦截本次]" in r.content
         assert "连续 4 次" in r.content
+        #347 AC：拦截文案明确标注 harness 叫停，不冒充工具错误
+        assert "harness 叫停，不是工具故障" in r.content
     assert "这是第 2 次被拦截" not in outs[4].content
     assert "这是第 2 次被拦截" in outs[5].content
     assert "暂停信号" not in outs[6].content
@@ -455,6 +478,281 @@ def test_doom_loop_on_streak_thread_scope_from_state():
 
     mw.wrap_tool_call(_Req(), failing)
     assert events and events[0][2] == "tx-1"
+
+
+# ---------------------------------------------------------------- #347 doom HITL 询问（计数归 harness、纠偏归人）
+
+
+def _stateful_tool_request(name: str, args: dict, *, n_tool_calls: int = 1, thread_id: str = "t1"):
+    """带 state 的真实形态 request：批次大小（messages 末条 tool_calls）与
+    线程作用域（configurable.thread_id）均可读——询问路径的判定输入。"""
+    tool_calls = [
+        {"name": name, "args": args, "id": f"call-{i}", "type": "tool_call"}
+        for i in range(n_tool_calls)
+    ]
+    msg = AIMessage(content="", tool_calls=tool_calls)
+    state = {"messages": [msg], "configurable": {"thread_id": thread_id}}
+    return type("Req", (), {"tool_call": tool_calls[0], "state": state})()
+
+
+def _arm_doom(mw, req, handler, times=4):
+    """先制造 times 次同参失败（S 达 block_at），第 times+1 次调用触发处置分派。"""
+    for _ in range(times):
+        mw.wrap_tool_call(req, handler)
+
+
+def _failing_execute(req):
+    return ToolMessage(content="boom\n[Command failed with exit code 1]", name="execute", tool_call_id="call-0")
+
+
+def test_doom_ask_approve_executes_and_resets(monkeypatch):
+    """AC：交互前端达阈值 → HITL 询问；批准 → 工具正常执行且计数清零。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    captured = {}
+
+    def fake_interrupt(payload):
+        captured["payload"] = payload
+        return {"decisions": [{"type": "approve"}]}
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", fake_interrupt)
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    assert len(calls) == 4, "前 4 次真实执行（未达阈值）"
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 5, "批准后第 5 次真实执行"
+    # 计数清零：执行失败后从 S=1 重新武装（而非继续累加到 5）
+    st = mw._state[("execute", "t1")]
+    assert st["S"] == 1 and st["C"] == 1 and st["B"] == 0
+    assert out.content == "boom\n[Command failed with exit code 1]"
+    # 询问 payload 走 action_requests 形状（三前端零改动渲染）
+    payload = captured["payload"]
+    assert payload["action_requests"][0]["name"] == "execute"
+    assert payload["action_requests"][0]["args"] == {"command": "stuck"}
+
+
+def test_doom_ask_payload_carries_guard_note(monkeypatch):
+    """询问 payload 的 note 携带 doom 上下文（「已同参连发 N 次」），经
+    ToolInvocation.from_action 进入前端审批注记通道。"""
+    from src import commands
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    captured = {}
+
+    def fake_interrupt(payload):
+        captured["payload"] = payload
+        return {"decisions": [{"type": "reject"}]}
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", fake_interrupt)
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, _failing_execute)
+    mw.wrap_tool_call(req, _failing_execute)
+
+    action = captured["payload"]["action_requests"][0]
+    assert "已同参连发 4 次" in action["note"]
+    # 前端渲染链：from_action 读入 note 字段
+    inv = commands.ToolInvocation.from_action(action)
+    assert inv.note == action["note"]
+    assert inv.name == "execute"
+
+
+def test_doom_ask_reject_returns_user_stop_label(monkeypatch):
+    """AC：拒绝 → 结果明确标注用户叫停（不是伪造的工具错误），工具不执行。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    monkeypatch.setattr(
+        resilience, "_doom_interrupt", lambda payload: {"decisions": [{"type": "reject"}]}
+    )
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 4, "拒绝后工具不执行"
+    assert out.status == "error"
+    assert "[用户叫停]" in out.content
+    assert "用户叫停，不是工具故障" in out.content
+    assert "[harness 拦截本次]" not in out.content, "拒绝不冒充 harness 拦截"
+    # goal 暂停语义保留：拒绝计入 B/C 连击 + on_block 外发
+    st = mw._state[("execute", "t1")]
+    assert st["B"] == 1 and st["C"] == 5
+
+
+def test_doom_ask_reject_pause_signal_at_eight(monkeypatch):
+    """用户反复拒绝 C>=8 → 拒绝结果附暂停信号（goal 自动暂停语义保留）。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    blocks = []
+    mw._on_block = lambda sig, tid, c, exact: blocks.append(c)
+    monkeypatch.setattr(
+        resilience, "_doom_interrupt", lambda payload: {"decisions": [{"type": "reject"}]}
+    )
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, _failing_execute)  # S=4, C=4
+    outs = [mw.wrap_tool_call(req, _failing_execute) for _ in range(4)]  # C=5..8
+    assert "暂停信号" not in outs[2].content
+    assert "暂停信号" in outs[3].content, "C=8 拒绝附暂停信号"
+    assert blocks == [5, 6, 7, 8], "on_block 随拒绝外发（goal 暂停 watch 消费）"
+
+
+def test_doom_ask_edit_executes_with_new_args(monkeypatch):
+    """编辑参数 = 实质变化：按新参数执行（新参数是新尝试），计数清零。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    monkeypatch.setattr(
+        resilience,
+        "_doom_interrupt",
+        lambda payload: {
+            "decisions": [
+                {"type": "edit", "edited_action": {"name": "execute", "args": {"command": "git status"}}}
+            ]
+        },
+    )
+    seen = []
+
+    def handler(req):
+        seen.append(dict(req.tool_call["args"]))
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    mw.wrap_tool_call(req, handler)
+    assert seen[-1] == {"command": "git status"}, "第 5 次按编辑后参数执行"
+    st = mw._state[("execute", "t1")]
+    assert st["S"] == 1, "编辑执行失败后从 S=1 重新武装"
+
+
+def test_doom_no_hitl_marker_blocks(monkeypatch):
+    """headless/evals（state 无 doom_hitl 标记）→ 保持拦截路径，不询问。"""
+
+    def boom(payload):
+        raise AssertionError("无询问通道时不得 interrupt")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    mw = resilience.DoomLoopMiddleware(permission_state={})  # 无标记
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, handler)
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 4
+    assert out.status == "error" and "[harness 拦截本次]" in out.content
+
+
+def test_doom_sched_thread_blocks(monkeypatch):
+    """定时任务 sched-* 线程即使共享带标记的 state 也保持拦截（无人审批）。"""
+    from src.permissions import enable_doom_hitl
+
+    def boom(payload):
+        raise AssertionError("sched 线程不得 interrupt")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    req = _stateful_tool_request("execute", {"command": "stuck"}, thread_id="sched-task1")
+    _arm_doom(mw, req, _failing_execute)
+    out = mw.wrap_tool_call(req, _failing_execute)
+    assert out.status == "error" and "[harness 拦截本次]" in out.content
+
+
+def test_doom_multi_call_batch_blocks(monkeypatch):
+    """多调用并行批次达阈值 → 保持拦截（flat resume 契约无法稳定分派多 interrupt）。"""
+
+    def boom(payload):
+        raise AssertionError("多调用批次不得 interrupt")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    req = _stateful_tool_request("execute", {"command": "stuck"}, n_tool_calls=2)
+    _arm_doom(mw, req, _failing_execute)
+    out = mw.wrap_tool_call(req, _failing_execute)
+    assert out.status == "error" and "[harness 拦截本次]" in out.content
+
+
+def test_doom_yolo_auto_approves_without_interrupt(monkeypatch):
+    """YOLO 会话（免审批）下询问属审批形态 → 自动按批准处理，不弹问。"""
+    from src.permissions import enable_doom_hitl, yolo_on
+
+    def boom(payload):
+        raise AssertionError("YOLO 下不得弹问")
+
+    monkeypatch.setattr(resilience, "_doom_interrupt", boom)
+    state = {}
+    enable_doom_hitl(state)
+    yolo_on(state, "t1")
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return ToolMessage(content="done\n[Command succeeded with exit code 0]", name="execute", tool_call_id="call-0")
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    _arm_doom(mw, req, _failing_execute)  # 4 次失败执行（S=4）
+    out = mw.wrap_tool_call(req, handler)
+    assert len(calls) == 1, "YOLO 自动放行第 5 次执行（仅成功 handler 计数）"
+    assert out.content.startswith("done")
+    assert mw._state[("execute", "t1")]["S"] == 0, "成功后计数清零"
+
+
+async def test_doom_ask_async_approve_executes(monkeypatch):
+    """异步路径（awrap_tool_call）同语义：批准放行 + 计数清零。"""
+    from src.permissions import enable_doom_hitl
+
+    state = {}
+    enable_doom_hitl(state)
+    mw = resilience.DoomLoopMiddleware(permission_state=state)
+    monkeypatch.setattr(
+        resilience, "_doom_interrupt", lambda payload: {"decisions": [{"type": "approve"}]}
+    )
+    calls = []
+
+    async def handler(req):
+        calls.append(1)
+        return _failing_execute(req)
+
+    req = _stateful_tool_request("execute", {"command": "stuck"})
+    for _ in range(4):
+        await mw.awrap_tool_call(req, handler)
+    assert len(calls) == 4
+    out = await mw.awrap_tool_call(req, handler)
+    assert len(calls) == 5
+    assert out.content == "boom\n[Command failed with exit code 1]"
+    assert mw._state[("execute", "t1")]["S"] == 1
 
 
 # ---------------------------------------------------------------- run_agent_turn 重试集成
@@ -812,6 +1110,60 @@ def _stagnation_ok_handler():
     return handler
 
 
+@pytest.fixture
+def guard_notifies():
+    """#347 守卫降噪：捕获达阈值的用户侧通知 (message, thread_id)。
+
+    登记捕获函数、teardown 注销——未登记时守卫只打日志（现状通道）。
+    """
+    captured: list[tuple[str, str]] = []
+
+    def fn(message: str, thread_id: str) -> None:
+        captured.append((message, thread_id))
+
+    resilience.register_guard_notifier(fn)
+    try:
+        yield captured
+    finally:
+        resilience.unregister_guard_notifier(fn)
+
+
+def test_guard_notifier_registry_idempotent(guard_notifies):
+    """同一函数重复登记只保留一份（通知恰好一次，不重复轰炸用户）。"""
+    before = len(resilience._guard_notifiers)
+    resilience.register_guard_notifier(resilience._guard_notifiers[-1])
+    assert len(resilience._guard_notifiers) == before
+
+
+def test_guard_notify_swallows_notifier_exceptions():
+    """通知器故障吞没：一个 raise 不影响其余通知器，也不影响工具链。"""
+    seen: list[str] = []
+
+    def bad(message, thread_id):
+        raise RuntimeError("toast exploded")
+
+    def good(message, thread_id):
+        seen.append(message)
+
+    resilience.register_guard_notifier(bad)
+    resilience.register_guard_notifier(good)
+    try:
+        resilience._notify_guard("msg", "t1")  # 不得 raise
+    finally:
+        resilience.unregister_guard_notifier(bad)
+        resilience.unregister_guard_notifier(good)
+    assert seen == ["msg"]
+
+
+def test_guard_notify_always_logs(caplog):
+    """未登记通知器（CLI/headless）也恒打日志——issue #347 的最低通道。"""
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        resilience._notify_guard("[守卫] x 已近似连发 4 次", "t-log")
+    assert any("[guard]" in r.getMessage() and "t-log" in r.getMessage() for r in caplog.records)
+
+
 def _stagnation_requests(thread_id=None):
     def make(name, args, req_id="c1"):
         req = type("Req", (), {"tool_call": {"id": req_id, "name": name, "args": args}})()
@@ -860,8 +1212,8 @@ def test_token_similarity_empty_arg_dicts_similar():
     ) == 1.0
 
 
-def test_stagnation_guard_ignores_legitimate_polling():
-    # 合法轮询：各次调用 id 显著不同（Jaccard ≈ 3/7 < 0.5）→ streak 立即清零、零引导、
+def test_stagnation_guard_ignores_legitimate_polling(guard_notifies):
+    # 合法轮询：各次调用 id 显著不同（Jaccard ≈ 3/7 < 0.5）→ streak 立即清零、零通知、
     # 工具永远执行；旧 3 位短数字 id 用例（Jaccard 恰 0.5）按新 0.5 阈值属「近似」，
     # 边界语义见 test_stagnation_guard_boundary_half_similarity_counts_near。
     mw = resilience.StagnationGuardMiddleware()
@@ -878,13 +1230,13 @@ def test_stagnation_guard_ignores_legitimate_polling():
             make("quick_search", {"job": "ci-status", "id": i}), handler
         )
         assert out.content == "ok"
-        assert "[系统提示]" not in out.content
     assert len(calls) == 5
+    assert guard_notifies == []
 
 
-def test_stagnation_guard_boundary_half_similarity_counts_near():
+def test_stagnation_guard_boundary_half_similarity_counts_near(guard_notifies):
     # Jaccard 恰 0.5（共享 job 词 + 单数字 id）：阈值判定 >= 0.5 视为「近似」，
-    # streak 逐次累积（0,1,2,3,4），第 5 次（n=4）追加软引导——
+    # streak 逐次累积（0,1,2,3,4），第 5 次（n=4）触发用户侧通知——
     # 固化 0.7→0.5 阈值切换的边界语义（0.5 恰为近似，不是实质变化）。
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
@@ -898,15 +1250,16 @@ def test_stagnation_guard_boundary_half_similarity_counts_near():
         )
         for i in ("123", "456", "789", "101112", "202030")
     ]
-    for r in results[:4]:
-        assert "[系统提示]" not in r.content
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
+    for r in results:
+        assert r.content == "ok"  # #347: 结果永不追加文本（模型侧零感知）
+    assert len(guard_notifies) == 1
+    msg, tid = guard_notifies[0]
+    assert "quick_search" in msg and "4 次" in msg
+    assert tid == "default"
 
 
-def test_stagnation_guard_soft_guidance_at_fourth_near_dup():
-    """近似参数第 5 次起软引导（n=4）；前 4 次零引导；永不拦截。"""
+def test_stagnation_guard_user_notify_at_fourth_near_dup(guard_notifies):
+    """近似参数第 5 次起用户侧通知（n=4）；前 4 次零通知；结果零追加；永不拦截。"""
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     seq = [_BASE, _BASE + " 2026", _BASE + " 2026年", _BASE + " 2026年10月", _BASE + " 2026年10月25日"]
@@ -920,15 +1273,14 @@ def test_stagnation_guard_soft_guidance_at_fourth_near_dup():
         mw.wrap_tool_call(make("quick_search", {"query": q}), handler) for q in seq
     ]
     assert len(executed) == 5
-    for r in results[:4]:
-        assert "[系统提示]" not in r.content
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
+    for r in results:
+        assert r.content == "result"  # #347: 软引导退出工具结果
+    assert len(guard_notifies) == 1
+    assert "4 次" in guard_notifies[0][0]
 
 
-def test_stagnation_guard_never_blocks_all_calls_execute():
-    """7 连近似：全部真实执行（永不拦截）；第 5 次 n=4、第 7 次 n=6 软引导。"""
+def test_stagnation_guard_never_blocks_all_calls_execute(guard_notifies):
+    """7 连近似：全部真实执行（永不拦截）；第 5 次 n=4、第 7 次 n=6 各发一次用户通知。"""
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     seq = [
@@ -952,15 +1304,15 @@ def test_stagnation_guard_never_blocks_all_calls_execute():
     assert len(executed) == 7, "所有调用都真实执行（永不拦截）"
     for r in results:
         assert r.status != "error"
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
-    assert results[6].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=6, tool="quick_search")
-    )
+        assert r.content == "result"
+    # streak>=4 的每次调用都通知（与旧「每次追加软引导」同频，仅换通道）
+    assert len(guard_notifies) == 3
+    assert "4 次" in guard_notifies[0][0]
+    assert "5 次" in guard_notifies[1][0]
+    assert "6 次" in guard_notifies[2][0]
 
 
-def test_stagnation_guard_reset_on_distinct_args():
+def test_stagnation_guard_reset_on_distinct_args(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     handler = _stagnation_ok_handler()
@@ -969,21 +1321,23 @@ def test_stagnation_guard_reset_on_distinct_args():
             make("quick_search", {"query": [_BASE, _BASE + " 2026", _BASE + " 2026年", _BASE + " 2026年10月"][i]}),
             handler,
         )
-        assert "[系统提示]" not in r.content
+        assert r.content == "result"
+    assert guard_notifies == []
     out5 = mw.wrap_tool_call(
         make("quick_search", {"query": _BASE + " 2026年10月25日"}), handler
     )
-    assert out5.content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
+    assert out5.content == "result"
+    assert len(guard_notifies) == 1
     for i in range(3):
         r = mw.wrap_tool_call(
             make("quick_search", {"query": f"东京 地铁 路线 车站{i}"}), handler
         )
-        assert "[系统提示]" not in r.content
+        assert r.content == "result"
+    # 实质不同参数清零 streak 后，不再产生新通知
+    assert len(guard_notifies) == 1
 
 
-def test_stagnation_guard_tools_independent():
+def test_stagnation_guard_tools_independent(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     handler = _stagnation_ok_handler()
@@ -1001,13 +1355,15 @@ def test_stagnation_guard_tools_independent():
     for i in range(5):
         resA.append(mw.wrap_tool_call(make("quick_search", {"query": seqA[i]}), handler))
         resB.append(mw.wrap_tool_call(make("deep_search", {"query": seqB[i]}), handler))
-    for r in resA[:4] + resB[:4]:
-        assert "[系统提示]" not in r.content
-    assert "[系统提示]" in resA[4].content
-    assert "[系统提示]" in resB[4].content
+    for r in resA + resB:
+        assert r.content == "result"
+    # 两工具各自第 5 次触发 → 各一条通知，消息带各自工具名
+    assert len(guard_notifies) == 2
+    tools = {m.split(" ")[1] for m, _ in guard_notifies}
+    assert tools == {"quick_search", "deep_search"}
 
 
-def test_stagnation_guard_thread_isolation():
+def test_stagnation_guard_thread_isolation(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make_a = _stagnation_requests(thread_id="a")
     make_b = _stagnation_requests(thread_id="b")
@@ -1017,14 +1373,15 @@ def test_stagnation_guard_thread_isolation():
     for i in range(5):
         res_a.append(mw.wrap_tool_call(make_a("quick_search", {"query": seq[i]}), handler))
         res_b.append(mw.wrap_tool_call(make_b("quick_search", {"query": seq[i]}), handler))
-    for r in res_a[:4] + res_b[:4]:
-        assert "[系统提示]" not in r.content
-    assert "[系统提示]" in res_a[4].content
-    assert "[系统提示]" in res_b[4].content
-    assert res_a[4].status != "error" and res_b[4].status != "error"
+    for r in res_a + res_b:
+        assert r.content == "result"
+        assert r.status != "error"
+    assert len(guard_notifies) == 2
+    tids = {tid for _, tid in guard_notifies}
+    assert tids == {"a", "b"}
 
 
-def test_stagnation_guard_async_path():
+def test_stagnation_guard_async_path(guard_notifies):
     import asyncio
 
     mw = resilience.StagnationGuardMiddleware()
@@ -1052,13 +1409,14 @@ def test_stagnation_guard_async_path():
 
     results = asyncio.run(run())
     assert len(executed) == 7
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
-    assert results[6].status != "error"
+    for r in results:
+        assert r.content == "result"  # 异步路径同样零追加
+        assert r.status != "error"
+    assert len(guard_notifies) == 3  # streak 4/5/6 各一次
+    assert "4 次" in guard_notifies[0][0]
 
 
-def test_stagnation_guard_changchun_report_regression():
+def test_stagnation_guard_changchun_report_regression(guard_notifies):
     mw = resilience.StagnationGuardMiddleware()
     make = _stagnation_requests()
     executed = 0
@@ -1085,18 +1443,20 @@ def test_stagnation_guard_changchun_report_regression():
         for qq in seq
     ]
     assert executed == 9
-    assert results[4].content.endswith(
-        resilience.STAGNATION_SOFT_GUIDANCE.format(n=4, tool="quick_search")
-    )
     for r in results:
+        assert r.content == "result"  # #347: 上下文只留真实信息
         assert r.status != "error"
+    # streak 4..8 各通知一次（与旧行为同频，仅通道从结果文本换成用户侧）
+    assert len(guard_notifies) == 5
+    assert "4 次" in guard_notifies[0][0]
+    assert "8 次" in guard_notifies[-1][0]
 
 
 # ---------------------------------------------------------------- 无进展守卫（NoProgressGuard，执行韧性四期）
 
 
-def test_no_progress_guard_soft_guidance_on_tenth_no_output():
-    """连续 10 次空输出（<no output>）→ 第 10 次结果尾部追加 harness 提醒；1-9 次原样；永不拦截。"""
+def test_no_progress_guard_user_notify_on_tenth_no_output(guard_notifies):
+    """连续 10 次空输出（<no output>）→ 第 10 次触发用户侧通知；1-9 次零通知；结果零追加；永不拦截。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     executed = []
@@ -1110,15 +1470,16 @@ def test_no_progress_guard_soft_guidance_on_tenth_no_output():
         for _ in range(10)
     ]
     assert len(executed) == 10, "全部真实执行（永不拦截）"
-    for r in results[:9]:
-        assert "无进展提醒" not in r.content
-    assert results[9].content.endswith(
-        resilience.NO_PROGRESS_SOFT_GUIDANCE.format(n=10, tool="execute")
-    )
+    for r in results:
+        assert r.content == "<no output>"  # #347: 提醒退出工具结果
+    assert len(guard_notifies) == 1
+    msg, tid = guard_notifies[0]
+    assert "execute" in msg and "10 次" in msg
+    assert tid == "default"
 
 
-def test_no_progress_guard_soft_guidance_on_repeated_identical_results():
-    """相同非空结果：首调不算无进展，第 11 次调用提醒（n=10）；永不拦截。"""
+def test_no_progress_guard_user_notify_on_repeated_identical_results(guard_notifies):
+    """相同非空结果：首调不算无进展，第 11 次调用通知（n=10）；永不拦截。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     executed = []
@@ -1132,15 +1493,14 @@ def test_no_progress_guard_soft_guidance_on_repeated_identical_results():
         for i in range(11)
     ]
     assert len(executed) == 11
-    for r in results[:10]:
-        assert "无进展提醒" not in r.content
-    assert results[10].content.endswith(
-        resilience.NO_PROGRESS_SOFT_GUIDANCE.format(n=10, tool="quick_search")
-    )
+    for r in results:
+        assert r.content == "result"
+    assert len(guard_notifies) == 1
+    assert "10 次" in guard_notifies[0][0]
 
 
-def test_no_progress_guard_progress_resets_streak():
-    """空→空→全新非空结果（清零）→空：第二次空 streak=1，全程无提醒。"""
+def test_no_progress_guard_progress_resets_streak(guard_notifies):
+    """空→空→全新非空结果（清零）→空：第二次空 streak=1，全程无通知。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     contents = iter(["<no output>", "<no output>", "fresh data", "<no output>"])
@@ -1157,11 +1517,12 @@ def test_no_progress_guard_progress_resets_streak():
     ]
     assert executed == 4
     for r in results:
-        assert "无进展提醒" not in r.content
+        assert r.content in ("<no output>", "fresh data")
+    assert guard_notifies == []
 
 
-def test_no_progress_guard_thread_isolation():
-    """streak 按 thread 隔离：A 第 10 次出提醒且全程真实执行，B 同工具首调无提醒。"""
+def test_no_progress_guard_thread_isolation(guard_notifies):
+    """streak 按 thread 隔离：A 第 10 次出通知且全程真实执行，B 同工具首调无通知。"""
     mw = resilience.NoProgressGuardMiddleware()
     make_a = _stagnation_requests(thread_id="a")
     make_b = _stagnation_requests(thread_id="b")
@@ -1173,18 +1534,18 @@ def test_no_progress_guard_thread_isolation():
         mw.wrap_tool_call(make_a("execute", {"command": "x"}), handler)
         for _ in range(10)
     ]
-    assert res_a[9].content.endswith(
-        resilience.NO_PROGRESS_SOFT_GUIDANCE.format(n=10, tool="execute")
-    )
     for r in res_a:
+        assert r.content == "<no output>"
         assert r.status != "error"
+    assert len(guard_notifies) == 1
+    assert guard_notifies[0][1] == "a"
     r_b = mw.wrap_tool_call(make_b("execute", {"command": "x"}), handler)
     assert r_b.status != "error"
-    assert "无进展提醒" not in r_b.content
+    assert len(guard_notifies) == 1  # B 首调不触发
 
 
-def test_no_progress_guard_tool_isolation():
-    """streak 按工具名隔离：execute 攒满 4，read_file 首调不受影响。"""
+def test_no_progress_guard_tool_isolation(guard_notifies):
+    """streak 按工具名隔离：execute 攒到阈值前，read_file 首调不受影响。"""
     mw = resilience.NoProgressGuardMiddleware()
     make = _stagnation_requests()
     executed = []
@@ -1201,7 +1562,8 @@ def test_no_progress_guard_tool_isolation():
     r = mw.wrap_tool_call(make("read_file", {"file_path": "f.md"}), handler)
     assert "read_file" in executed
     assert r.status != "error"
-    assert "无进展提醒" not in r.content
+    assert r.content == "file data"
+    assert guard_notifies == []
 
 
 # ---------------------------------------------------------------------------

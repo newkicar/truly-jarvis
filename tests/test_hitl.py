@@ -280,3 +280,150 @@ def test_cli_prompt_action_review_note() -> None:
         )
     assert res2 == {"decision": "approve"}
     assert "[proxy-review]" not in out2.getvalue()
+
+
+# ---------------------------------------------------------------- #347 doom 守卫 HITL 询问端到端
+
+
+class DoomFake(BaseChatModel):
+    """前 5 轮返回同一 execute tool call（同参失败连击武装 doom），第 6 轮起收工。"""
+
+    calls: int = 0
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= 5:
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": "execute",
+                                    "args": {"command": _DOOM_CMD},
+                                    "id": f"doom-{self.calls}",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    )
+                ]
+            )
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="done"))])
+
+    @property
+    def _llm_type(self) -> str:
+        return "doom-fake"
+
+
+# 跨平台必败命令（exit 1）：deepagents execute 报 "[Command failed with exit code 1]"
+_DOOM_CMD = 'python -c "import sys; sys.exit(1)"'
+
+
+def _doom_workdir():
+    """自建 scratch 目录（测试纪律：新测试禁用 tmp_path）。"""
+    import os
+    import uuid
+    from pathlib import Path
+
+    d = Path(os.getcwd()) / ".scratch" / "issue347-e2e" / uuid.uuid4().hex[:10]
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _doom_agent_and_state(monkeypatch):
+    """doom E2E 装配：execute=allow（权限门不干扰）+ doom_hitl 标记（交互前端）。"""
+    import src.cli_approval as cli_approval
+    import src.permissions as permissions
+
+    workdir = _doom_workdir()
+    cfg = replace(make_fake_config(workdir), permissions={"execute": "allow"})
+    model = DoomFake()
+    # 与 main.py/GUI 同款装配：build_permission_interrupts 产出完整 state，再登记 doom 标记
+    _, state = permissions.build_permission_interrupts(
+        {"execute": "allow"}, hooks={}, project_root=workdir
+    )
+    permissions.enable_doom_hitl(state)
+    agent = build_agent(cfg, model=model, permission_state=state)
+    # #199/#302: 模拟交互终端 + 审批输入（与既有 HITL E2E 同 stub 面）
+    monkeypatch.setattr(cli_approval, "is_noninteractive_stdin", lambda: False)
+    return agent, model, state, cli_approval
+
+
+def test_doom_hitl_interrupt_triggers_and_resumes_approve(monkeypatch):
+    """AC 端到端：同参连发达阈值 → interrupt 上浮（action_requests + note 注记）→
+    CLI 批准 → Command(resume) 续跑 → 工具真实执行、回合收工。"""
+    agent, model, state, cli_approval = _doom_agent_and_state(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+
+    config = {"configurable": {"thread_id": "doom-approve"}, "recursion_limit": 40}
+    stream = agent.stream_events(
+        {"messages": [{"role": "user", "content": "反复执行同一命令"}]},
+        version="v3",
+        config=config,
+    )
+    for _kind, _item in stream.interleave("messages", "tool_calls", "subagents"):
+        pass
+
+    assert stream.interrupted, "doom 达阈值应触发询问中断"
+    assert stream.interrupts, "应有中断信息"
+    value = stream.interrupts[0].value
+    action = value["action_requests"][0]
+    assert action["name"] == "execute"
+    assert action["args"] == {"command": _DOOM_CMD}
+    assert "已同参连发" in action["note"], "note 携带 doom 上下文"
+
+    resume = cli_approval.cli_handle_interrupts(stream.interrupts, permission_state=state)
+    assert resume is not None
+    assert resume["decisions"][0]["type"] == "approve"
+
+    from langgraph.types import Command
+
+    stream2 = agent.stream_events(Command(resume=resume), version="v3", config=config)
+    texts = []
+    for kind, item in stream2.interleave("messages", "tool_calls", "subagents"):
+        if kind == "messages":
+            texts.extend(item.text)
+    assert not stream2.interrupted, "批准后回合应收工"
+    assert "done" in "".join(texts)
+    assert model.calls == 6, "5 次失败 + 批准后放行 1 次 + 收工轮"
+
+
+def test_doom_hitl_reject_yields_user_stop_and_turn_completes(monkeypatch):
+    """AC 端到端：拒绝 → 模型收到明确标注用户叫停的结果（非伪造工具错误），回合收工。"""
+    agent, model, state, cli_approval = _doom_agent_and_state(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+
+    config = {"configurable": {"thread_id": "doom-reject"}, "recursion_limit": 40}
+    stream = agent.stream_events(
+        {"messages": [{"role": "user", "content": "反复执行同一命令"}]},
+        version="v3",
+        config=config,
+    )
+    for _kind, _item in stream.interleave("messages", "tool_calls", "subagents"):
+        pass
+    assert stream.interrupted
+
+    resume = cli_approval.cli_handle_interrupts(stream.interrupts, permission_state=state)
+    assert resume["decisions"][0]["type"] == "reject"
+
+    from langgraph.types import Command
+
+    stream2 = agent.stream_events(Command(resume=resume), version="v3", config=config)
+    texts = []
+    for kind, item in stream2.interleave("messages", "tool_calls", "subagents"):
+        if kind == "messages":
+            texts.extend(item.text)
+    assert not stream2.interrupted
+    assert "done" in "".join(texts), "拒绝后回合应收工（模型看到叫停结果后收手）"
+
+    # 最终状态含明确标注用户叫停的 ToolMessage
+    snap = agent.get_state(config)
+    tool_texts = [
+        str(m.content) for m in snap.values.get("messages", []) if m.__class__.__name__ == "ToolMessage"
+    ]
+    assert any("用户叫停" in t and "不是工具故障" in t for t in tool_texts)

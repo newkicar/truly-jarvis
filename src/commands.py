@@ -135,20 +135,31 @@ class ToolInvocation:
     path: str
     args: dict
     requester: dict | None = None
+    #347: 审批注记（中断 payload 的 note 键，如 doom 守卫「已同参连发 N 次」）；
+    # 前端有注记通道即显示，None 不显示。常规权限审批无此键。
+    note: str | None = None
 
     @classmethod
     def from_action(cls, action: dict, requester: dict | None = None) -> "ToolInvocation":
         """从 stream.interrupts 的 action_requests 项构造。
 
         ①c: requester 取中断 payload 的 "requester"（{subagent_name, task_desc}），
-        供审批卡片展示请求方（子代理）与 proxy 裁决层注入；主线调用为 None。"""
+        供审批卡片展示请求方（子代理）与 proxy 裁决层注入；主线调用为 None。
+        #347: note 取 action 项的 "note" 键（doom 守卫询问上下文），无则 None。"""
         name = action.get("name", "?")
         args = action.get("args", {})
         if name == "execute":
             path = str(args.get("command", args.get("cmd", "")))
         else:
             path = str(args.get("file_path", args.get("path", "")))
-        return cls(name=name, path=path, args=args, requester=requester)
+        note = action.get("note")
+        return cls(
+            name=name,
+            path=path,
+            args=args,
+            requester=requester,
+            note=str(note) if note else None,
+        )
 
 
 from src.project_paths import get_project_root  # noqa: E402

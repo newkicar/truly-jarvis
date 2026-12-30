@@ -1847,3 +1847,21 @@ async def test_permission_modal_loss_rescues_hang():
         app.pop_screen()
         result = await asyncio.wait_for(task, timeout=3)
         assert result is None, "异常销毁后等待方未在 3s 内解决（回合将永久挂起）"
+
+
+@pytest.mark.asyncio
+async def test_guard_notifier_lifecycle():
+    """#347 守卫降噪：on_mount 登记守卫通知器、卸载注销；toast 走 markup=False。"""
+    from src import resilience
+
+    app = JarvisApp(None, FakeAgent(), {"default": "ask", "tools": {}})
+    async with app.run_test() as pilot:
+        assert app._guard_notify in resilience._guard_notifiers, "on_mount 未登记守卫通知器"
+        calls = []
+        app.notify = lambda message, **kw: calls.append((message, kw))
+        app._guard_notify("[守卫] execute 已近似连发 4 次", "t1")
+        assert calls and calls[0][0].startswith("[守卫]")
+        # [守卫] 方括号前缀必须走纯文本通道（Rich markup 解析会炸/吞字）
+        assert calls[0][1].get("markup") is False
+        await pilot.pause()
+    assert app._guard_notify not in resilience._guard_notifiers, "卸载未注销守卫通知器"
