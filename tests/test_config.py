@@ -20,6 +20,7 @@ from src.config import (
     load_config,
     parse_env_file,
     parse_env_text,
+    resolve_model_small,
     resolve_proxy_review,
     resolve_proxy_tiers,
     save_auto_compaction,
@@ -974,6 +975,84 @@ def test_load_config_mcp_enabled_non_bool_falls_back_true():
         jf = _write_json(base, {"mcp_enabled": "yes"})
         cfg = load_config(env_file=env, json_file=jf)
         assert cfg.mcp_enabled is True
+    finally:
+        _restore_home(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# #363: model.small 杂务小模型解析（resolve_model_small 纯函数 + load_config 接线）
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_model_small_unset_returns_empty():
+    """#363 AC④: 未配置（None）→ {}（缺省合法，杂务照走主模型）。"""
+    assert resolve_model_small(None) == {}
+
+
+def test_resolve_model_small_non_dict_warns_empty(caplog):
+    """#363: 非 dict（如裸字符串）→ warning + {}（坏值不阻断启动）。"""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve_model_small("small-x") == {}
+    assert any("model.small" in r.getMessage() for r in caplog.records)
+
+
+def test_resolve_model_small_full_object():
+    """#363: 完整对象 → 三键齐；model_id strip、reasoning_effort 大小写归一。"""
+    out = resolve_model_small({"model_id": " s ", "temperature": 0.3, "reasoning_effort": "MEDIUM"})
+    assert out == {"model_id": "s", "temperature": 0.3, "reasoning_effort": "medium"}
+
+
+def test_resolve_model_small_defaults_temperature_none_effort_low():
+    """#363: 只给 model_id → temperature None（不传该参数）、reasoning_effort 缺省 low。"""
+    out = resolve_model_small({"model_id": "s"})
+    assert out == {"model_id": "s", "temperature": None, "reasoning_effort": "low"}
+
+
+def test_resolve_model_small_temperature_bad_values():
+    """#363: temperature 同 #344 语义——bool 排除、非数值 → None；int 归一 float；数字字符串宽容。"""
+    assert resolve_model_small({"model_id": "s", "temperature": True})["temperature"] is None
+    assert resolve_model_small({"model_id": "s", "temperature": "abc"})["temperature"] is None
+    assert resolve_model_small({"model_id": "s", "temperature": 1})["temperature"] == 1.0
+    assert resolve_model_small({"model_id": "s", "temperature": "0.7"})["temperature"] == 0.7
+
+
+def test_resolve_model_small_bad_effort_falls_back_low(caplog):
+    """#363: reasoning_effort 非法（值域外/非字符串）→ 回落 low + warning。"""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve_model_small({"model_id": "s", "reasoning_effort": "ultra"})["reasoning_effort"] == "low"
+        assert resolve_model_small({"model_id": "s", "reasoning_effort": 123})["reasoning_effort"] == "low"
+    assert sum(1 for r in caplog.records if "reasoning_effort" in r.getMessage()) >= 2
+
+
+def test_resolve_model_small_missing_or_empty_model_id(caplog):
+    """#363: model_id 缺失/空白 → warning + {}（杂务走主模型）。"""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve_model_small({}) == {}
+        assert resolve_model_small({"model_id": "   "}) == {}
+    assert sum(1 for r in caplog.records if "model_id" in r.getMessage()) >= 2
+
+
+def test_load_config_model_small_wiring():
+    """#363: jarvis.json model.small → cfg.model_small；未配置 → {}（AC④）。"""
+    base = _fresh_dir()
+    old = _isolated_home(base)
+    try:
+        env = _write_min_env(base)
+        jf = _write_json(base, {"model": {"small": {"model_id": "s", "temperature": 0.2}}})
+        cfg = load_config(env_file=env, json_file=jf)
+        assert cfg.model_small["model_id"] == "s"
+        assert cfg.model_small["temperature"] == 0.2
+        assert cfg.model_small["reasoning_effort"] == "low"  # 缺省 low
+        jf2 = _write_json(base, {})
+        cfg2 = load_config(env_file=env, json_file=jf2)
+        assert cfg2.model_small == {}  # 未配置 = 空 dict（旧行为）
     finally:
         _restore_home(old)
         shutil.rmtree(base, ignore_errors=True)

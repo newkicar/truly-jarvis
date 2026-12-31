@@ -5,8 +5,8 @@ sessions.json（项目级，gitignore；schema）::
     { "<thread_id>": { "title": "修复登录 401", "ai_generated": true } }
 
 - 标签解析：注册表短名 > 首条用户消息截 18 字（commands.session_label）> thread_id。
-- AI 命名：首轮 finalize 后后台生成（generate_session_name，用 agent._jarvis_model
-  小 prompt）；失败/超时静默回落摘要名，不崩。
+- AI 命名：首轮 finalize 后后台生成（generate_session_name，优先 agent._jarvis_small_model、
+  未配置/失败回落 agent._jarvis_model，小 prompt）；失败/超时静默回落摘要名，不崩。
 - 可删：注册表缺失/损坏 = 全回落摘要，不崩。
 """
 from __future__ import annotations
@@ -123,13 +123,24 @@ def clean_name_reply(raw: str) -> str | None:
     return line[:16]
 
 
-def generate_session_name(model: Any, user_text: str) -> str | None:
-    """后台命名：小 prompt 单次调用；异常/空 → None（静默回落，不崩）。"""
-    if model is None:
+def generate_session_name(model: Any, user_text: str, *, small_model: Any = None) -> str | None:
+    """后台命名：小 prompt 单次调用；异常/空 → None（静默回落，不崩）。
+
+    #363: small_model 配置时优先调用，调用失败 → 回落主模型（model）；都失败 → None。
+    空回复不算失败：仍走 clean_name_reply → None（摘要名回落），不额外打扰主模型。
+    """
+    if model is None and small_model is None:
         return None
-    try:
-        reply = model.invoke(session_naming_prompt(user_text))
-    except Exception:  # noqa: BLE001 — 命名是增强，绝不阻塞/炸主流程
+    reply = None
+    for candidate in (small_model, model):
+        if candidate is None:
+            continue
+        try:
+            reply = candidate.invoke(session_naming_prompt(user_text))
+            break
+        except Exception:  # noqa: BLE001 — 命名是增强，绝不阻塞/炸主流程
+            continue
+    if reply is None:
         return None
     text = getattr(reply, "content", None)
     if isinstance(text, list):  # 多模态 content 块

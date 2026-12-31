@@ -229,3 +229,89 @@ def test_wrap_model_call_full_path():
     assert ev["summary_message"] is summary_msg
     assert "HEAD-0" not in model.calls[0]
     assert "H1" in model.calls[0]
+
+
+# ---------------------------------------------------------------------------
+# #363: 杂务小模型（summary_model 注入 + 失败回落主模型）
+# ---------------------------------------------------------------------------
+
+
+class _RaisingModel:
+    """必抛异常的小模型（回落路径用；with_retry 返回自身，与 _FakeModel 同纪律）。"""
+
+    def __init__(self):
+        self._llm_type = "raising-fake"
+        self.profile = None
+        self.calls = 0
+
+    def with_retry(self, *args, **kwargs):
+        return self
+
+    def invoke(self, prompt, config=None, **kwargs):
+        self.calls += 1
+        raise RuntimeError("small down")
+
+    async def ainvoke(self, prompt, config=None, **kwargs):
+        self.calls += 1
+        raise RuntimeError("small down")
+
+
+def test_small_model_preferred_for_summary():
+    """#363 AC③: 配置小模型 → 摘要调用走小模型（主模型零调用，mock 断言）。"""
+    main = _FakeModel()
+    small = _FakeModel()
+    mw = KeepFirstCompactionMiddleware(main, backend=_FakeBackend(), summary_model=small)
+    out = mw._create_summary(_msgs())
+    assert len(small.calls) == 1
+    assert main.calls == []
+    assert "SUMMARY" in out
+
+
+def test_small_model_failure_falls_back_to_main():
+    """#363 AC③: 小模型调用失败 → 回落主模型，压缩照常成功。"""
+    main = _FakeModel()
+    small = _RaisingModel()
+    mw = KeepFirstCompactionMiddleware(main, backend=_FakeBackend(), summary_model=small)
+    out = mw._create_summary(_msgs())
+    assert small.calls == 1
+    assert len(main.calls) == 1
+    assert "SUMMARY" in out
+
+
+def test_no_small_model_old_behavior():
+    """#363 AC④: 未配置 summary_model → 仅主模型（与旧行为一字不差）。"""
+    main = _FakeModel()
+    mw = KeepFirstCompactionMiddleware(main, backend=_FakeBackend())
+    assert mw._small_summary_model is None
+    mw._create_summary(_msgs())
+    assert len(main.calls) == 1
+
+
+def test_async_small_model_and_fallback():
+    """#363: async 路径同语义——小模型优先 / 失败回落主模型。"""
+    main = _FakeModel()
+    small = _FakeModel()
+    mw = KeepFirstCompactionMiddleware(main, backend=_FakeBackend(), summary_model=small)
+    out = asyncio.run(mw._acreate_summary(_msgs()))
+    assert len(small.acalls) == 1
+    assert main.acalls == []
+    assert "ASYM" in out
+
+    main2 = _FakeModel()
+    small2 = _RaisingModel()
+    mw2 = KeepFirstCompactionMiddleware(main2, backend=_FakeBackend(), summary_model=small2)
+    out2 = asyncio.run(mw2._acreate_summary(_msgs()))
+    assert small2.calls == 1
+    assert len(main2.acalls) == 1
+    assert "ASYM" in out2
+
+
+def test_factory_passes_summary_model():
+    """#363: 工厂两个分支（auto_compaction / defaults）都透传 summary_model。"""
+    small = _FakeModel()
+    mw = build_compaction_middleware(_FakeModel(), _FakeBackend(), keep_first=1, summary_model=small)
+    assert mw._small_summary_model is small  # with_retry 返回自身（fake 纪律）
+    mw2 = build_compaction_middleware(_FakeModel(), _FakeBackend(), keep_first=1)
+    assert mw2._small_summary_model is None
+    mw3 = build_compaction_middleware(_FakeModel(), _FakeBackend(), summary_model=small)
+    assert mw3._small_summary_model is small

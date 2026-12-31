@@ -24,6 +24,10 @@ LLM 总结。
 链式传播：第二次压缩时，上一条 summary（HumanMessage，lc_source=summarization）本身成为
 新的 head 候选，其中钉住的更早原文随 head 再次逐字传播——首条原文在整个压缩链中不丢。
 
+#363 杂务小模型：工厂接受 summary_model（jarvis.json model.small）——配置后摘要调用
+优先走它（with_retry 包装与上游 _summary_model 同法），调用失败告警回落主模型；
+未配置 = 旧行为（仅主模型）。self.model 恒为主模型（trigger 推导/profile 缺省不变）。
+
 行为开关：
 - keep_first=0 或待裁列表为空 → 空列表占位文案与上游一致（"No previous conversation history."，
   不调 LLM）；
@@ -190,6 +194,20 @@ def _extract_summary_text(msg: Any) -> str:
     return content.strip()
 
 
+def _wrap_summary_model(model: Any) -> Any:
+    """#363: 给注入的小模型套 with_retry（与上游 _summary_model 同重试语义）。
+
+    无 with_retry 方法的 fake、或包装失败 → 原样返回（小模型本体仍可用，不阻塞压缩）。
+    """
+    with_retry = getattr(model, "with_retry", None)
+    if not callable(with_retry):
+        return model
+    try:
+        return with_retry()
+    except Exception:  # noqa: BLE001 - 包装失败降级用原对象
+        return model
+
+
 class KeepFirstCompactionMiddleware(SummarizationMiddleware):
     """压缩时钉住开头 keep_first 条消息（逐字进 summary，不经 LLM）+ #360 七节结构化摘要。
 
@@ -205,6 +223,7 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
         backend: Any,
         keep_first: int = 0,
         dump_dir: str | None = None,
+        summary_model: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(model, backend=backend, **kwargs)
@@ -215,6 +234,13 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
         self.keep_first = max(0, keep_first)
         # #360: 超长工具输出落盘目录（None = 修剪但不落盘，标记行不含路径）
         self.dump_dir = dump_dir
+        # #363: 杂务小模型——配置后摘要调用优先走它，失败回落主模型。
+        # _lc_helper._summary_model 是 with_retry 包装后的主模型（langchain 建），
+        # 原样留存作回落目标；self.model 恒为主模型（trigger/profile 缺省不变）。
+        self._main_summary_model = self._lc_helper._summary_model
+        self._small_summary_model = (
+            _wrap_summary_model(summary_model) if summary_model is not None else None
+        )
 
     @property
     def name(self) -> str:
@@ -318,16 +344,38 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
         return JARVIS_COMPACT_UPDATE_PROMPT.format(previous_summary=old_summary, messages=xml)
 
     def _invoke_summary(self, prompt: Any) -> str:
-        """摘要模型单次调用（metadata 契约与 LC _create_summary 一致）。"""
-        response = self._lc_helper._summary_model.invoke(
+        """摘要模型单次调用（metadata 契约与 LC _create_summary 一致）。
+
+        #363: 配置小模型时先走小模型；异常 → warning + 回落主模型重试一次；
+        主模型失败照旧上抛（旧行为）。nudge 重试路径共用本回落语义。
+        """
+        if self._small_summary_model is not None:
+            try:
+                response = self._small_summary_model.invoke(
+                    prompt,
+                    config={"metadata": {"lc_source": "summarization", **internal_call_metadata()}},
+                )
+                return (getattr(response, "text", "") or "").strip()
+            except Exception:  # noqa: BLE001 - 小模型失败回落主模型，不阻塞压缩
+                logger.warning("#363 小模型摘要调用失败，回落主模型", exc_info=True)
+        response = self._main_summary_model.invoke(
             prompt,
             config={"metadata": {"lc_source": "summarization", **internal_call_metadata()}},
         )
         return (getattr(response, "text", "") or "").strip()
 
     async def _ainvoke_summary(self, prompt: Any) -> str:
-        """摘要模型单次调用（async）。"""
-        response = await self._lc_helper._summary_model.ainvoke(
+        """摘要模型单次调用（async）。#363: 小模型优先，失败回落主模型（与 sync 同语义）。"""
+        if self._small_summary_model is not None:
+            try:
+                response = await self._small_summary_model.ainvoke(
+                    prompt,
+                    config={"metadata": {"lc_source": "summarization", **internal_call_metadata()}},
+                )
+                return (getattr(response, "text", "") or "").strip()
+            except Exception:  # noqa: BLE001 - 小模型失败回落主模型，不阻塞压缩
+                logger.warning("#363 小模型摘要调用失败，回落主模型", exc_info=True)
+        response = await self._main_summary_model.ainvoke(
             prompt,
             config={"metadata": {"lc_source": "summarization", **internal_call_metadata()}},
         )
@@ -390,6 +438,7 @@ def build_compaction_middleware(
     trim_tokens_to_summarize: int | None = None,
     token_counter: Any | None = None,
     dump_dir: str | None = None,
+    summary_model: Any = None,
 ) -> KeepFirstCompactionMiddleware:
     """构造 keep-first 压缩中间件（create_summarization_middleware 的钉头版）。
 
@@ -408,6 +457,8 @@ def build_compaction_middleware(
     #360：truncate_args_settings 一律 None——摘要输入不再截断工具调用参数
     （文件路径/命令完整保留，摘要才能准确写出「改动过的文件」）；超长工具
     *输出* 改走 _trim_one_tool_results 头尾修剪 + dump_dir 落盘（替代关系）。
+    #363：summary_model（杂务小模型）透传实例——配置后摘要调用优先走它、
+    失败回落主模型；未配置 = 旧行为。
     """
     from langchain_core.messages.utils import count_tokens_approximately
 
@@ -425,6 +476,7 @@ def build_compaction_middleware(
             keep_first=keep_first,
             truncate_args_settings=None,
             dump_dir=dump_dir,
+            summary_model=summary_model,
             token_counter=token_counter,
         )
         if trim_tokens_to_summarize is not None:
@@ -439,6 +491,7 @@ def build_compaction_middleware(
         truncate_args_settings=None,
         keep_first=keep_first,
         dump_dir=dump_dir,
+        summary_model=summary_model,
         trim_tokens_to_summarize=trim_tokens_to_summarize,
         token_counter=token_counter,
     )

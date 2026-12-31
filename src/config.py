@@ -183,6 +183,49 @@ SANDBOX_DEFAULTS: dict = {
 }
 
 
+def resolve_model_small(raw: object) -> dict:
+    """解析 jarvis.json model.small 段（#363: 杂务小模型，纯函数）。
+
+    杂务 = 压缩摘要 / GUI 会话命名 / 梦境沉淀 / /compact。语义：
+    - 未配置（None）→ {}（缺省合法、不告警；杂务照走主模型）；
+    - 非 dict → warning + {}（坏值不阻断启动）；
+    - 对象形式 {"model_id": str, "temperature": float|None, "reasoning_effort": str}；
+      model_id 缺失/空白 → warning + {}；
+    - temperature 同 #344 语义（bool 排除、非数值 → None = 不传该参数，
+      数字字符串宽容、int 归一 float）；
+    - reasoning_effort low|medium|high（大小写不敏感），缺省 low（杂务不需要深推理）；
+      非法值回落 low + warning。
+    返回完整 dict（三键齐），不修改入参。
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        logging.warning("model.small 必须为对象(dict)，忽略该段: %r", raw)
+        return {}
+    small_id = str(raw.get("model_id") or "").strip()
+    if not small_id:
+        logging.warning("model.small 缺少 model_id，忽略该段（杂务走主模型）: %r", raw)
+        return {}
+    temperature = raw.get("temperature")
+    if temperature is not None:
+        if isinstance(temperature, bool):
+            logging.warning("model.small.temperature 为布尔，回落缺省不传该参数: %r", temperature)
+            temperature = None
+        else:
+            try:
+                temperature = float(temperature)
+            except (TypeError, ValueError):
+                logging.warning("model.small.temperature 非数值，回落缺省不传该参数: %r", temperature)
+                temperature = None
+    effort = raw.get("reasoning_effort", "low")
+    if not isinstance(effort, str) or effort.strip().lower() not in ("low", "medium", "high"):
+        logging.warning("model.small.reasoning_effort 非法，回落默认 low: %r", effort)
+        effort = "low"
+    else:
+        effort = effort.strip().lower()
+    return {"model_id": small_id, "temperature": temperature, "reasoning_effort": effort}
+
+
 def resolve_sandbox_config(raw: object) -> dict:
     """#126 P4b: jarvis.json sandbox -> full hard-sandbox config (pure fn).
 
@@ -265,6 +308,11 @@ class Config:
     # 编码/干活场景优先想清楚；非法值解析期回落 high + warning。网关对该参数 400 时
     # JarvisChatOpenAI 去掉参数重试一次，见 src/model_client.py）
     reasoning_effort: str = "high"
+    # #363: 杂务小模型（jarvis.json model.small 段，对象形式 {model_id, temperature?,
+    # reasoning_effort?}，resolve_model_small 解析）。缺省未配置 = {} → 压缩摘要/会话命名/
+    # 梦境沉淀//compact 等杂务全走主模型（零行为变化）；配置后杂务优先小模型，
+    # 调用失败自动回落主模型并日志留痕，绝不阻塞主流程。
+    model_small: dict = field(default_factory=dict)
     # tui-ux15: 梦境沉淀（dream 段：enabled/cron，缺省 enabled=True、cron='0 3 * * *'）
     dream: dict[str, object] = field(default_factory=dict)
     # gui15 G2: 自动压缩上下文阈值（token）；>0 时启用 LangChain SummarizationMiddleware
@@ -589,6 +637,10 @@ def load_config(  # noqa: C901
         logging.warning("model.profiles 应为对象，回落空配置: %r", model_profiles_raw)
         model_profiles_raw = {}
 
+    # #363: model.small 杂务小模型段——未配置/坏值 → {}（杂务照走主模型）；
+    # 解析与告警全在 resolve_model_small 内完成，此处不抛异常
+    model_small = resolve_model_small(model_cfg.get("small"))
+
     # 知识库（可选）：javis.json `knowledge_base` 优先，兼容旧键 `obsidian_vault`；
     # 空字符串 / null / 两键均缺省 → None（本次会话没有 /vault/）。
     kb_raw = data.get("knowledge_base", data.get("obsidian_vault"))
@@ -874,6 +926,7 @@ def load_config(  # noqa: C901
         reasoning_passthrough=reasoning_passthrough,
         temperature=temperature,
         reasoning_effort=reasoning_effort,
+        model_small=model_small,
         mode=mode_raw,
         model_profiles=model_profiles_raw,
         dream=dream_cfg,

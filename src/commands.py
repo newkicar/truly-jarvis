@@ -1062,6 +1062,18 @@ def _snapshot_doctor_line(config) -> str:
     return "自动快照: 不可用（项目目录非 git 仓库；自动快照跳过，/undo 回落消息层撤回）"
 
 
+def _small_model_doctor_lines(config) -> list[str]:
+    """#363: /doctor 杂务小模型行（仅 model.small 配置时输出；未配置 = 报告零差异）。"""
+    small = getattr(config, "model_small", None) or {}
+    small_id = str(small.get("model_id") or "").strip()
+    if not small_id:
+        return []
+    temp = small.get("temperature")
+    temp_label = "未设置（网关默认）" if temp is None else f"{float(temp):g}"
+    effort = str(small.get("reasoning_effort") or "low")
+    return [f"小模型:     {small_id}（temperature={temp_label} / reasoning_effort={effort}）"]
+
+
 def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int | None = None) -> str:
     """生成 /doctor 只读诊断报告（CLI/TUI 共用）。"""
     stuck = turn_needs_finalize(agent, thread_id)
@@ -1083,6 +1095,8 @@ def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int |
         f"API Key:    {_mask_secret(config.api_key)}",
         # #344: 生效模型参数（temperature 未设 = 不传该参数；reasoning_effort 缺省 high）
         f"模型参数:   {_model_params_doctor_text(config, agent)}",
+        # #363: 杂务小模型行（仅配置时显示；未配置 = 旧报告零差异）
+        *_small_model_doctor_lines(config),
         mcp_tools_line,
         f"Checkpoint: {config.checkpoint_db}",
         *_checkpoint_highwater_doctor_lines(config, agent),
@@ -1972,6 +1986,8 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
     model = getattr(agent, "_jarvis_model", None)
     if model is None:
         return "无法压缩上下文：模型不可用"
+    # #363: 杂务小模型（配置时压缩摘要优先走它；调用失败回落主模型——主模型失败仍走外层 except）
+    small_model = getattr(agent, "_jarvis_small_model", None)
     head = agent.get_state(thread_config(thread_id))
     messages = (head.values or {}).get("messages") or []
     if len(messages) < 4:
@@ -2040,8 +2056,19 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
 
     summary = ""
     note = ""
+
+    def _invoke_summary_model():
+        """#363: 配置小模型时压缩摘要优先走它；调用失败 → warning + 回落主模型。"""
+        msgs = [SystemMessage(role), HumanMessage(human_text)]
+        if small_model is not None and small_model is not model:
+            try:
+                return small_model.invoke(msgs)
+            except Exception:  # noqa: BLE001 - 小模型失败回落主模型；主模型失败外抛（外层 except 处理）
+                logging.warning("#363 /compact 小模型摘要调用失败，回落主模型", exc_info=True)
+        return model.invoke(msgs)
+
     try:
-        resp = model.invoke([SystemMessage(role), HumanMessage(human_text)])
+        resp = _invoke_summary_model()
         summary = content_text(resp).strip()
         if not summary:
             brief = []

@@ -249,3 +249,71 @@ def test_run_dream_skips_incomplete_threads():
         agent = _mk_agent(FakeModel(mode="distill"), msgs)
         text = dream.run_dream(agent, cfg)
         assert "回顾 1 个会话" in text
+
+
+# --- #363: 杂务小模型（distill/consolidate/run_dream 回落主模型） ---
+
+
+class RaiseModel(BaseChatModel):
+    """必抛异常的模型（回落路径用）。"""
+
+    name: str = "raise"
+
+    @property
+    def _llm_type(self) -> str:
+        return "raise"
+
+    def bind_tools(self, *a, **k):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kw):
+        raise RuntimeError("small down")
+
+
+def test_consolidate_model_failure_falls_back_to_main():
+    """#363 AC③: 小模型调用失败 → 回落主模型，合并照常成功（mock 断言）。"""
+    out = dream.consolidate(
+        RaiseModel(), ["新条目A"], ["旧条目"], fallback_model=FakeModel(mode="json")
+    )
+    assert out == ["新条目A", "B", "7"]
+
+
+def test_consolidate_no_fallback_failure_dedupes():
+    """#363: 无回落对象（未配置小模型）时模型失败 → 顺序去重（旧兜底语义保留）。"""
+    assert dream.consolidate(RaiseModel(), ["x"], ["y", "x"]) == ["x", "y"]
+
+
+def test_consolidate_parse_failure_does_not_retry_fallback():
+    """#363: 解析失败 ≠ 模型失败——不回落重试，仍走 _dedupe_order。"""
+    out = dream.consolidate(
+        FakeModel(mode="bad"), ["x"], ["y"], fallback_model=FakeModel(mode="json")
+    )
+    assert out == ["x", "y"]  # 不是 JSON 合并结果（["新条目A", "B", "7"]）
+
+
+def test_distill_model_failure_falls_back_to_main():
+    """#363: distill 小模型失败 → 回落主模型完成抽取。"""
+    items = dream.distill(
+        RaiseModel(), [HumanMessage(content="hi")], fallback_model=FakeModel(mode="distill")
+    )
+    assert items == ["git pull 是安全只读操作", "用 PowerShell 写文件"]
+
+
+def test_distill_same_model_no_retry():
+    """#363: fallback_model 与 model 同一（未配置小模型）→ 失败直接 []，不白 retry。"""
+    m = RaiseModel()
+    assert dream.distill(m, [HumanMessage(content="hi")], fallback_model=m) == []
+
+
+def test_run_dream_small_model_with_main_fallback():
+    """#363: run_dream 以 _jarvis_small_model 为主、主模型为回落（小败 → 主成）。"""
+    with _fake_cfg() as cfg:
+        msgs = {
+            "t1": [HumanMessage(content="帮我拉取代码"), AIMessage(content="已执行 git pull")],
+            "t2": [HumanMessage(content="写个文件"), AIMessage(content="ok")],
+        }
+        agent = _mk_agent(FakeModel(mode="distill"), msgs)
+        agent._jarvis_small_model = RaiseModel()
+        text = dream.run_dream(agent, cfg)
+        assert "梦境沉淀完成" in text
+        assert dream.load_knowledge(cfg) == ["git pull 是安全只读操作", "用 PowerShell 写文件"]

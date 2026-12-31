@@ -225,3 +225,68 @@ def test_registry_rename_keeps_flags():
     r.rename("t1", "新名")
     e = r.get("t1")
     assert e["title"] == "新名" and e["pinned"] is True  # 改名不掉置顶
+
+
+# ---- #363: 杂务小模型命名（small_model 优先、失败回落主模型） ----
+
+
+def test_generate_session_name_small_model_preferred():
+    import types
+
+    calls = []
+
+    class Small:
+        def invoke(self, prompt):
+            calls.append("small")
+            return types.SimpleNamespace(content="  排查登录  ")
+
+    class Main:
+        def invoke(self, prompt):
+            calls.append("main")
+            return types.SimpleNamespace(content="主模型名")
+
+    name = generate_session_name(Main(), "帮我看下登录为什么失败", small_model=Small())
+    assert name == "排查登录"
+    assert calls == ["small"]  # 主模型零调用（mock 断言）
+
+
+def test_generate_session_name_small_failure_falls_back_to_main():
+    import types
+
+    class Boom:
+        def invoke(self, p):
+            raise RuntimeError("small down")
+
+    class Main:
+        def invoke(self, prompt):
+            return types.SimpleNamespace(content="主模型名")
+
+    assert generate_session_name(Main(), "x", small_model=Boom()) == "主模型名"
+
+
+def test_generate_session_name_both_fail_returns_none():
+    class Boom:
+        def invoke(self, p):
+            raise RuntimeError("down")
+
+    assert generate_session_name(Boom(), "x", small_model=Boom()) is None
+
+
+def test_generate_session_name_empty_small_reply_no_main_retry():
+    """#363: 空回复 ≠ 调用失败——不额外打扰主模型（旧语义保留：静默回落摘要名）。"""
+    import types
+
+    calls = []
+
+    class Empty:
+        def invoke(self, prompt):
+            calls.append("small")
+            return types.SimpleNamespace(content="   ")
+
+    class Main:
+        def invoke(self, prompt):
+            calls.append("main")
+            return types.SimpleNamespace(content="主模型名")
+
+    assert generate_session_name(Main(), "x", small_model=Empty()) is None
+    assert calls == ["small"]

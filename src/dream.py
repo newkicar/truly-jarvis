@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +25,8 @@ from pydantic import BaseModel
 
 from src import commands
 from src.config import Config
+
+logger = logging.getLogger(__name__)
 
 DREAM_DIR = "dream"
 KNOWLEDGE_NAME = "knowledge.md"
@@ -108,27 +111,51 @@ def _dedupe_order(items: list[str], max_items: int = MAX_ITEMS) -> list[str]:
     return out
 
 
-def distill(model, messages: list[BaseMessage], instructions: str | None = None) -> list[str]:
+def _distill_extract(model, messages: list[BaseMessage], instructions: str | None) -> list[str]:
+    """单次 langmem 抽取（异常外抛，由 distill 决定回落策略）。"""
+    from langmem import create_thread_extractor
+
+    extractor = create_thread_extractor(
+        model,
+        schema=DreamItems,
+        instructions=instructions or DEFAULT_DISTILL_INSTRUCTIONS,
+    )
+    out = extractor.invoke({"messages": list(messages)})
+    raw = getattr(out, "items", None) or []
+    return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
+
+
+def distill(
+    model,
+    messages: list[BaseMessage],
+    instructions: str | None = None,
+    fallback_model=None,
+) -> list[str]:
     """langmem schema 抽取蒸馏知识条目；任何失败返回 []（梦境不炸链）。
 
     注意：模型必须支持 ``bind_tools``（ChatOpenAI 原生支持；纯 fake 需自行实现）。
     langmem 无 tool call 时 ``responses`` 为空 → IndexError，属正常「无可沉淀」路径。
+    #363: fallback_model 配置且与 model 不同时，调用失败 → warning + 用主模型重试一次。
     """
     if model is None:
         return []
     try:
-        from langmem import create_thread_extractor
-
-        extractor = create_thread_extractor(
-            model,
-            schema=DreamItems,
-            instructions=instructions or DEFAULT_DISTILL_INSTRUCTIONS,
-        )
-        out = extractor.invoke({"messages": list(messages)})
-        raw = getattr(out, "items", None) or []
-        return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
+        return _distill_extract(model, messages, instructions)
     except Exception:  # noqa: BLE001 - 无 tool call / 模型异常 / 解析失败一律回落 []
+        if fallback_model is not None and fallback_model is not model:
+            logger.warning("#363 distill 小模型调用失败，回落主模型", exc_info=True)
+            try:
+                return _distill_extract(fallback_model, messages, instructions)
+            except Exception:  # noqa: BLE001 - 主模型也失败 → []
+                return []
         return []
+
+
+def _consolidate_invoke(model, prompt: str) -> str:
+    """单次合并模型调用 → 文本（异常外抛，由 consolidate 决定回落策略）。"""
+    resp = model.invoke([SystemMessage(content=prompt)])
+    text = getattr(resp, "content", None)
+    return text if isinstance(text, str) else str(text)
 
 
 def consolidate(
@@ -136,10 +163,13 @@ def consolidate(
     new_items: list[str],
     existing_items: list[str],
     max_items: int = MAX_ITEMS,
+    fallback_model=None,
 ) -> list[str]:
     """合并新蒸馏与现有知识库：优先模型 JSON 合并（去重/冲突以新为准/≤max），
 
     模型缺失或解析失败回落 ``_dedupe_order(新+旧)``（新在前）。
+    #363: 模型**调用失败** → warning + 用 fallback_model（主模型）重试一次；
+    解析失败 ≠ 模型失败，仍走原 _dedupe_order 回落（不重试）。
     """
     combined = list(new_items) + list(existing_items)
     if not combined:
@@ -154,10 +184,17 @@ def consolidate(
         "新知识：\n%s\n现有知识：\n%s"
     ) % (max_items, json.dumps(list(new_items), ensure_ascii=False), json.dumps(list(existing_items), ensure_ascii=False))
     try:
-        resp = model.invoke([SystemMessage(content=prompt)])
-        text = getattr(resp, "content", None)
-        if not isinstance(text, str):
-            text = str(text)
+        text = _consolidate_invoke(model, prompt)
+    except Exception:  # noqa: BLE001 - 模型调用失败：回落主模型或顺序去重
+        if fallback_model is not None and fallback_model is not model:
+            logger.warning("#363 consolidate 小模型调用失败，回落主模型", exc_info=True)
+            try:
+                text = _consolidate_invoke(fallback_model, prompt)
+            except Exception:  # noqa: BLE001 - 主模型也失败 → 顺序去重
+                return _dedupe_order(combined, max_items)
+        else:
+            return _dedupe_order(combined, max_items)
+    try:
         m = re.search(r"\[.*\]", text, re.S)
         if not m:
             raise ValueError("模型输出中无 JSON 数组")
@@ -170,7 +207,7 @@ def consolidate(
         if not items:
             raise ValueError("合并结果为空")
         return _dedupe_order(items, max_items)
-    except Exception:  # noqa: BLE001 - 解析失败/模型异常回落顺序去重
+    except Exception:  # noqa: BLE001 - 解析失败回落顺序去重
         return _dedupe_order(combined, max_items)
 
 
@@ -199,6 +236,8 @@ def run_dream(agent, config: Config, limit: int = 20, tail: int = 100) -> str:
     模型不可用 / 无会话可回顾 → 返回说明文案，不抛异常、不动文件。
     """
     model = getattr(agent, "_jarvis_model", None)
+    # #363: 杂务小模型优先（与压缩摘要同语义）；未配置 → 照走主模型
+    small_model = getattr(agent, "_jarvis_small_model", None)
     existing = load_knowledge(config)
     if model is None:
         return f"梦境沉淀失败：模型不可用，本次未沉淀（知识库现有 {len(existing)} 条）"
@@ -218,8 +257,11 @@ def run_dream(agent, config: Config, limit: int = 20, tail: int = 100) -> str:
 
     msgs = sanitize_messages(msgs) or msgs
 
-    new_items = distill(model, msgs)
-    final_items = consolidate(model, new_items, existing)
+    # #363: 杂务优先小模型、调用失败回落主模型（model）；未配置时 primary=model，
+    # distill/consolidate 的 fallback 守卫（is not model）自动短路，零额外调用
+    primary = small_model if small_model is not None else model
+    new_items = distill(primary, msgs, fallback_model=model)
+    final_items = consolidate(primary, new_items, existing, fallback_model=model)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     if not new_items and final_items == existing:
