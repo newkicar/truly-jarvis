@@ -61,13 +61,14 @@ def _no_code_interpreter(monkeypatch):
 
 
 def test_main_role_full_canonical_order(monkeypatch):
-    """main = 全 24 槽规范序本身（CodeInterpreter 依赖在场时）。"""
+    """main = 全 25 槽规范序本身（CodeInterpreter 依赖在场时）。"""
     monkeypatch.setattr(ms, "_CodeInterpreterMiddleware", CodeInterpreterMiddleware)
     prepared = _sentinels(
         "result_guard", "deny", "plan_mode", "side_task_guard",
         "deprecated_guard", "system_context_enforcer", "vault_guard",
         "media_guard", "workspace_file_guard", "compaction", "step_budget",
         "doom_loop", "jarvis_skills", "inbox_snapshot", "message_queue_jump_in",
+        "nested_instructions",
     )
     stack = build_middleware_stack("main", prepared)
     assert _names(stack) == [
@@ -94,9 +95,10 @@ def test_main_role_full_canonical_order(monkeypatch):
         "jarvis_skills",
         "inbox_snapshot",
         "message_queue_jump_in",
+        "nested_instructions",  # #359：嵌套指令按需注入（SystemHead 外一层）
         _T_SYSTEM_HEAD,
     ]
-    assert len(stack) == 24
+    assert len(stack) == 25
 
 
 def test_researcher_role_order():
@@ -213,7 +215,7 @@ def test_missing_keys_skip_slots():
         "deprecated_guard", "system_context_enforcer", "vault_guard",
         "media_guard", "workspace_file_guard", "compaction", "step_budget",
         "doom_loop", "jarvis_skills", "inbox_snapshot", "message_queue_jump_in",
-        "CodeInterpreterMiddleware",
+        "nested_instructions", "CodeInterpreterMiddleware",
     ):
         assert absent not in names, absent
 
@@ -272,10 +274,10 @@ def test_unknown_role_raises():
 
 
 def test_registry_slot_count_and_role_coverage():
-    """规范序 24 槽；每角色成员集 = 重排表（防手滑增删成员）。"""
-    assert len(ms._SLOTS) == 24
+    """规范序 25 槽；每角色成员集 = 重排表（防手滑增删成员）。"""
+    assert len(ms._SLOTS) == 25
     keys = [s.key for s in ms._SLOTS]
-    assert len(set(keys)) == 24  # 键唯一（prepared 查找无歧义）
+    assert len(set(keys)) == 25  # 键唯一（prepared 查找无歧义）
     expected = {
         "main": set(keys),
         "researcher": {"boundary", "execute_workdir", "result_guard", "sanitize", "deny",

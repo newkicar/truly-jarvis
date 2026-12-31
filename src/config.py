@@ -325,6 +325,9 @@ class Config:
     # #345 第三步：指令文件（AGENTS.md）单文件体积护栏 KB（jarvis.json instructions.max_kb）；
     # 超限截断注入 + 显式标记 + 启动告警（文件本身不改）
     instructions_max_kb: int = 32
+    # #359：嵌套 AGENTS.md 按需注入（jarvis.json instructions.nested，缺省开）——
+    # 文件工具触及项目文件时注入其目录链指令；off = 不挂中间件 = 行为与现状一致
+    instructions_nested: bool = True
     # #346: 工作模式（jarvis.json 顶层 mode：assistant 缺省 / coding 编码模式——
     # 短提示词 + 工具裁剪 + explore/general 子代理）；/mode 运行时切换不写盘
     mode: str = "assistant"
@@ -693,6 +696,11 @@ def load_config(  # noqa: C901
     if instructions_max_kb <= 0:
         logging.warning("instructions.max_kb 应为正整数，回落缺省 32: %r", instructions_max_kb)
         instructions_max_kb = 32
+    # #359: 嵌套指令按需注入开关（缺省开；非布尔回落 True，share_agent_skills 同款容错）
+    instructions_nested = instructions_cfg.get("nested", True)
+    if not isinstance(instructions_nested, bool):
+        logging.warning("instructions.nested 非布尔，回落默认 True: %r", instructions_nested)
+        instructions_nested = True
 
     try:
         auto_compaction = int(data.get("auto_compaction", 0) or 0)
@@ -850,6 +858,7 @@ def load_config(  # noqa: C901
         models=models,
         memory_inject=memory_inject,
         instructions_max_kb=instructions_max_kb,
+        instructions_nested=instructions_nested,
     )
     ensure_user_home()
     set_runtime_project_root(cfg.project_root)

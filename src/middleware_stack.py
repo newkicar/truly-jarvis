@@ -194,6 +194,13 @@ _SLOTS: tuple[_Slot, ...] = (
         "子代理无 queue 概念，仅主代理且 jump_in_registry 非 None 时挂",
     ),
     _Slot(
+        "nested_instructions", _MAIN, "prepared", None,
+        "嵌套指令按需注入（#359）：wrap_tool_call 观察文件工具实际执行成功 → "
+        "before_model 注入该目录链 AGENTS.md（SystemMessage+来源标记，SystemHead "
+        "最内合并进唯一 system 头）；仅主代理（子代理无 SystemHead）；"
+        "instructions.nested=false = 缺键跳过",
+    ),
+    _Slot(
         "system_head", _MAIN, "fresh", SystemHeadMiddleware,
         "400 自愈（双 System 硬规则）殿后最内层：散落 SystemMessage（side 边界/compact 摘要）"
         "模型调用时合并进唯一 system 头，不写历史（#181）",

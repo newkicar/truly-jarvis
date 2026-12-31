@@ -969,6 +969,10 @@ def _build_middleware_stack(
         **({} if jump_in_registry is None else {
             "message_queue_jump_in": _build_jump_in_middleware(jump_in_registry, permission_state),
         }),
+        # #359: 嵌套指令按需注入（instructions.nested 缺省开；off = 缺键 = 槽跳过 = 现状行为）
+        **({} if not getattr(config, "instructions_nested", True) else {
+            "nested_instructions": _build_nested_instructions_middleware(config, permission_state),
+        }),
         # guards dict 六件（#181 诚实 seam，_build_guard_middlewares 原样）：
         # result_guard / media_guard / inbox_snapshot / deprecated_guard /
         # system_context_enforcer / vault_guard（None 值 = 该槽跳过）
@@ -1001,6 +1005,13 @@ def _build_jump_in_middleware(jump_in_registry, permission_state):
     from src.jump_in_queue import MessageQueueJumpInMiddleware
 
     return MessageQueueJumpInMiddleware(jump_in_registry, permission_state)
+
+
+def _build_nested_instructions_middleware(config, permission_state):
+    """#359: 嵌套指令按需注入实例（仅主代理；台账落共享 permission_state 线程分片）。"""
+    from src.nested_instructions import NestedInstructionsMiddleware
+
+    return NestedInstructionsMiddleware(config, permission_state)
 
 
 def _build_system_prompt(config, profile_spec, memory_index_text: str = "", mode: str = "assistant"):
