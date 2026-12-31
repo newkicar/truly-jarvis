@@ -48,14 +48,22 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 # 仅 _ASSISTANT_MAIN_TOOLS 快照更新；提示词/纪律/描述三哈希不受影响。
 # #376：task 描述增 dev/verify/merge 工作流角色指引（何时用哪个角色 + 派活
 # prompt 必含验收标准与 worktree 路径）——OVERRIDES 哈希四次更新；
+# #379：主代理工具清单增合并队列 ×5（pr_status/ci_wait/merge_queue_enqueue/
+# merge_queue_list/merge_queue_run，助手/编码两模式注入）——仅
+# _ASSISTANT_MAIN_TOOLS 快照 + coding 内联清单更新；提示词/纪律/描述三哈希不变。
 # prompt/suffix 未动，两哈希不变。
 _ASSISTANT_PROMPT_SHA = "bb7c12490cf22258a86e8094eef3d45f3c12464eec485fc5d990941946e85421"
 _ASSISTANT_SUFFIX_SHA = "1a38132b332eccfe2722283b2a2ba82701287250183a65392a40185930d5476d"
 _ASSISTANT_OVERRIDES_SHA = "d18adea1a84d605ea818e11be3ceb892705a8f92bcb87a57e737c72ebd6b1c35"
 _ASSISTANT_MAIN_TOOLS = [
+    "ci_wait",
     "complete_goal",
     "create_goal",
     "get_goal",
+    "merge_queue_enqueue",
+    "merge_queue_list",
+    "merge_queue_run",
+    "pr_status",
     "question",
     "quick_search",
     "update_goal",
@@ -196,7 +204,8 @@ def test_coding_main_tools_trimmed_mcp_kept():
             )
         ]
         names = sorted(t.name for t in _build_main_tools(case.cfg("coding"), mcp, {}, None, "coding"))
-        assert names == ["git_status", "question", "worktree_create", "worktree_list", "worktree_remove"]
+        # #379: 合并队列 ×5 两模式都注入（coding 模式也在）
+        assert names == ["ci_wait", "git_status", "merge_queue_enqueue", "merge_queue_list", "merge_queue_run", "pr_status", "question", "worktree_create", "worktree_list", "worktree_remove"]
         # 助手模式对照：同一 MCP 注入位，quick_search/goal 仍在
         assistant_names = sorted(
             t.name for t in _build_main_tools(case.cfg(), mcp, {}, None, "assistant")
