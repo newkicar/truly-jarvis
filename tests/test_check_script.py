@@ -3,8 +3,10 @@
 Pin the CI-parity lint contract: the ruff step must be the plain project
 base gate (`ruff check .` per ruff.toml) -- no engineering-kit checker, no
 `--extend-select` / absolute C90 -- and the C901 incremental gate
-(scripts/lint_gate.py) must stay part of the plan. Pure-function tests, no
-subprocess, no tmp_path (repo discipline: local base temp dir is poisoned).
+(scripts/lint_gate.py) must stay part of the plan, and the surface-reminder
+step (scripts/check_surface.py, #364) must stay in the plan for both modes.
+Pure-function tests, no subprocess, no tmp_path (repo discipline: local base
+temp dir is poisoned).
 """
 from __future__ import annotations
 
@@ -48,5 +50,7 @@ def test_complexity_gate_step_retained() -> None:
 def test_modes_only_add_pytest_steps() -> None:
     fast = [name for name, _ in check_script.planned_checks(False, ["tests/a.py"])]
     full = [name for name, _ in check_script.planned_checks(True, [])]
-    assert fast == ["ruff", "complexity-gate", "pytest-targeted"]
-    assert full == ["ruff", "complexity-gate", "pytest-full"]
+    # #364 第三轮：surface-reminder 插在 pytest 步骤之前，fast/full 双模式均在——
+    # 本测试钉「模式间只增 pytest 步骤」，两清单仍仅 pytest 步骤不同（契约语义不变）。
+    assert fast == ["ruff", "complexity-gate", "surface-reminder", "pytest-targeted"]
+    assert full == ["ruff", "complexity-gate", "surface-reminder", "pytest-full"]

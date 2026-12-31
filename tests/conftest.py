@@ -5,6 +5,7 @@ Seam: 把 Config 构造抽到一处，避免 test_agent / test_scheduler 各维�
 """
 import gc
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +66,26 @@ def _clear_empty_turn_counters():
     clear2 = getattr(_goals, "clear_execute_failures", None)
     if clear2 is not None:
         clear2()
+
+
+def stub_subagent_capture(monkeypatch) -> None:
+    """#364: 桩装 create_deep_agent / 真实装配的测试用捕获缝。
+
+    build_agent 经 capture_subagent_middleware 对生产装配响亮失败（桩不真正
+    构建 SubAgentMiddleware → RuntimeError）。该响亮失败语义不软化；桩装配测试
+    显式调用本缝绕过：直通工厂并返回最小假中间件（tools[0].description），满足
+    build_agent 的后续装配检查。真实装配测试（test_background_subagent 等）
+    勿用本缝。
+    """
+    from src import background_subagents
+
+    def _passthrough(create_call):
+        compiled = create_call()
+        fake_tool = SimpleNamespace(name="task", description="fake upstream task tool")
+        return compiled, SimpleNamespace(tools=[fake_tool])
+
+    monkeypatch.setattr(background_subagents, "capture_subagent_middleware", _passthrough)
+
 
 # Issue #256: model-smoke opt-in 门（不用 marker，避免 unknown-mark warning）。
 # 默认（JARVIS_MODEL_SMOKE 未设）tests/test_model_smoke.py 对收集不可见；

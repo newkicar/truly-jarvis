@@ -163,6 +163,7 @@ def test_switch_model_rebuild_fallback_shares_refs(monkeypatch):
         mcp_tools=None,
         jump_in_registry=None,
         profile_spec=None,
+        background_registry=None,
     ):
         built.update(
             {
@@ -174,6 +175,7 @@ def test_switch_model_rebuild_fallback_shares_refs(monkeypatch):
                 "mcp_tools": mcp_tools,
                 "jump_in_registry": jump_in_registry,
                 "profile_spec": profile_spec,
+                "background_registry": background_registry,
             }
         )
         return "NEW_AGENT"
@@ -189,8 +191,8 @@ def test_switch_model_rebuild_fallback_shares_refs(monkeypatch):
     assert built["config"] is ctx.config
     assert built["model"].model_name == "glm-5"
     assert built["model"].reasoning_effort == "low"
-    for k in ("checkpointer", "store", "permission_state", "mcp_tools", "jump_in_registry", "profile_spec"):
-        assert built[k] is getattr(ctx, k), k  # 全引用共享：会话历史与审批状态不丢
+    for k in ("checkpointer", "store", "permission_state", "mcp_tools", "jump_in_registry", "profile_spec", "background_registry"):
+        assert built[k] is getattr(ctx, k), k  # 全引用共享：会话历史与审批状态不丢（#364: 后台注册表同实例透传）
 
 
 def test_switch_model_rebuild_failure(monkeypatch):

@@ -1175,6 +1175,32 @@ def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int |
     return "\n".join(lines)
 
 
+def _cancel_bg_tasks(agent, resolved: str) -> int:
+    """#364: 取消会话在途后台子代理任务（唤醒挂起 + 清子线程 checkpoint + 日志）。"""
+    reg = getattr(agent, "_jarvis_bg_registry", None)
+    if reg is None:
+        return 0
+    try:
+        return reg.cancel_session(resolved)
+    except Exception:  # noqa: BLE001 — 清理尽力而为，不阻断会话删除
+        logging.getLogger(__name__).warning(
+            "background task cancel failed on delete_session (%s)", resolved, exc_info=True
+        )
+        return 0
+
+
+def _delete_session_extras(inbox_count: int, snap_count: int, bg_cancelled: int) -> str:
+    """「一并清理」尾注组装（Inbox 快照 / 文件快照映射 / 后台子代理任务）。"""
+    extras: list[str] = []
+    if inbox_count:
+        extras.append(f"Inbox 快照 {inbox_count} 条")
+    if snap_count:
+        extras.append(f"文件快照映射 {snap_count} 条")
+    if bg_cancelled:
+        extras.append(f"后台子代理任务 {bg_cancelled} 个")
+    return f"（一并清理: {', '.join(extras)}）" if extras else ""
+
+
 def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str | None]:
     """删除指定会话 checkpoint；若删的是当前会话则返回新 thread_id。"""
     if target.startswith("sched-"):
@@ -1196,6 +1222,9 @@ def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str
 
     checkpointer.delete_thread(resolved)
 
+    # #364: 会话删除 → 该会话在途后台子代理任务取消（唤醒挂起 + 清子线程 checkpoint）
+    bg_cancelled = _cancel_bg_tasks(agent, resolved)
+
     from src import inbox_snapshots
 
     root = project_root()
@@ -1205,12 +1234,7 @@ def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str
     from src import usage as _usage
 
     _usage.reset(resolved)
-    extras: list[str] = []
-    if inbox_count:
-        extras.append(f"Inbox 快照 {inbox_count} 条")
-    if snap_count:
-        extras.append(f"文件快照映射 {snap_count} 条")
-    extra_msg = f"（一并清理: {', '.join(extras)}）" if extras else ""
+    extra_msg = _delete_session_extras(inbox_count, snap_count, bg_cancelled)
 
     if resolved == current_thread_id:
         import uuid

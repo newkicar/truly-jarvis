@@ -499,6 +499,70 @@ def _dispatch_decision(
     return "ok"
 
 
+def _prepare_one_action(
+    action,
+    value: dict,
+    *,
+    permission_state: dict | None,
+    thread_id: str,
+    decisions: list[dict],
+) -> tuple[bool, Any]:
+    """弹卡前 hook 裁决（#107 allow/deny 一次定案、不弹卡）。
+
+    返回 ``(resolved, inv)``：resolved=True = hook 已定案（决策已入列，调用方
+    continue）；False = 需弹卡询问（inv 供后续 ask/finish 使用）。
+    #364: 从 _collect_one_action 拆出（同步/异步变体共享，纯代码搬移零语义变化）。
+    """
+    from src.permission_hooks import resolve_permission_hook
+
+    inv = commands.ToolInvocation.from_action(action, requester=value.get("requester"))
+    if permission_state:
+        hook = resolve_permission_hook(
+            permission_state.get("hooks") or [],
+            inv.name,
+            inv.args or {},
+            thread_id=thread_id,
+            project_root=permission_state.get("project_root"),
+        )
+        if _hook_resolution(hook, inv, decisions, thread_id):
+            return True, inv
+    return False, inv
+
+
+def _finish_one_action(
+    result: dict | None,
+    inv,
+    n_remaining: int,
+    *,
+    permission_state: dict | None,
+    on_always_approve,
+    thread_id: str,
+    decisions: list[dict],
+    intents: list[dict] | None = None,
+) -> str:
+    """拿到 ask 结果后的决策分发（同步/异步变体共享；返回 ok/break/abort）。
+
+    #364: 从 _collect_one_action 拆出（纯代码搬移零语义变化）。
+    """
+    _safe_emit("approval_requested", inv.name, thread_id)
+    if result is None:
+        if inv.requester:
+            # ①c: 子代理中断放弃 = 拒绝（同量归一化），不返回 None、不留悬挂审批
+            _abandon_reject(decisions, inv, n_remaining, thread_id)
+            return "break"
+        return "abort"
+    return _dispatch_decision(
+        result,
+        inv,
+        n_remaining,
+        permission_state=permission_state,
+        on_always_approve=on_always_approve,
+        thread_id=thread_id,
+        decisions=decisions,
+        intents=intents,
+    )
+
+
 def _collect_one_action(
     action,
     value: dict,
@@ -513,28 +577,58 @@ def _collect_one_action(
     intents: list[dict] | None = None,
 ) -> str:
     """单条 action 的决策收集；返回 "ok"/"break"（子代理归一化后破内循环）/"abort"（主线放弃）。"""
-    from src.permission_hooks import resolve_permission_hook
-
-    inv = commands.ToolInvocation.from_action(action, requester=value.get("requester"))
-    if permission_state:
-        hook = resolve_permission_hook(
-            permission_state.get("hooks") or [],
-            inv.name,
-            inv.args or {},
-            thread_id=thread_id,
-            project_root=permission_state.get("project_root"),
-        )
-        if _hook_resolution(hook, inv, decisions, thread_id):
-            return "ok"
+    resolved, inv = _prepare_one_action(
+        action,
+        value,
+        permission_state=permission_state,
+        thread_id=thread_id,
+        decisions=decisions,
+    )
+    if resolved:
+        return "ok"
     result = ask_action(inv)
-    _safe_emit("approval_requested", inv.name, thread_id)
-    if result is None:
-        if inv.requester:
-            # ①c: 子代理中断放弃 = 拒绝（同量归一化），不返回 None、不留悬挂审批
-            _abandon_reject(decisions, inv, n_actions - idx, thread_id)
-            return "break"
-        return "abort"
-    return _dispatch_decision(
+    return _finish_one_action(
+        result,
+        inv,
+        n_actions - idx,
+        permission_state=permission_state,
+        on_always_approve=on_always_approve,
+        thread_id=thread_id,
+        decisions=decisions,
+        intents=intents,
+    )
+
+
+async def _collect_one_action_async(
+    action,
+    value: dict,
+    idx: int,
+    n_actions: int,
+    *,
+    ask_action,
+    permission_state: dict | None,
+    thread_id: str,
+    on_always_approve,
+    decisions: list[dict],
+    intents: list[dict] | None = None,
+) -> str:
+    """#364: _collect_one_action 的异步变体（ask_action 为 coroutine 函数）。
+
+    调用方已在 UI 事件循环内（Textual call_from_thread 分发 awaitable 回调），
+    ask 需 await 模态框——同步版的阻塞语义不适用。决策语义逐字一致
+    （共享 _prepare_one_action / _finish_one_action / _dispatch_decision）。
+    """
+    resolved, inv = _prepare_one_action(
+        action,
+        value,
+        permission_state=permission_state,
+        thread_id=thread_id,
+        decisions=decisions,
+    )
+    if resolved:
+        return "ok"
+    result = await ask_action(inv)
+    return _finish_one_action(
         result,
         inv,
         n_actions - idx,
@@ -575,6 +669,51 @@ def collect_interrupt_decisions(
         n_actions = len(value.get("action_requests", []))
         for idx, action in enumerate(value.get("action_requests", [])):
             outcome = _collect_one_action(
+                action,
+                value,
+                idx,
+                n_actions,
+                ask_action=ask_action,
+                permission_state=permission_state,
+                thread_id=thread_id,
+                on_always_approve=on_always_approve,
+                decisions=decisions,
+                intents=intents,
+            )
+            if outcome == "abort":
+                return None
+            if outcome == "break":
+                break
+    payload: dict = {"decisions": decisions}
+    if intents:
+        payload[_ALWAYS_APPROVE_KEY] = intents
+    return payload
+
+
+async def collect_interrupt_decisions_async(
+    interrupts,
+    ask_action: Callable[[commands.ToolInvocation], Any],
+    *,
+    permission_state: dict | None = None,
+    thread_id: str = "",
+    on_always_approve: Callable[[str], None] | None = None,
+) -> dict | None:
+    """#364: collect_interrupt_decisions 的异步变体——ask_action 为 coroutine 函数。
+
+    供后台子代理审批面使用（TUI 后台任务 HITL）：调用方已在 UI 事件循环内，
+    ask_action 需 await 模态框（同步版的阻塞 call_from_thread 语义不适用）。
+    决策语义与载荷形状与同步版逐字一致（{"decisions": [...]} + 可选
+    always_approve_intents 键；共享 _prepare/_finish/_dispatch 内核）。
+    """
+    decisions: list[dict] = []
+    intents: list[dict] = []
+    thread_id = thread_id or _fallback_thread_id(permission_state)
+
+    for interrupt in interrupts:
+        value = _interrupt_value(interrupt)
+        n_actions = len(value.get("action_requests", []))
+        for idx, action in enumerate(value.get("action_requests", [])):
+            outcome = await _collect_one_action_async(
                 action,
                 value,
                 idx,

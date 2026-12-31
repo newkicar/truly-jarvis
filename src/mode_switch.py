@@ -62,6 +62,8 @@ def switch_mode(agent: Any, mode: str, rebuild_ctx: Any = None) -> tuple[str, An
             mcp_tools=rebuild_ctx.mcp_tools,
             jump_in_registry=rebuild_ctx.jump_in_registry,
             profile_spec=rebuild_ctx.profile_spec,
+            # #364: 后台子代理注册表按引用透传（在途任务与前端回调存活）
+            background_registry=rebuild_ctx.background_registry,
         )
         label = _MODE_LABEL.get(mode, mode)
         return f"已切换到{label}（会话内生效；重启后回到 jarvis.json 配置的 mode）", new_agent

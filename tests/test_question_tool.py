@@ -255,7 +255,7 @@ def test_subagent_default_tools_exclude_question(monkeypatch):
     不含 question（GP spec 无 tools 键 → 继承 default_tools，subagent_hitl._build_inner）；
     主代理 tools 仍含。命名子代理（#287 显式白名单）不受影响。"""
     import src.agent as agent_mod
-    from tests.conftest import make_fake_config
+    from tests.conftest import make_fake_config, stub_subagent_capture
     from tests.test_agent import ToolCapableFake
 
     captured: dict = {}
@@ -270,6 +270,7 @@ def test_subagent_default_tools_exclude_question(monkeypatch):
 
     monkeypatch.setattr(agent_mod, "wrap_subagents_with_hitl", spy_wrap)
     monkeypatch.setattr(agent_mod, "create_deep_agent", spy_create)
+    stub_subagent_capture(monkeypatch)
     monkeypatch.setenv("JARVIS_HOME", str(_scratch_dir() / "jh"))
     from src.permissions import build_permission_interrupts
 

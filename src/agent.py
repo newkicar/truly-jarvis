@@ -1207,6 +1207,7 @@ def _attach_runtime_metadata(
     profile_spec,
     middleware,
     small_model=None,
+    background_registry=None,
 ):
     """把 _jarvis_* 运行时元数据注入 compiled 对象（属性名即兼容契约）。
 
@@ -1234,7 +1235,12 @@ def _attach_runtime_metadata(
         mcp_tools=mcp_tools,
         jump_in_registry=jump_in_registry,
         profile_spec=profile_spec,
+        # #364: 后台子代理注册表按引用透传（重建后在途任务与回调存活）
+        background_registry=background_registry,
     ))
+    # #364: 后台子代理注册表（前端/清理钩子 getattr 读；重建路径经
+    # _jarvis_rebuild_ctx.background_registry 透传旧实例）
+    setattr(compiled, "_jarvis_bg_registry", background_registry)
     # #149 工单 03: 定时任务 autonomy 执行——scheduler 经
     # getattr(agent, "permission_state") 读共享 state（prepare_proxy_state 置
     # proxy 档 / 断路器 / runs 审计），与 yolo/proxy 同一引用零重建语义。
@@ -1250,6 +1256,7 @@ def build_agent(
     mcp_tools: list | None = None,
     jump_in_registry=None,
     profile_spec=None,
+    background_registry=None,
 ):
     """组装主代理。
 
@@ -1262,6 +1269,9 @@ def build_agent(
     jump_in_registry 为插队消息缓存（src.jump_in_queue.JumpInRegistry）：非 None 时
     主代理挂 MessageQueueJumpInMiddleware（before_model drain 当前 thread 缓存注入），
     子代理不挂（无队列概念）；CLI 传恒空 registry 时零开销安全。
+    #364: background_registry 为后台子代理注册表（src.background_subagents.
+    BackgroundTaskRegistry）：缺省 None = 本次构建新建；重建路径（/model 回落、
+    模式切换、GUI runtime）传旧实例 = 刷新绑定（在途任务与前端回调存活）。
     #181: 组装逻辑按职责拆为 16 个模块级私有 helper（零新增类）；
     调用顺序与 _jarvis_* 元数据契约同旧版一致。
     """
@@ -1331,31 +1341,87 @@ def build_agent(
     # 经 default_tools 继承主代理全量工具（subagent_hitl._build_inner）；命名子
     # 代理（#287）均持显式白名单不受影响。子代理不直接问用户（issue 硬要求）。
     subagent_default_tools = [t for t in main_tools if getattr(t, "name", "") != "question"]
-    compiled = create_deep_agent(
+    wrapped = wrap_subagents_with_hitl(
         model=model,
-        backend=backend,
-        subagents=wrap_subagents_with_hitl(
-            model=model,
-            specs=[researcher, knowledge_keeper, *config_subagents],
-            interrupt_on=interrupt_on,
-            checkpointer=checkpointer,
-            permission_state=permission_state,
-            default_tools=subagent_default_tools,
-            backend=backend,
-            extra_middleware=[deny_middleware],
-            include_default_gp=mode != "coding",  # #346: coding 子代理面 = explore/general
-        ),  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
-        system_prompt=system_prompt,
-        # #355: 同名替换上游 edit_file/grep（ToolNode 按名 dict 后注册者胜，
-        # 模型清单与分发同时生效；名字不变 → 按名守卫链照常）。
-        tools=[*main_tools, *file_tools],
-        middleware=middleware,  # type: ignore[list-item]
-        memory=memory_arg,
-        interrupt_on=interrupt_on,  # HITL 审批（javis.json permissions）
+        specs=[researcher, knowledge_keeper, *config_subagents],
+        interrupt_on=interrupt_on,
         checkpointer=checkpointer,
-        store=store,
-        name="javis",
+        permission_state=permission_state,
+        default_tools=subagent_default_tools,
+        backend=backend,
+        extra_middleware=[deny_middleware],
+        include_default_gp=mode != "coding",  # #346: coding 子代理面 = explore/general
+    )  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
+    # #364: 后台子代理注册表 + task 工具扩展（background/resume_id）。代理工具同名
+    # 替换上游 task（ToolNode 按名 dict 后注册者胜，模型清单与分发同时生效，
+    # #355 file_tools 同机制）；background=false 且无 resume_id 时逐字委托捕获的
+    # 上游工具（旧行为零漂移）。注册表重建路径按引用透传（刷新绑定，在途任务存活）。
+    from src.background_subagents import (
+        BackgroundTaskRegistry,
+        build_task_tool,
+        capture_subagent_middleware,
     )
+    from src.subagent_hitl import SubAgentHitlWrapper
+
+    bg_max = max(0, int(getattr(config, "subagent_max_background", 2)))
+    bg_wrappers = {
+        str(s["name"]): s["runnable"]
+        for s in wrapped
+        if isinstance(s, dict) and isinstance(s.get("runnable"), SubAgentHitlWrapper)
+    }
+    if background_registry is None:
+        background_registry = BackgroundTaskRegistry(
+            max_background=bg_max,
+            wrappers=bg_wrappers,
+            checkpointer=checkpointer,
+            jump_in_registry=jump_in_registry,
+            permission_state=permission_state,
+        )
+    else:
+        background_registry.update_bindings(
+            wrappers=bg_wrappers,
+            checkpointer=checkpointer,
+            jump_in_registry=jump_in_registry,
+            max_background=bg_max,
+            permission_state=permission_state,
+        )
+    _orig_task_cell: dict = {}
+    task_tool = build_task_tool(
+        registry=background_registry,
+        permission_state=permission_state,
+        orig_tool_factory=lambda: _orig_task_cell.get("tool"),
+    )
+
+    # #364: task 同经 profile allow/deny 治理——与 main_tools/file_tools 同一治理面
+    # （#355 教训：过滤后拼接绕过 profile，restrictive allow 清单下 task 漏进清单）。
+    _task_tools = _apply_profile_tool_filter([task_tool], profile_spec)
+
+    def _create():
+        return create_deep_agent(
+            model=model,
+            backend=backend,
+            subagents=wrapped,
+            system_prompt=system_prompt,
+            # #355: 同名替换上游 edit_file/grep（ToolNode 按名 dict 后注册者胜，
+            # 模型清单与分发同时生效；名字不变 → 按名守卫链照常）。
+            # #364: task 工具扩展（background/resume_id）同名替换，机制相同。
+            tools=[*main_tools, *file_tools, *_task_tools],
+            middleware=middleware,  # type: ignore[list-item]
+            memory=memory_arg,
+            interrupt_on=interrupt_on,  # HITL 审批（javis.json permissions）
+            checkpointer=checkpointer,
+            store=store,
+            name="javis",
+        )
+
+    compiled, _sub_mw = capture_subagent_middleware(_create)
+    # #364: 上游 task 工具 final 版（private_state_keys setter 重建后）入惰性格
+    # （委托时解析）；description 逐字复制（HarnessProfile 覆盖后的最终描述）。
+    _orig_tools = list(getattr(_sub_mw, "tools", None) or [])
+    if not _orig_tools:
+        raise RuntimeError("#364 装配失败：SubAgentMiddleware 无 task 工具（上游结构变化）")
+    _orig_task_cell["tool"] = _orig_tools[0]
+    task_tool.description = _orig_tools[0].description
     _attach_runtime_metadata(
         compiled,
         config,
@@ -1368,6 +1434,7 @@ def build_agent(
         profile_spec,
         middleware,
         small_model=small_model,
+        background_registry=background_registry,
     )
     return compiled
 

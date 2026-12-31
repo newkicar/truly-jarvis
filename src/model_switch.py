@@ -47,6 +47,8 @@ class RebuildContext:
     mcp_tools: list | None = None
     jump_in_registry: Any = None
     profile_spec: Any = None
+    # #364: 后台子代理注册表（重建按引用透传：在途任务与前端回调存活）
+    background_registry: Any = None
 
 
 def resolve_model_candidates(config: Any) -> list[ModelCandidate]:
@@ -206,6 +208,8 @@ def switch_model(
             mcp_tools=rebuild_ctx.mcp_tools,
             jump_in_registry=rebuild_ctx.jump_in_registry,
             profile_spec=rebuild_ctx.profile_spec,
+            # #364: 后台子代理注册表按引用透传（在途任务与前端回调存活）
+            background_registry=rebuild_ctx.background_registry,
         )
         # #358（N2 如实）：build_agent 内部 _register_harness(config, ...) 注册的
         # 是 config.model_id（切换前的**旧**模型，含用户档案）；新模型键由此处单参
