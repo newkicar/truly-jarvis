@@ -75,11 +75,12 @@ def main() -> None:
         except Exception as exc:
             print(f"{label:20} → (失败) {exc}")
 
-    _section("4. JARVIS prompt 注入（build_main_prompt 首行）")
+    _section("4. JARVIS prompt 注入（build_main_prompt「当前会话」段，#363 排序末位）")
     line = session_date_line()
     print(line)
-    prompt_head = build_main_prompt().split("\n\n", 1)[0]
-    print(f"\n{prompt_head}")
+    prompt = build_main_prompt()
+    date_section = prompt.split("## 当前会话\n", 1)[1].split("\n\n", 1)[0]
+    print(f"\n## 当前会话\n{date_section}")
 
     _section("5. 对比结论")
     local_date = local.strftime("%Y-%m-%d")

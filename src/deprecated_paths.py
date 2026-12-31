@@ -20,7 +20,7 @@ def references_deprecated_path(*values: str) -> bool:
 def deprecated_path_message(tool: str, detail: str) -> str:
     return (
         "system-context 已废弃，目录不存在。不要 retry 此路径。"
-        "问今天日期/星期 → 直接读 system prompt 首行「今天是 …」；"
+        "问今天日期/星期 → 直接读 system prompt「当前会话」段「今天是 …」；"
         "问现在几点 → execute（如 Get-Date）；"
         "问所在城市 → execute（如 curl IP 定位）。"
         f"（拦截 {tool}: {detail}）"

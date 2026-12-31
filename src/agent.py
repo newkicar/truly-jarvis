@@ -196,10 +196,32 @@ def session_date_line(*, now: datetime | None = None) -> str:
     )
 
 
-def build_environment_block(config: Config) -> str:
-    """轻量运行环境（对标 OpenCode environment；不含用户所在地，ADR-0003）。"""
-    platform = sys.platform
+def build_tooling_block(config: Config) -> str:
+    """#363: 工具相关说明块（稳定层——工具/MCP 配置不变则逐字不变）。
+
+    从 build_environment_block 拆出：工具/子代理/Skills 行与运行环境无关，
+    紧跟主提示词放在最稳前缀，最小化网关前缀缓存的失配面；整体顺序见
+    build_main_prompt。
+    """
     mcp_n = len((config.mcps or {}).get("servers") or {}) if isinstance(config.mcps, dict) else 0
+    return "\n".join(
+        [
+            "## 工具与技能",
+            "- 主代理工具: quick_search, execute, read/grep/glob/ls, task, write_todos"
+            + (f", MCP×{mcp_n}" if mcp_n else ""),
+            "- 子代理: researcher（联网+vault）, knowledge_keeper（Inbox 沉淀）",
+            "- Skills: deepagents 已 discovery frontmatter；相关任务 read_file 对应 SKILL.md",
+        ]
+    )
+
+
+def build_environment_block(config: Config) -> str:
+    """轻量运行环境（对标 OpenCode environment；不含用户所在地，ADR-0003）。
+
+    #363: 工具相关行拆入 build_tooling_block（稳定层）；本块只保留
+    平台/项目根/知识库/记忆等环境行，置于日期行之前（易变端）。
+    """
+    platform = sys.platform
     vault_line = (
         f"- 知识库 /vault/: {config.vault_path}"
         if config.vault_path is not None
@@ -212,22 +234,26 @@ def build_environment_block(config: Config) -> str:
             f"- 项目根 /workspace/: {config.project_root}",
             vault_line,
             f"- 记忆 /memories/: {config.memory_dir}",
-            "- 主代理工具: quick_search, execute, read/grep/glob/ls, task, write_todos"
-            + (f", MCP×{mcp_n}" if mcp_n else ""),
-            "- 子代理: researcher（联网+vault）, knowledge_keeper（Inbox 沉淀）",
-            "- Skills: deepagents 已 discovery frontmatter；相关任务 read_file 对应 SKILL.md",
         ]
     )
 
 
-def build_main_prompt(*, config: Config | None = None, now: datetime | None = None) -> str:
-    """主系统提示词：会话日期 + 可选环境块 + 正文 + 可选项目指令（AGENTS.md）。"""
-    date_line = session_date_line(now=now)
-    parts = [f"## 当前会话\n{date_line}"]
+def build_main_prompt(
+    *,
+    config: Config | None = None,
+    now: datetime | None = None,
+    memory_index_text: str = "",
+) -> str:
+    """主系统提示词——#363 按缓存稳定性排序组装（前稳后变）：
+
+    主提示词 → 工具相关说明 → AGENTS.md 项目指令 → memory 索引 → 运行环境 → 会话日期。
+    输入不变的相邻两轮文本逐字节一致（日期行日粒度、跨天才变），前缀缓存命中面最大。
+    harness suffix 由 deepagents 追加在末尾、profile 后缀由 _build_system_prompt
+    追加在末尾，均不在本函数职责内。
+    """
+    parts = [MAIN_SYSTEM_PROMPT]
     if config is not None:
-        parts.append(build_environment_block(config))
-    parts.append(MAIN_SYSTEM_PROMPT)
-    if config is not None:
+        parts.append(build_tooling_block(config))
         from src.project_paths import load_project_instructions
 
         # #345 第三步：单文件体积护栏（instructions.max_kb，缺省 32KB）
@@ -236,6 +262,11 @@ def build_main_prompt(*, config: Config | None = None, now: datetime | None = No
         )
         if instructions:
             parts.append(f"## 项目指令（AGENTS.md，优先级高于你的默认习惯）\n{instructions}")
+    if memory_index_text:
+        parts.append(memory_index_text)
+    if config is not None:
+        parts.append(build_environment_block(config))
+    parts.append(f"## 当前会话\n{session_date_line(now=now)}")
     return "\n\n".join(parts)
 
 
@@ -1100,13 +1131,13 @@ def _build_system_prompt(config, profile_spec, memory_index_text: str = "", mode
     #346: coding 模式基础正文换 build_coding_main_prompt（编码环境块 + 编码
     提示词 + AGENTS.md 项目指令，#345 护栏继续生效）；memory 索引段与 profile
     后缀拼接逻辑两模式一致。
+    #363: memory 索引段改传入 build_*_main_prompt 按稳定性排序落位
+    （AGENTS.md 之后、环境块之前），不再整段追加在全文末尾。
     """
     if mode == "coding":
-        system_prompt = build_coding_main_prompt(config=config)
+        system_prompt = build_coding_main_prompt(config=config, memory_index_text=memory_index_text)
     else:
-        system_prompt = build_main_prompt(config=config)
-    if memory_index_text:
-        system_prompt = system_prompt + "\n\n" + memory_index_text
+        system_prompt = build_main_prompt(config=config, memory_index_text=memory_index_text)
     if profile_spec is not None:
         from src.profiles.spec import PROFILE_CONFLICT_NOTE
 

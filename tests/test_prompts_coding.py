@@ -10,6 +10,7 @@ from src.prompts_coding import (
     CODING_SYSTEM_PROMPT,
     CODING_TOOL_DESCRIPTION_OVERRIDES,
     build_coding_environment_block,
+    build_coding_tooling_block,
 )
 
 FORBIDDEN = ("vault", "quick_search", "knowledge_keeper")
@@ -34,6 +35,7 @@ def test_forbidden_strings_absent_from_coding_texts():
         "CODING_SYSTEM_PROMPT": CODING_SYSTEM_PROMPT,
         "CODING_HARNESS_SUFFIX": CODING_HARNESS_SUFFIX,
         "env_block": build_coding_environment_block(_cfg_stub()),
+        "tooling_block": build_coding_tooling_block(_cfg_stub()),
     }
     for label, text in texts.items():
         low = text.lower()
@@ -82,13 +84,16 @@ def test_coding_tool_description_overrides():
 
 
 def test_env_block_lists_coding_subagents_and_no_vault_line():
-    block = build_coding_environment_block(_cfg_stub())
-    assert "explore" in block
-    assert "general" in block
-    assert "researcher" not in block
-    assert "知识库" not in block
-    # MCP 计数行存在（0 台时不带 MCP× 字样）
-    assert "MCP×" not in block
+    """#363: 子代理/MCP 行拆入工具块；环境块只余平台/项目根/记忆。"""
+    tooling = build_coding_tooling_block(_cfg_stub())
+    assert "explore" in tooling
+    assert "general" in tooling
+    assert "researcher" not in tooling
+    # MCP 计数行在工具块（0 台时不带 MCP× 字样）
+    assert "MCP×" not in tooling
     cfg2 = _cfg_stub()
     cfg2.mcps = {"servers": {"git": {}}}
-    assert "MCP×1" in build_coding_environment_block(cfg2)
+    assert "MCP×1" in build_coding_tooling_block(cfg2)
+    block = build_coding_environment_block(_cfg_stub())
+    assert "知识库" not in block
+    assert "explore" not in block

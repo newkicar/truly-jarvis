@@ -66,7 +66,7 @@ def test_measure_sections_and_memory_numbers(workdir, monkeypatch):
     labels = [s.label for s in sections]
     assert labels == [
         "主提示词",
-        "环境块",
+        "环境+工具块",
         "全局 AGENTS",
         "项目 AGENTS",
         "harness suffix",
