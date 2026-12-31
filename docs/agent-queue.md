@@ -9,7 +9,7 @@
 |---|---|---|---|---|
 | ~~`wt-376-roles`~~ | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🟢 **已合并**（squash `4c139a1`，Issue #376 经 `Fixes #376` 自动关闭），CI 三绿，合并后 main 验证过（check 绿 + 23/19/53 全过），worktree/分支已清理 |
 | ~~`wt-377-isolation`~~ | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🟢 **#377 已合并**（squash `58ed9a0`，Issue CLOSED），main 验证过（check 绿 + test_worktrees 53 过），worktree/分支已清理 → #378 待开工 |
-| `wt-378-approval` | B：审批 | #378 并发审批队列 | #350、#362、#377（均已合入） | 🔵 开发 Agent 运行中（分支 `feat/concurrent-approval-queue` @ main `08b162f`；AC 5 条；强制前置=开源参考 + deepagents HITL 语法核实） |
+| `wt-378-approval` | B：审批 | #378 并发审批队列 | #350、#362、#377（均已合入） | 🔵 **PR #393 已提**（head `0525558`，直立 main `d2098b4`，两次 rebase 零冲突；排除集补跑 4757 过 + 三条排除测试逐条单跑绿实证）→ **独立验证运行中** + CI 守望 |
 | ~~`wt-391-race`~~ | A2：竞态修复 | #391 capture_subagent_middleware 并发竞态 | #364（后台子代理） | 🟢 **已合并**（squash `dbebdd3`，Issue #391 经 `Fixes #391` 自动关闭），CI 三绿，验证 PASS+NOTES @ d8e86ab（10 项全过），worktree/分支已清理（含 `nul` 垃圾文件 `\\?\` 字面路径删除） |
 | 无（队列管理） | C：合并 | #379 合并队列 + PR/CI 状态工具 | #376 + #377 + #378 + #364 | ⬜（最后做） |
 
@@ -42,9 +42,9 @@
 |---|---|---|---|---|---|
 | #376 | [#390](https://github.com/newkicar/truly-jarvis/pull/390) | **`4c139a1`**（squash，2026-12-31T14:25Z） | 四轮验证：PASS+NOTES @ fb9bb22 → PASS @ 5f0f3e6 → **PASS @ 6056d98**（终版，证据 issuecomment-8256545208）；期间第四轮虚假前提指令被验证 Agent 拒执行（见异常事件登记） | 终版：check 绿 + workflow_agents 23 + coding_mode 19 + worktrees 53 + 冻结 51 + 冒烟 41/41；CI 三绿（test 3.12 16m59s）；合并后 main 复验全绿 | subagent_hitl/config_agents 无 SURFACE_MANIFEST 条目（预存缺口，建议回填）；全量期 .gitignore 泄漏归属未定位（PR 遗留项） |
 | #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `e28468e`，修复自 22f2153） | **`58ed9a0`**（squash，2026-12-31） | FAIL @ 22f2153 → 修复 → **PASS+NOTES @ e28468e**（复验 9 项全过；报告 pull/389#issuecomment-8255371549） | test_worktrees 53 过；冻结 44 过；CI 三 job 全绿；合并后 main 复验 check 绿 + 53 过 | NOTES：生产 validate_path 盘符路径跳 `..` 复检为 #10 已知边界（防线在 worktree 层）；未来新增包含性判定须按 `path-compare-normalize` 规则收口 |
-| #378 | — | — | — | — | 开发中（wt-378-approval） |
+| #378 | [#393](https://github.com/newkicar/truly-jarvis/pull/393)（head `0525558`） | — | 独立验证运行中 | 开发自证：#378 套件 19 + 交界 204 + 排除集补跑 4757 过/0 失败 + 三排除测单跑绿 + check 绿×2 | 待独立验证 PASS + CI 绿 → 合并；遗留（已写 PR）：GUI 批量按钮、同名并发冲突（ADR-0024）、CLI 无超时、GUI 超时卡无视觉标记 |
 | #379 | — | — | — | — | 排队（等 #376/#377/#378 合并；分支约定 `feature/issue-379`） |
-| #391 | [#392](https://github.com/newkicar/truly-jarvis/pull/392) | **`dbebdd3`**（squash，2026-12-31T16:43Z） | **PASS+NOTES @ d8e86ab**（10 项全过，报告 pull/392#issuecomment-8259929189） | 红→绿实证（还原修复 1 failed CI 签名逐字 / 修复 1 passed）；冻结 52 + evals 16 + check 绿；CI 三绿（test 3.12 16m53s） | 全量本机不可完成（#253/#256 native 崩族预存，对照实验证与本 diff 无因果）；锁持有期=create_call 全程（卡死连带等待，优于修复前静默污染）；工作树残留 `nul` 垃圾文件已 `\\?\` 删除 |
+| #391 | [#392](https://github.com/newkicar/truly-jarvis/pull/392) | **`dbebdd3`**（squash，2026-12-31T16:43Z） | **PASS+NOTES @ d8e86ab**（10 项全过，报告 pull/392#issuecomment-8259929189） | 红→绿实证（还原修复 1 failed CI 签名逐字 / 修复 1 passed）；冻结 52 + evals 16 + check 绿；CI 三绿（test 3.12 16m53s）；**合并后 main 复验全绿**（check PASSED + 391 套件 1 passed + 冻结 52 passed） | 全量本机不可完成（#253/#256 native 崩族预存，对照实验证与本 diff 无因果）；锁持有期=create_call 全程（卡死连带等待，优于修复前静默污染）；工作树残留 `nul` 垃圾文件已 `\\?\` 删除 |
 
 > 新发现预存缺陷：**#391** capture_subagent_middleware 并发 patch/restore 竞态（#364 族，needs-triage，含复现脚本）——阻塞 evals CI 的无关 PR，不属本批引入。
 
