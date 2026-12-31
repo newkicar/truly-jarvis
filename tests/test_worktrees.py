@@ -83,77 +83,168 @@ def _mk_manager(name: str = "repo") -> tuple[WorktreeManager, Path, Path]:
 # 纯路径规则（无 I/O）
 # ---------------------------------------------------------------------------
 
+#: 平台原生合成路径根（os.name 分支：Windows 盘符 / POSIX 根）。纯规则测试不触
+#: I/O，但合成绝对路径必须在**本平台的** ``Path.is_absolute()`` 语义下为绝对——
+#: 硬编码 Windows 盘符在 Linux 被判为相对路径 → 拼进 worktree，「worktree 外」
+#: 断言全部失效（ubuntu CI 6 红，#377 验证反馈）。
+_ROOT = "D:/" if os.name == "nt" else "/"
+
+
+def _p(*parts: str) -> str:
+    """平台原生绝对路径：_p('wt') → Windows 'D:/wt' / Linux '/wt'。"""
+    return _ROOT + "/".join(parts)
+
 
 def test_path_in_worktree_boundaries():
-    assert path_in_worktree("D:/r", "D:/r") is True
-    assert path_in_worktree("D:/r", "D:/r/sub/file.py") is True
-    assert path_in_worktree("D:/r", "D:/r-other/x") is False  # 前缀相似不算
-    assert path_in_worktree("D:/r", "D:/other") is False
+    assert path_in_worktree(_p("r"), _p("r")) is True
+    assert path_in_worktree(_p("r"), _p("r", "sub", "file.py")) is True
+    assert path_in_worktree(_p("r"), _p("r-other", "x")) is False  # 前缀相似不算
+    assert path_in_worktree(_p("r"), _p("other")) is False
     # Windows 分隔符归一（_norm 统一 /）：反斜杠形态与正斜杠等价
-    assert path_in_worktree(r"D:\r", "D:/r/sub") is True
+    assert path_in_worktree(_p("r").replace("/", "\\"), _p("r", "sub")) is True
 
 
 def test_resolve_scoped_relative_and_absolute():
-    # 相对路径以 worktree 为基准拼接（本机路径语义——Windows 下为反斜杠）
-    assert resolve_scoped("D:/wt", "a/b.py").replace("\\", "/") == "D:/wt/a/b.py"
-    assert resolve_scoped("D:/wt", "D:/elsewhere/x.py").replace("\\", "/") == "D:/elsewhere/x.py"
+    # 相对路径以 worktree 为基准拼接
+    assert resolve_scoped(_p("wt"), "a/b.py").replace("\\", "/") == _p("wt", "a", "b.py")
+    # 绝对路径（平台原生形态）→ 归一后原样
+    got = resolve_scoped(_p("wt"), _p("elsewhere", "x.py")).replace("\\", "/")
+    assert got == _p("elsewhere", "x.py")
 
 
 def test_file_path_rule_worktree_inside_write_ok():
-    assert file_path_rule("D:/wt", "D:/proj", "src/a.py", write=True) is None
-    assert file_path_rule("D:/wt", "D:/proj", "D:/wt/deep/x.md", write=True) is None
-    assert file_path_rule("D:/wt", "D:/proj", "D:/wt", write=False) is None
+    assert file_path_rule(_p("wt"), _p("proj"), "src/a.py", write=True) is None
+    assert file_path_rule(_p("wt"), _p("proj"), _p("wt", "deep", "x.md"), write=True) is None
+    assert file_path_rule(_p("wt"), _p("proj"), _p("wt"), write=False) is None
 
 
 def test_file_path_rule_outside_write_denied():
-    r = file_path_rule("D:/wt", "D:/proj", "D:/proj/secret.md", write=True)
+    r = file_path_rule(_p("wt"), _p("proj"), _p("proj", "secret.md"), write=True)
     assert r is not None and "拒绝" in r
     # 相对路径解析到 worktree 内 → 放行（resolve_scoped 语义：相对=worktree 基准）
-    assert file_path_rule("D:/wt", "D:/proj", "src/a.py", write=True) is None
+    assert file_path_rule(_p("wt"), _p("proj"), "src/a.py", write=True) is None
     # 绝对路径在 worktree 外 → 拒绝
-    r2 = file_path_rule("D:/wt", "D:/proj", "D:/elsewhere/x.txt", write=True)
+    r2 = file_path_rule(_p("wt"), _p("proj"), _p("elsewhere", "x.txt"), write=True)
     assert r2 is not None and "拒绝" in r2
 
 
 def test_file_path_rule_outside_read_only_instruction_files():
+    w, proj = _p("wt"), _p("proj")
     # 项目根直接子文件白名单 → 只读放行
-    assert file_path_rule("D:/wt", "D:/proj", "D:/proj/AGENTS.md", write=False) is None
-    assert file_path_rule("D:/wt", "D:/proj", "D:/proj/CLAUDE.md", write=False) is None
-    assert file_path_rule("D:/wt", "D:/proj", "D:/proj/CONTEXT.md", write=False) is None
+    assert file_path_rule(w, proj, _p("proj", "AGENTS.md"), write=False) is None
+    assert file_path_rule(w, proj, _p("proj", "CLAUDE.md"), write=False) is None
+    assert file_path_rule(w, proj, _p("proj", "CONTEXT.md"), write=False) is None
     # 非白名单 → 读也拒绝
-    r = file_path_rule("D:/wt", "D:/proj", "D:/proj/notes.txt", write=False)
+    r = file_path_rule(w, proj, _p("proj", "notes.txt"), write=False)
     assert r is not None
     # 指令文件对绑定子代理只读：写一律拒绝（无豁免）
-    r2 = file_path_rule("D:/wt", "D:/proj", "D:/proj/AGENTS.md", write=True)
+    r2 = file_path_rule(w, proj, _p("proj", "AGENTS.md"), write=True)
     assert r2 is not None and "只读" in r2
 
 
 def test_instruction_file_whitelist_is_narrow():
     # 白名单仅三个名字——不泛化到 jarvis.json / .env / 任意文件
-    assert is_instruction_file("D:/wt", "D:/proj", "D:/proj/jarvis.json") is False
-    assert is_instruction_file("D:/wt", "D:/proj", "D:/proj/.env") is False
+    assert is_instruction_file(_p("wt"), _p("proj"), _p("proj", "jarvis.json")) is False
+    assert is_instruction_file(_p("wt"), _p("proj"), _p("proj", ".env")) is False
     # 更深层同名文件不算（仅项目根直接子文件）
-    assert is_instruction_file("D:/wt", "D:/proj", "D:/proj/sub/AGENTS.md") is False
+    assert is_instruction_file(_p("wt"), _p("proj"), _p("proj", "sub", "AGENTS.md")) is False
     # worktree 内同名文件不算指令文件（属 worktree 内普通文件）
-    assert is_instruction_file("D:/wt", "D:/proj", "D:/wt/AGENTS.md") is False
+    assert is_instruction_file(_p("wt"), _p("proj"), _p("wt", "AGENTS.md")) is False
 
 
 def test_file_path_rule_virtual_prefix_denied():
-    r = file_path_rule("D:/wt", "D:/proj", "/workspace/x.py", write=True)
+    r = file_path_rule(_p("wt"), _p("proj"), "/workspace/x.py", write=True)
     assert r is not None and "虚拟前缀" in r
 
 
 def test_workdir_rule():
-    assert workdir_rule("D:/wt", None) == (None, None)
-    assert workdir_rule("D:/wt", "") == (None, None)
-    resolved, deny = workdir_rule("D:/wt", "sub")
-    assert deny is None and resolved == "D:/wt/sub"
-    resolved2, deny2 = workdir_rule("D:/wt", "D:/wt/deep")
-    assert deny2 is None and resolved2 == "D:/wt/deep"
-    _, deny3 = workdir_rule("D:/wt", "D:/elsewhere")
+    assert workdir_rule(_p("wt"), None) == (None, None)
+    assert workdir_rule(_p("wt"), "") == (None, None)
+    resolved, deny = workdir_rule(_p("wt"), "sub")
+    assert deny is None and resolved == _p("wt", "sub")
+    resolved2, deny2 = workdir_rule(_p("wt"), _p("wt", "deep"))
+    assert deny2 is None and resolved2 == _p("wt", "deep")
+    _, deny3 = workdir_rule(_p("wt"), _p("elsewhere"))
     assert deny3 is not None and "worktree 内" in deny3
-    _, deny4 = workdir_rule("D:/wt", "/workspace/")
+    _, deny4 = workdir_rule(_p("wt"), "/workspace/")
     assert deny4 is not None and "虚拟前缀" in deny4
+
+
+# ---------------------------------------------------------------------------
+# `..` 路径穿越回归（#377 验证反馈：三形态绕过 + 项目根文件篡改 → 修复后必须拒绝；
+# 每条「错误示例拦住 + 正确示例不误伤」两面）
+# ---------------------------------------------------------------------------
+
+
+def test_collapse_dots_lexical():
+    """_collapse_dots 词法折叠单测（纯字符串语义，两平台一致）。"""
+    assert wt._collapse_dots("D:/wt/issue-1/../../x") == "D:/x"
+    assert wt._collapse_dots("/a/../../x") == "/x"  # 绝对路径根 .. no-op
+    assert wt._collapse_dots("D:/wt/./sub/../x") == "D:/wt/x"
+    assert wt._collapse_dots("D:/WT/Foo.py") == "D:/WT/Foo.py"  # 大小写保留
+    assert wt._collapse_dots("../../x") == "../../x"  # 相对前导 .. 保留
+    assert wt._collapse_dots("D:/wt/sub/../x") == "D:/wt/x"  # 内在折叠
+    assert wt._collapse_dots("//srv/share/a/../b") == "//srv/share/b"  # UNC 根保留
+
+
+def test_resolve_scoped_collapses_dotdot():
+    """resolve_scoped 产物不得残留 ..（#377 穿越修复核心）。"""
+    got = resolve_scoped(_p("wt"), "../../x.txt").replace("\\", "/")
+    assert got == _p("x.txt")
+    got2 = resolve_scoped(_p("wt"), _p("wt") + "/../../x.txt").replace("\\", "/")
+    assert got2 == _p("x.txt")
+    # worktree 内的 .. 折叠后仍在内（不误伤）
+    got3 = resolve_scoped(_p("wt"), "sub/../x.py").replace("\\", "/")
+    assert got3 == _p("wt", "x.py")
+
+
+def test_path_in_worktree_dotdot_not_fooled():
+    """纯前缀比较曾被 {wt}/../../x 欺骗 → 归一后必须判外。"""
+    assert path_in_worktree(_p("wt"), _p("wt") + "/../../x") is False
+    # worktree 内 .. 折叠后仍在内（不误伤）
+    assert path_in_worktree(_p("wt"), _p("wt", "sub", "..", "x.py")) is True
+
+
+def test_file_path_rule_dotdot_traversal_denied():
+    """三形态穿越（验证报告 e2e 实证绕过）→ 全部拒绝；正确形态不误伤。"""
+    w, proj = _p("wt", "issue-1"), _p("proj")
+    # 形态1：相对 .. 越界（write_file('../../x.txt')）
+    r1 = file_path_rule(w, proj, "../../escaped.txt", write=True)
+    assert r1 is not None and "拒绝" in r1
+    # 形态2：绝对路径内嵌 ..（write_file('{wt}/../../x.txt')）
+    r2 = file_path_rule(w, proj, w + "/../../escaped.txt", write=True)
+    assert r2 is not None and "拒绝" in r2
+    # 形态3：edit_file('{wt}/../../<项目根>/README.md') → 项目根文件篡改被拒
+    r3 = file_path_rule(w, proj, w + "/../../proj/README.md", write=True)
+    assert r3 is not None and "拒绝" in r3
+    # 读形态同样拒绝（README 非白名单）
+    r4 = file_path_rule(w, proj, w + "/../../proj/README.md", write=False)
+    assert r4 is not None
+    # 指令文件经 .. 抵达项目根 → 只读放行 / 写拒绝（白名单语义不变）
+    r5 = file_path_rule(w, proj, w + "/../../proj/AGENTS.md", write=False)
+    assert r5 is None
+    r6 = file_path_rule(w, proj, w + "/../../proj/AGENTS.md", write=True)
+    assert r6 is not None and "只读" in r6
+    # 正确示例不误伤：worktree 内相对/绝对/含 .. 但折叠后在内
+    assert file_path_rule(w, proj, "src/a.py", write=True) is None
+    assert file_path_rule(w, proj, w + "/deep/x.md", write=True) is None
+    assert file_path_rule(w, proj, "sub/../x.py", write=True) is None
+    assert file_path_rule(w, proj, "./x.py", write=True) is None
+    assert file_path_rule(w, proj, w + "/sub/../y.md", write=True) is None
+
+
+def test_workdir_rule_dotdot_denied():
+    """execute workdir 同源修复：.. 越界拒绝；折叠后在内放行。"""
+    w = _p("wt")
+    resolved, deny = workdir_rule(w, "../../elsewhere")
+    assert deny is not None and resolved is None
+    resolved2, deny2 = workdir_rule(w, w + "/../../elsewhere")
+    assert deny2 is not None and resolved2 is None
+    # 不误伤：worktree 内相对 / 折叠后等于 worktree 根
+    resolved3, deny3 = workdir_rule(w, "sub")
+    assert deny3 is None and resolved3 == w + "/sub"
+    resolved4, deny4 = workdir_rule(w, "sub/..")
+    assert deny4 is None and resolved4 == w
 
 
 # ---------------------------------------------------------------------------
@@ -163,18 +254,19 @@ def test_workdir_rule():
 
 def test_occupancy_bind_release_conflict():
     reg = OccupancyRegistry()
-    reg.bind("D:/wt/issue-1", "task-a")
-    assert reg.owner_of("D:/wt/issue-1") == "task-a"
+    key = _p("wt", "issue-1")
+    reg.bind(key, "task-a")
+    assert reg.owner_of(key) == "task-a"
     with pytest.raises(wt.WorktreeConflict):
-        reg.bind("D:/wt/issue-1", "task-b")  # 不同占用者 → 冲突
-    reg.bind("D:/wt/issue-1", "task-a")  # 同占用者幂等
-    reg.release("D:/wt/issue-1")
-    assert reg.owner_of("D:/wt/issue-1") is None
+        reg.bind(key, "task-b")  # 不同占用者 → 冲突
+    reg.bind(key, "task-a")  # 同占用者幂等
+    reg.release(key)
+    assert reg.owner_of(key) is None
 
 
 def test_binding_contextvar_scope():
     assert current_binding() is None
-    b = WorktreeBinding(worktree="D:/wt", project_root="D:/proj", owner="o")
+    b = WorktreeBinding(worktree=_p("wt"), project_root=_p("proj"), owner="o")
     with binding_scope(b):
         assert current_binding() is b
     assert current_binding() is None
@@ -413,14 +505,16 @@ class _Handler:
         return f"OK:{request.tool_call['name']}"
 
 
-def _mw_binding(worktree="D:/wt", project_root="D:/proj"):
-    return WorktreeBinding(worktree=worktree, project_root=project_root, owner="t")
+def _mw_binding(worktree: str | None = None, project_root: str | None = None):
+    return WorktreeBinding(
+        worktree=worktree or _p("wt"), project_root=project_root or _p("proj"), owner="t"
+    )
 
 
 def test_middleware_no_binding_noop():
     mw = WorktreeIsolationMiddleware()
     h = _Handler()
-    req = _Req("write_file", {"file_path": "D:/anything/x.py"})
+    req = _Req("write_file", {"file_path": _p("anything", "x.py")})
     assert mw.wrap_tool_call(req, h) == "OK:write_file"
     assert h.seen[0] is req  # 原样透传（args 未动）
 
@@ -429,7 +523,7 @@ def test_middleware_binding_denies_outside_write():
     mw = WorktreeIsolationMiddleware()
     h = _Handler()
     b = _mw_binding()
-    req = _Req("write_file", {"file_path": "D:/proj/secret.md"})
+    req = _Req("write_file", {"file_path": _p("proj", "secret.md")})
     token = wt.set_binding(b)
     try:
         out = mw.wrap_tool_call(req, h)
@@ -443,7 +537,7 @@ def test_middleware_binding_denies_outside_write():
 def test_middleware_binding_allows_inside_and_rewrites_relative():
     mw = WorktreeIsolationMiddleware()
     h = _Handler()
-    b = _mw_binding(worktree="D:/wt", project_root="D:/proj")
+    b = _mw_binding()
     req = _Req("write_file", {"file_path": "src/a.py"})
     token = wt.set_binding(b)
     try:
@@ -452,14 +546,14 @@ def test_middleware_binding_allows_inside_and_rewrites_relative():
         wt.reset_binding(token)
     assert out == "OK:write_file"
     # 相对路径已重写为 worktree 内绝对路径（HITL edit 同款 args 改写）
-    assert req.tool_call["args"]["file_path"] == "D:/wt/src/a.py"
+    assert req.tool_call["args"]["file_path"] == _p("wt", "src", "a.py")
 
 
 def test_middleware_binding_read_instruction_file_ok():
     mw = WorktreeIsolationMiddleware()
     h = _Handler()
     b = _mw_binding()
-    req = _Req("read_file", {"file_path": "D:/proj/AGENTS.md"})
+    req = _Req("read_file", {"file_path": _p("proj", "AGENTS.md")})
     token = wt.set_binding(b)
     try:
         out = mw.wrap_tool_call(req, h)
@@ -478,7 +572,7 @@ def test_middleware_execute_default_root_is_worktree():
         seen_wd.append(workdir_context.get())
         return "OK"
 
-    b = _mw_binding(worktree="D:/wt", project_root="D:/proj")
+    b = _mw_binding()
     req = _Req("execute", {"command": "pwd"})
     token = wt.set_binding(b)
     try:
@@ -486,7 +580,7 @@ def test_middleware_execute_default_root_is_worktree():
     finally:
         wt.reset_binding(token)
     assert out == "OK"
-    assert seen_wd == ["D:/wt"]  # 默认根 = worktree 根
+    assert seen_wd == [_p("wt")]  # 默认根 = worktree 根
     assert workdir_context.get() is None  # finally 复位
 
 
@@ -508,10 +602,10 @@ def test_middleware_execute_explicit_workdir_resolved_or_denied():
         mw.wrap_tool_call(req, handler)
     finally:
         wt.reset_binding(token)
-    assert seen == ["D:/wt/sub"]
+    assert seen == [_p("wt", "sub")]
     # 显式 workdir 在 worktree 外 → 拒绝
     h2 = _Handler()
-    req2 = _Req("execute", {"command": "ls", "workdir": "D:/elsewhere"})
+    req2 = _Req("execute", {"command": "ls", "workdir": _p("elsewhere")})
     token2 = wt.set_binding(b)
     try:
         out2 = mw.wrap_tool_call(req2, h2)
@@ -519,6 +613,60 @@ def test_middleware_execute_explicit_workdir_resolved_or_denied():
         wt.reset_binding(token2)
     assert h2.seen == []
     assert "拒绝" in out2.content
+
+
+def test_middleware_binding_denies_dotdot_escape():
+    """#377 穿越回归（中间件层，验证报告三形态）：→ error ToolMessage，
+    handler 不调用（文件不落地）；正确相对路径放行且重写为折叠后绝对路径。"""
+    mw = WorktreeIsolationMiddleware()
+    w = _p("wt", "issue-1")
+    b = _mw_binding(worktree=w, project_root=_p("proj"))
+
+    def _call(name: str, path: str):
+        h = _Handler()
+        req = _Req(name, {"file_path": path})
+        token = wt.set_binding(b)
+        try:
+            return mw.wrap_tool_call(req, h), h, req
+        finally:
+            wt.reset_binding(token)
+
+    # 形态1：相对 .. 越界（write_file('../../x.txt')）
+    out1, h1, _ = _call("write_file", "../../escaped.txt")
+    assert h1.seen == [] and getattr(out1, "status", None) == "error"
+    assert "拒绝" in out1.content
+    # 形态2：绝对路径内嵌 ..（write_file('{wt}/../../x.txt')）
+    out2, h2, _ = _call("write_file", w + "/../../escaped.txt")
+    assert h2.seen == [] and getattr(out2, "status", None) == "error"
+    # 形态3：edit_file 项目根 README（经 ..）——AC② 明示应拒绝的操作
+    out3, h3, _ = _call("edit_file", w + "/../../proj/README.md")
+    assert h3.seen == [] and getattr(out3, "status", None) == "error"
+    # 正确示例不误伤：worktree 内相对路径（含 .. 但折叠后在内）放行 + 重写
+    out4, h4, req4 = _call("write_file", "sub/../x.py")
+    assert out4 == "OK:write_file" and len(h4.seen) == 1
+    assert req4.tool_call["args"]["file_path"] == _p("wt", "issue-1", "x.py")
+
+
+def test_middleware_execute_dotdot_workdir_denied():
+    """#377 穿越回归：execute 显式 workdir 经 .. 越界 → 拒绝（handler 不调用）。"""
+    from src.execute_workdir import workdir_context
+
+    mw = WorktreeIsolationMiddleware()
+    seen = []
+
+    def handler(req):
+        seen.append(workdir_context.get())
+        return "OK"
+
+    b = _mw_binding()
+    req = _Req("execute", {"command": "ls", "workdir": "../../elsewhere"})
+    token = wt.set_binding(b)
+    try:
+        out = mw.wrap_tool_call(req, handler)
+    finally:
+        wt.reset_binding(token)
+    assert seen == []  # 未放行
+    assert "拒绝" in out.content
 
 
 def test_middleware_other_tools_pass_through():

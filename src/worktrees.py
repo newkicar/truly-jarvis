@@ -354,10 +354,60 @@ def _norm(path: str | Path) -> str:
     return str(path).replace("\\", "/").lower()
 
 
+def _collapse_dots(path: str) -> str:
+    """词法折叠斜杠路径中的 ``.`` / ``..`` 段（无 I/O、不解析符号链接、保留大小写）。
+
+    #377 安全修复（路径穿越）：包含性判定必须先折叠 ``..`` 再比较——否则
+    ``D:/wt/../../x`` 会被纯前缀比较（startswith）误判为「worktree 内」，
+    绑定子代理可越界写（验证 Agent e2e 实证三形态）。与 :func:`_norm` 同纪律：
+    纯字符串词法处理，不经 Path、不触文件系统。
+
+    根形态保留：盘符（``D:/``）、POSIX（``/``）、UNC（``//host/share/``）。
+    绝对路径 ``..`` 弹到根之上为 no-op（POSIX ``/.. == /`` 语义）；相对路径
+    前导 ``..`` 保留（词法上无法越过 cwd，与 ``posixpath.normpath`` 一致）。
+    大小写原样保留（Linux 文件名大小写敏感——重写 args 不得改变大小写）。
+    """
+    s = str(path).replace("\\", "/")
+    prefix = ""
+    if s.startswith("//"):  # UNC //host/share（保留前两段为根）
+        segs = [seg for seg in s.split("/") if seg]
+        if len(segs) >= 2:
+            prefix = "//" + segs[0] + "/" + segs[1] + "/"
+            rest = "/".join(segs[2:])
+        else:
+            prefix = "//"
+            rest = "/".join(segs)
+    elif len(s) >= 2 and s[1] == ":":  # 盘符 D:（视作绝对根）
+        prefix = s[:2] + "/"
+        rest = s[2:].lstrip("/")
+    elif s.startswith("/"):  # POSIX 绝对
+        prefix = "/"
+        rest = s.lstrip("/")
+    else:  # 相对路径
+        rest = s
+    out: list[str] = []
+    for seg in rest.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if out and out[-1] != "..":
+                out.pop()
+            elif not prefix:
+                out.append("..")  # 相对路径：无可弹段，前导 .. 保留
+            # 绝对路径：.. 弹到根之上 no-op
+            continue
+        out.append(seg)
+    return prefix + "/".join(out)
+
+
 def path_in_worktree(worktree: str | Path, target: str | Path) -> bool:
-    """target 是否落在 worktree 内（相等或子路径）。纯字符串比较。"""
-    wt = _norm(worktree)
-    tgt = _norm(target)
+    """target 是否落在 worktree 内（相等或子路径）。
+
+    两侧先归一再比较（分隔符/大小写 + ``.``/``..`` 段折叠——#377 穿越修复：
+    未归一形态 ``{wt}/../../x`` 会被纯前缀比较误判为「内」）。
+    """
+    wt = _collapse_dots(_norm(worktree))
+    tgt = _collapse_dots(_norm(target))
     return tgt == wt or tgt.startswith(wt + "/")
 
 
@@ -372,6 +422,8 @@ def is_instruction_file(
     """target 是否是 worktree 外的项目根只读指令文件（AGENTS/CLAUDE/CONTEXT.md）。
 
     仅限项目根**直接子文件**（父目录 == 项目根），worktree 内同名文件不算。
+    父目录比较前对 target 做词法归一（折叠 ``..``——#377 穿越修复：
+    ``{wt}/../../proj/AGENTS.md`` 这类形态归一后才命中项目根白名单判定）。
     """
     name = str(target).replace("\\", "/").rsplit("/", 1)[-1]
     if name not in _INSTRUCTION_FILES:
@@ -379,23 +431,27 @@ def is_instruction_file(
     if path_in_worktree(worktree, target):
         return False
     root = _norm(project_root)
-    tgt = str(target).replace("\\", "/")
+    tgt = _collapse_dots(str(target).replace("\\", "/")).lower()
     parent = tgt.rsplit("/", 1)[0].lower() if "/" in tgt else tgt.lower()
     return parent == root
 
 
 def resolve_scoped(worktree: str | Path, path: str) -> str:
-    """把工具收到的路径解析为绝对路径：绝对 → 原样；相对 → 以 worktree 为基准
-    （#10 的「相对路径以项目根为基准」在绑定语义下收窄到 worktree 根）。
+    """把工具收到的路径解析为绝对路径：绝对 → 归一后原样；相对 → 以 worktree
+    为基准拼接后归一（#10 的「相对路径以项目根为基准」在绑定语义下收窄到
+    worktree 根）。
 
-    返回值统一正斜杠（Windows 反斜杠归一——path_in_worktree 的比较基准）。
+    返回值统一正斜杠并**词法折叠 ``.``/``..`` 段**（#377 穿越修复：拼接产物
+    不得残留 ``..``——:func:`path_in_worktree` 按前缀判定，未归一形态会误判
+    「在内」）。大小写原样保留（Linux 文件名大小写敏感——重写 args 不得改变
+    大小写；:func:`_norm` 的小写化只用于比较层）。
     """
     raw = str(path)
     p = Path(raw)
     if p.is_absolute():
-        return str(p).replace("\\", "/")
-    joined = Path(str(worktree)) / raw
-    return str(joined).replace("\\", "/")
+        return _collapse_dots(raw.replace("\\", "/"))
+    joined = str(Path(str(worktree)) / raw).replace("\\", "/")
+    return _collapse_dots(joined)
 
 
 def file_path_rule(
