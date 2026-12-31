@@ -257,7 +257,8 @@ class TestDefaultPathGate:
         cfg = _cfg(monkeypatch, home, ws)
         captured = _spy_build(monkeypatch)
         agent = build_agent(cfg, model=ToolCapableFake(reply="ok"))
-        assert _names(captured["tools"]) == ["quick_search", "create_goal", "complete_goal", "get_goal", "update_goal", "question"]
+        # #355: file_tools（edit_file/grep）追加在 main_tools（含 question）之后；默认无 restrictive profile 不被过滤
+        assert _names(captured["tools"]) == ["quick_search", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep"]
         assert captured["system_prompt"] == build_main_prompt(config=cfg)
         assert agent is not None
 
@@ -266,7 +267,8 @@ class TestDefaultPathGate:
         cfg = _cfg(monkeypatch, home, ws)
         captured = _spy_build(monkeypatch)
         build_agent(cfg, model=ToolCapableFake(reply="ok"), mcp_tools=[_mcp_tool("git_status")])
-        assert _names(captured["tools"]) == ["quick_search", "git_status", "create_goal", "complete_goal", "get_goal", "update_goal", "question"]
+        # #355: file_tools（edit_file/grep）追加在 main_tools（含 question）之后；默认无 restrictive profile 不被过滤
+        assert _names(captured["tools"]) == ["quick_search", "git_status", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep"]
 
     def test_default_memory_files(self, monkeypatch):
         home, ws = _new_home(), _new_workspace()
@@ -361,7 +363,8 @@ class TestBuildAgentWithSpec:
             mcp_tools=[_mcp_tool("git_status"), _mcp_tool("other_tool")],
             profile_spec=spec,
         )
-        assert _names(captured["tools"]) == ["other_tool", "create_goal", "complete_goal", "get_goal", "update_goal", "question"]
+        # #355: edit_file/grep 不在 deny 清单 → 保留（治理面只移除被 deny 项）
+        assert _names(captured["tools"]) == ["other_tool", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep"]
 
     def test_tool_allow_restricts(self, monkeypatch):
         home, ws = _new_home(), _new_workspace()
@@ -374,7 +377,22 @@ class TestBuildAgentWithSpec:
             mcp_tools=[_mcp_tool("git_status"), _mcp_tool("other_tool")],
             profile_spec=spec,
         )
+        # #355: allow 清单仅 git_status——file_tools（edit_file/grep）经同一治理面被过滤，
+        # 不再绕过漏进清单（本断言即 #355 治理面回归守卫）。
         assert _names(captured["tools"]) == ["git_status"]
+
+    def test_tool_deny_removes_file_tools(self, monkeypatch):
+        # #355: file_tools 纳入治理面——profile deny 可移除 edit_file（与 question 同语义），
+        # grep 不在 deny 清单故不受影响。钉死「过滤后拼接不绕过 profile」。
+        home, ws = _new_home(), _new_workspace()
+        cfg = _cfg(monkeypatch, home, ws)
+        spec = bake_spec(cfg, _profile(deny=("edit_file",)), str(ws))
+        captured = _spy_build(monkeypatch)
+        build_agent(cfg, model=ToolCapableFake(reply="ok"), profile_spec=spec)
+        names = _names(captured["tools"])
+        assert "edit_file" not in names
+        assert "grep" in names
+        assert "question" in names
 
     def test_all_optional_deny_execute_is_false(self, monkeypatch):
         home, ws = _new_home(), _new_workspace()

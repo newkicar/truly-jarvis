@@ -170,7 +170,18 @@ def test_build_agent_injects_mcp_tools(tmp_path, monkeypatch):
     build_agent(cfg, model=model, mcp_tools=fake_tools)
 
     tool_names = [t.name for t in captured.get("tools", [])]
-    assert tool_names == ["quick_search", "git_status", "create_goal", "complete_goal", "get_goal", "update_goal", "question"]
+    # #355: file_tools（edit_file/grep 同名替换）追加在 main_tools（含 #356 question）之后，仅主代理注入
+    assert tool_names == [
+        "quick_search",
+        "git_status",
+        "create_goal",
+        "complete_goal",
+        "get_goal",
+        "update_goal",
+        "question",
+        "edit_file",
+        "grep",
+    ]
 
 
 def test_build_agent_no_mcp_tools_still_has_quick_search(tmp_path, monkeypatch):
@@ -191,7 +202,17 @@ def test_build_agent_no_mcp_tools_still_has_quick_search(tmp_path, monkeypatch):
     build_agent(cfg, model=model)
 
     tool_names = [t.name for t in captured.get("tools", [])]
-    assert tool_names == ["quick_search", "create_goal", "complete_goal", "get_goal", "update_goal", "question"]
+    # #355: file_tools（edit_file/grep 同名替换）追加在 main_tools（含 #356 question）之后，仅主代理注入
+    assert tool_names == [
+        "quick_search",
+        "create_goal",
+        "complete_goal",
+        "get_goal",
+        "update_goal",
+        "question",
+        "edit_file",
+        "grep",
+    ]
 
 
 def test_build_agent_registers_skill_sources(tmp_path, monkeypatch):
@@ -850,9 +871,9 @@ def test_file_tool_description_overrides_effective():
     mw = FilesystemMiddleware(backend=FilesystemBackend(root_dir=".", virtual_mode=True))
     tools = _apply_tool_description_overrides(mw.tools, TOOL_DESCRIPTION_OVERRIDES)
     desc = {t.name: t.description for t in tools}
-    # grep：字面量非正则（issue 点名关键句）
-    assert "字面量" in desc["grep"]
-    assert "不是正则" in desc["grep"]
+    # grep：#355 改写为正则语义（literal=true 纯文本退路；非法正则明确报错）
+    assert "正则" in desc["grep"]
+    assert "literal" in desc["grep"]
     # read：分页参数 + 先 grep 定位再读片段
     assert "offset" in desc["read_file"] and "limit" in desc["read_file"]
     assert "grep" in desc["read_file"]
