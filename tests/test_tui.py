@@ -1850,6 +1850,29 @@ async def test_permission_modal_loss_rescues_hang():
 
 
 @pytest.mark.asyncio
+async def test_wait_modal_dismiss_timeout_auto_rejects():
+    """#378 AC3：审批超时（permission_state 注入 0.2s 小超时）→ _wait_modal_dismiss
+    自动拒绝 + 通知（有界等待：超时机制本身即被测对象，非同步用 sleep）。"""
+    intr = _FakeInterrupt("execute", {"command": "whoami"})
+    app = JarvisApp(
+        None,
+        FakeAgent(reply="x", interrupted=True, interrupts=[intr]),
+        {"default": "ask", "tools": {}, "approval_timeout_seconds": 0.2},
+    )
+    notified: list = []
+    app.notify = lambda message, **kw: notified.append(message)
+    inv = commands.ToolInvocation.from_action(intr.value["action_requests"][0])
+    async with app.run_test() as pilot:
+        task = asyncio.create_task(app._wait_modal_dismiss(inv))
+        await pilot.pause()
+        assert isinstance(app.screen, PermissionModal), "审批弹窗未打开"
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result == {"decision": "reject"}, "超时未自动拒绝"
+        assert any("审批超时" in m for m in notified), "超时无通知"
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
 async def test_guard_notifier_lifecycle():
     """#347 守卫降噪：on_mount 登记守卫通知器、卸载注销；toast 走 markup=False。"""
     from src import resilience

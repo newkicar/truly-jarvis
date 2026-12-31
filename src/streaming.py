@@ -19,6 +19,15 @@ REJECT_MESSAGE = "用户拒绝了该操作，请更换方案或询问用户。�
 # HITL 中间件只读 "decisions" 键，额外键虽被容忍但不入 checkpoint 更干净）。
 _ALWAYS_APPROVE_KEY = "always_approve_intents"
 
+# #378 并发审批队列：per-interrupt 决策映射的内部键
+# （{interrupt_id: {"decisions": [...]}}，非上线键）。≥2 个带 id 的 pending
+# interrupt 时 langgraph 要求 resume 为 {interrupt_id: value} map 形状
+# （langgraph 1.2.16 _loop.py 实证 + docs-langchain「Handling multiple
+# interrupts」）；state.resume 保持平坦（_apply_deferred_approvals /
+# _count_rejected_actions / scheduler / background_subagents 契约不变），
+# _wire_resume 上线时转 map；单键或无键保持旧平坦形状（单代理路径不变，AC4）。
+_QUEUE_KEY = "queue_resume_map"
+
 # tui-ux10: Esc drain 看门狗轮询间隔（秒）——取消后立即请求 drain，不等 item 到达。
 _DRAIN_WATCHDOG_INTERVAL_S = 0.05
 
@@ -361,7 +370,13 @@ def filter_pending_interrupts(interrupts, resolved_keys: set[str] | frozenset[st
         ]
         if not pending:
             continue
-        filtered.append(type("I", (), {"value": {**value, "action_requests": pending}})())
+        clone = type("I", (), {"value": {**value, "action_requests": pending}})()
+        # #378: 保留 interrupt id（并发审批队列的 resume map 键；匿名重建
+        # 对象默认丢 id → TUI 路径多中断时无法组 map）
+        intr_id = getattr(interrupt, "id", None)
+        if intr_id is not None:
+            clone.id = intr_id
+        filtered.append(clone)
     return filtered
 def _fallback_thread_id(permission_state: dict | None) -> str:
     """#107 共享键 vestigial：显式 thread_id 缺失时回落（写入已封死，恒 "" = fail-safe 更严）。"""
@@ -416,6 +431,21 @@ def _apply_approve_override(inv, permission_state: dict, thread_id: str) -> None
         record_override(permission_state, thread_id)
 
 
+def _is_batch_eligible(inv) -> bool:
+    """#378: 批量允许资格（委托 approval_queue 单一真源；故障 → False 逐卡）。"""
+    from src.approval_queue import is_batch_eligible
+
+    return is_batch_eligible(inv)
+
+
+def _batch_approve_action(inv, permission_state, thread_id: str, decisions: list) -> None:
+    """#378: 批量覆盖的免询问放行——决策形状与 plain approve 逐字一致。"""
+    _safe_emit("approval_approved", inv.name, thread_id)
+    decisions.append({"type": "approve"})
+    if permission_state is not None:
+        _apply_approve_override(inv, permission_state, thread_id)
+
+
 def _handle_always_approve(
     inv,
     result: dict,
@@ -458,11 +488,14 @@ def _dispatch_decision(
     thread_id: str,
     decisions: list[dict],
     intents: list[dict] | None = None,
+    batch: list[bool] | None = None,
 ) -> str:
     """分发单条 ask_action 结果 → append 决策；返回 "ok"/"break"/"abort"。
 
     #350: intents = always-approve 延迟持久化意图收集列表（None = 一次性列表，
     调用方不关心持久化；生产路径 collect_interrupt_decisions 恒传真实列表）。
+    #378: batch = 批量允许标志槽（单元素 list 可变传递）；approve_batch 决策且
+    当前卡 eligible 时置位 → 后续同类低风险卡免询问直接放行（见 _collect_one_action）。
     """
     decision = result.get("decision")
     if decision == "approve":
@@ -470,6 +503,16 @@ def _dispatch_decision(
         decisions.append({"type": "approve"})
         if permission_state is not None:
             _apply_approve_override(inv, permission_state, thread_id)
+    elif decision == "approve_batch":
+        # #378: 本批全部允许一次——当前卡放行；eligible 时置批量标志
+        # （后续同类低风险卡跳过询问）。非 eligible 防御：按单次放行处理，
+        # 不自动批他人（前端只在 eligible 卡显示批量按钮，此处双保险）。
+        _safe_emit("approval_approved", inv.name, thread_id)
+        decisions.append({"type": "approve"})
+        if permission_state is not None:
+            _apply_approve_override(inv, permission_state, thread_id)
+        if batch is not None and _is_batch_eligible(inv):
+            batch[0] = True
     elif decision == "reject":
         _safe_emit("approval_rejected", inv.name, thread_id)
         decisions.append({"type": "reject", "message": REJECT_MESSAGE})
@@ -539,6 +582,7 @@ def _finish_one_action(
     thread_id: str,
     decisions: list[dict],
     intents: list[dict] | None = None,
+    batch: list[bool] | None = None,
 ) -> str:
     """拿到 ask 结果后的决策分发（同步/异步变体共享；返回 ok/break/abort）。
 
@@ -560,6 +604,7 @@ def _finish_one_action(
         thread_id=thread_id,
         decisions=decisions,
         intents=intents,
+        batch=batch,
     )
 
 
@@ -575,6 +620,7 @@ def _collect_one_action(
     on_always_approve,
     decisions: list[dict],
     intents: list[dict] | None = None,
+    batch: list[bool] | None = None,
 ) -> str:
     """单条 action 的决策收集；返回 "ok"/"break"（子代理归一化后破内循环）/"abort"（主线放弃）。"""
     resolved, inv = _prepare_one_action(
@@ -586,6 +632,10 @@ def _collect_one_action(
     )
     if resolved:
         return "ok"
+    if batch is not None and batch[0] and _is_batch_eligible(inv):
+        # #378: 批量允许已置位 + 当前卡同类低风险（只读 execute）→ 免询问放行
+        _batch_approve_action(inv, permission_state, thread_id, decisions)
+        return "ok"
     result = ask_action(inv)
     return _finish_one_action(
         result,
@@ -596,6 +646,7 @@ def _collect_one_action(
         thread_id=thread_id,
         decisions=decisions,
         intents=intents,
+        batch=batch,
     )
 
 
@@ -611,6 +662,7 @@ async def _collect_one_action_async(
     on_always_approve,
     decisions: list[dict],
     intents: list[dict] | None = None,
+    batch: list[bool] | None = None,
 ) -> str:
     """#364: _collect_one_action 的异步变体（ask_action 为 coroutine 函数）。
 
@@ -627,6 +679,10 @@ async def _collect_one_action_async(
     )
     if resolved:
         return "ok"
+    if batch is not None and batch[0] and _is_batch_eligible(inv):
+        # #378: 批量允许已置位 + 当前卡同类低风险（只读 execute）→ 免询问放行
+        _batch_approve_action(inv, permission_state, thread_id, decisions)
+        return "ok"
     result = await ask_action(inv)
     return _finish_one_action(
         result,
@@ -637,7 +693,25 @@ async def _collect_one_action_async(
         thread_id=thread_id,
         decisions=decisions,
         intents=intents,
+        batch=batch,
     )
+
+
+def _build_queue_slice(
+    queue: dict, interrupt, start: int, decisions: list[dict]
+) -> None:
+    """#378: 记录单个 interrupt 的决策切片到队列映射（无 id 的中断跳过）。"""
+    intr_id = getattr(interrupt, "id", None)
+    if intr_id is None:
+        return
+    queue[str(intr_id)] = {"decisions": decisions[start:]}
+
+
+def _attach_queue(payload: dict, queue: dict) -> dict:
+    """#378: ≥2 个带 id 中断时附 _QUEUE_KEY（resume map 载荷）；否则原样返回。"""
+    if len(queue) >= 2:
+        payload[_QUEUE_KEY] = queue
+    return payload
 
 
 def collect_interrupt_decisions(
@@ -658,13 +732,21 @@ def collect_interrupt_decisions(
     收集期不修改 permission_state / 不写 jarvis.json——保证 resume 重跑时 when
     谓词稳定、中断集不缩水。意图由 _apply_deferred_approvals 在 resume 被成功
     消费后持久化（阶段二）。
+
+    #378 并发审批队列：①按中断序逐卡呈现（排队），per-interrupt 决策切片存
+    ``queue_resume_map`` 键（≥2 个带 id 中断时附加；_wire_resume 上线转
+    langgraph resume map，单中断路径载荷形状逐字不变）；②approve_batch 决策
+    置批量标志——后续同类低风险（只读 execute）卡免询问放行（AC2）。
     """
     decisions: list[dict] = []
     intents: list[dict] = []
+    queue: dict = {}
+    batch = [False]
     thread_id = thread_id or _fallback_thread_id(permission_state)
 
     for interrupt in interrupts:
         value = _interrupt_value(interrupt)
+        start = len(decisions)
         # ①c: 子代理中断 payload 携带 requester（{subagent_name, task_desc}），主线无此键
         n_actions = len(value.get("action_requests", []))
         for idx, action in enumerate(value.get("action_requests", [])):
@@ -679,15 +761,17 @@ def collect_interrupt_decisions(
                 on_always_approve=on_always_approve,
                 decisions=decisions,
                 intents=intents,
+                batch=batch,
             )
             if outcome == "abort":
                 return None
             if outcome == "break":
                 break
+        _build_queue_slice(queue, interrupt, start, decisions)
     payload: dict = {"decisions": decisions}
     if intents:
         payload[_ALWAYS_APPROVE_KEY] = intents
-    return payload
+    return _attach_queue(payload, queue)
 
 
 async def collect_interrupt_decisions_async(
@@ -704,13 +788,18 @@ async def collect_interrupt_decisions_async(
     ask_action 需 await 模态框（同步版的阻塞 call_from_thread 语义不适用）。
     决策语义与载荷形状与同步版逐字一致（{"decisions": [...]} + 可选
     always_approve_intents 键；共享 _prepare/_finish/_dispatch 内核）。
+    #378: 队列映射/批量允许语义同同步版（后台审批为单中断 SimpleNamespace
+    无 id，queue 恒空 → 载荷形状不变）。
     """
     decisions: list[dict] = []
     intents: list[dict] = []
+    queue: dict = {}
+    batch = [False]
     thread_id = thread_id or _fallback_thread_id(permission_state)
 
     for interrupt in interrupts:
         value = _interrupt_value(interrupt)
+        start = len(decisions)
         n_actions = len(value.get("action_requests", []))
         for idx, action in enumerate(value.get("action_requests", [])):
             outcome = await _collect_one_action_async(
@@ -724,15 +813,17 @@ async def collect_interrupt_decisions_async(
                 on_always_approve=on_always_approve,
                 decisions=decisions,
                 intents=intents,
+                batch=batch,
             )
             if outcome == "abort":
                 return None
             if outcome == "break":
                 break
+        _build_queue_slice(queue, interrupt, start, decisions)
     payload: dict = {"decisions": decisions}
     if intents:
         payload[_ALWAYS_APPROVE_KEY] = intents
-    return payload
+    return _attach_queue(payload, queue)
 
 
 def consume_stream_events(
@@ -1378,9 +1469,24 @@ def _wire_resume(payload: Any) -> Any:
     """#350: resume 上线前剥掉内部延迟持久化意图键（langchain HITL 只读
     "decisions" 键；意图留在内存 state.resume，由 _apply_deferred_approvals
     在 resume 被成功消费后使用，不入 checkpoint）。非 dict / 无意图键原样返回。
+
+    #378 并发审批队列：载荷携带 ``queue_resume_map`` 且 ≥2 键时转 langgraph
+    的 {interrupt_id: value} resume map 形状（每中断各收各的决策；多 pending
+    interrupt flat resume 会 RuntimeError——langgraph 1.2.16 实证）。意图键
+    剥离行为逐字不变（#350 契约）；单键/无键 queue 保持旧平坦形状（单代理
+    路径逐字节不变，AC4）。state.resume 本体始终平坦，此转换只发生上线瞬间。
     """
-    if isinstance(payload, dict) and _ALWAYS_APPROVE_KEY in payload:
-        return {k: v for k, v in payload.items() if k != _ALWAYS_APPROVE_KEY}
+    if not isinstance(payload, dict):
+        return payload
+    queue = payload.get(_QUEUE_KEY)
+    if isinstance(queue, dict) and len(queue) >= 2:
+        return dict(queue)
+    if _ALWAYS_APPROVE_KEY in payload or _QUEUE_KEY in payload:
+        return {
+            k: v
+            for k, v in payload.items()
+            if k != _ALWAYS_APPROVE_KEY and k != _QUEUE_KEY
+        }
     return payload
 
 

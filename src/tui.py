@@ -356,9 +356,14 @@ class JarvisTextArea(PasteTextArea):
 class PermissionModal(ModalScreen):
     """HITL 审批覆盖层（对标 opencode permission dialog）。
 
-    四按钮：放行(a) / 始终允许(s) / 拒绝(d) / 编辑参数(e)。
-    dismiss 结果: dict{"decision": "approve"|"reject"|"always_approve"|"edit",
-    "message": str?, "edited": {name, args}?}；"cancel" 表示放弃本轮。
+    四按钮：放行(a) / 始终允许(s) / 拒绝(d) / 编辑参数(e)；#378 并发审批队列：
+    同类低风险（只读 execute）且本批 ≥2 张 eligible 卡时追加第五按钮
+    「本批全部允许一次」(b)——内核只批 eligible 卡，写/删/危险命令不入批。
+    队列上下文（queue_pos/queue_total/batch_n）与子代理来源标记（requester）
+    由调用方注入；缺省 0/None = 旧版四按钮形态（单代理路径不变，AC4）。
+    dismiss 结果: dict{"decision": "approve"|"reject"|"always_approve"|"edit"
+    |"approve_batch", "message": str?, "edited": {name, args}?}；
+    "cancel" 表示放弃本轮。
     """
     # tui-ux8：默认焦点落在「放行」（Screen.AUTO_FOCUS 覆盖 App 的 "*"，
     # 否则 Modal 激活时焦点落 DOM 首个可聚焦部件 #perm_box，Enter 无绑定）
@@ -369,6 +374,7 @@ class PermissionModal(ModalScreen):
         Binding("s", "always", "始终允许", show=False),
         Binding("d", "choose('reject')", "拒绝", show=False),
         Binding("e", "edit_params", "编辑参数", show=False),
+        Binding("b", "choose('approve_batch')", "本批全部允许", show=False),
         Binding("escape", "choose('cancel')", "放弃", show=False),
     ]
 
@@ -396,6 +402,13 @@ class PermissionModal(ModalScreen):
     #perm_note {
         color: $text-muted;
         margin-top: 1;
+    }
+    #perm_queue {
+        color: $text-muted;
+        text-style: bold;
+    }
+    #perm_source {
+        color: $warning;
     }
     #perm_preview {
         height: auto;
@@ -426,6 +439,9 @@ class PermissionModal(ModalScreen):
         proxy_mark: bool = False,
         pattern_hint: str | None = None,
         pattern_tool: str | None = None,
+        queue_pos: int = 0,
+        queue_total: int = 0,
+        batch_n: int = 0,
     ):
         super().__init__()
         self.inv = inv
@@ -441,6 +457,10 @@ class PermissionModal(ModalScreen):
         # #362: 模式学习建议（None = 不可建议：危险前缀/项目外路径 → 隐藏「始终允许」档）
         self.pattern_hint = pattern_hint
         self.pattern_tool = pattern_tool or inv.name
+        # #378: 并发审批队列上下文（位置标记 k/N + 批量按钮显隐；缺省 = 旧版形态）
+        self.queue_pos = queue_pos
+        self.queue_total = queue_total
+        self.batch_n = batch_n
         # issue-10：弹窗经异常路径销毁（Textual 丢弃 result callback）时的兜底回调
         self._on_lost = on_lost
         self._settled = False
@@ -468,6 +488,18 @@ class PermissionModal(ModalScreen):
         # 崩溃.txt 根因：工具参数/diff 是不可信文本，Label/Static 默认 markup=True
         # 会把含 [ ' = 的命令/ diff 当 Rich markup 解析（MarkupError / 静默截断）。
         with VerticalScroll(id="perm_box", can_focus=False):
+            # #378: 队列位置标记（并发审批排队呈现：第 k/N 张；无队列上下文不显示）
+            if self.queue_total >= 1:
+                yield Label(
+                    f"审批请求 {self.queue_pos}/{self.queue_total}",
+                    id="perm_queue",
+                    markup=False,
+                )
+            # #378: 来源标记——子代理审批显示请求方（名称 + 任务 + worktree 绑定）；
+            # 主线审批无 requester 不显示。不可信文本一律 markup=False 纯文本通道。
+            req = getattr(self.inv, "requester", None)
+            if req:
+                yield Label(self._source_line(req), id="perm_source", markup=False)
             yield Label(f"Tool: {self.inv.name}{' [代批]' if self.proxy_mark else ''}", id="perm_tool", markup=False)
             # #319/§4.2 path 角色：文件工具路径 = 受控提取点（结构化字段）→ magenta
             # （path_markup 内已 escape）；execute 的「Command:」是命令文本非路径，
@@ -504,6 +536,34 @@ class PermissionModal(ModalScreen):
             )
             yield Button("拒绝", id="btn_reject", variant="error")
             yield Button("编辑参数", id="btn_edit", variant="default")
+            # #378: 批量允许按钮——仅当本卡 eligible 且本批 ≥2 张 eligible 卡时
+            # 出现（第五按钮条件渲染；缺省路径按钮行 4 个不变，AC4）
+            if self._batch_ok():
+                yield Button(
+                    f"本批全部允许 ({self.batch_n})",
+                    id="btn_batch",
+                    variant="warning",
+                )
+
+    def _source_line(self, req: dict) -> str:
+        """#378: 子代理来源标记行（名称 + 任务描述 + worktree 绑定）。"""
+        name = str(req.get("subagent_name") or "子代理")
+        desc = str(req.get("task_desc") or "")
+        wt = str(req.get("worktree") or "")
+        line = f"来源: 子代理 {name}"
+        if desc:
+            line += f"（{desc}）"
+        if wt:
+            line += f" @ {wt}"
+        return line
+
+    def _batch_ok(self) -> bool:
+        """#378: 批量按钮显隐 + b 键守卫——本卡 eligible 且本批 ≥2 张 eligible。"""
+        if self.batch_n < 2:
+            return False
+        from src.approval_queue import is_batch_eligible
+
+        return is_batch_eligible(self.inv)
 
     def _is_subagent(self) -> bool:
         """#362 合规边界：requester 非空 = 子代理审批（subagent_hitl 挂起链）。"""
@@ -518,6 +578,10 @@ class PermissionModal(ModalScreen):
             self.dismiss({"decision": "reject"})
         elif event.button.id == "btn_edit":
             self.action_edit_params()
+        elif event.button.id == "btn_batch":
+            # #378: 按钮仅在 _batch_ok() 时渲染；此处复核（防御焦点/键路径绕过）
+            if self._batch_ok():
+                self.dismiss({"decision": "approve_batch"})
 
     def action_edit_params(self) -> None:
         def got_edited(result) -> None:
@@ -534,6 +598,11 @@ class PermissionModal(ModalScreen):
         )
 
     def action_choose(self, decision: str) -> None:
+        if decision == "approve_batch" and not self._batch_ok():
+            # #378: b 键守卫——非 eligible 卡/本批不足 2 张时提示并留在审批 Modal
+            # （内核也有防御：非 eligible 的 approve_batch 按单次放行处理）
+            self.app.notify("当前审批不可批量允许（仅只读 execute 且本批 ≥2 张可入批）")
+            return
         self.dismiss({"decision": decision})
 
     def action_always(self) -> None:
@@ -3394,12 +3463,26 @@ class JarvisApp(App):
 
         return proxy_review_note(self.permission_state, tool, thread_id)
 
-    async def _wait_modal_dismiss(self, inv: commands.ToolInvocation, thread_id: str | None = None):
+    async def _wait_modal_dismiss(
+        self,
+        inv: commands.ToolInvocation,
+        thread_id: str | None = None,
+        *,
+        queue_pos: int = 0,
+        queue_total: int = 0,
+        batch_n: int = 0,
+    ):
         """push PermissionModal 并等待 dismiss 结果（在 UI 线程执行）。
 
         issue-10：exactly-once resolver——正常 dismiss 与异常销毁兜底
         （on_lost）谁先到谁认领，后到忽略。弹窗丢失时等待方以 None 认领
         （collect_interrupt_decisions 返回 None，回合安全放弃），不再永久挂起。
+
+        #378 并发审批队列：①queue_pos/queue_total/batch_n = 队列上下文
+        （位置标记 + 批量按钮显隐；缺省 0 = 旧版形态，后台审批路径不传）；
+        ②审批超时（permissions.approval_timeout_seconds，缺省 600s、≤0 禁用）
+        ——超时自动拒绝 + 通知（AC3：主代理收到 reject 标记、子代理任务以
+        失败结果回主会话）。
         """
         gen = self._hitl_generation
         holder: dict[str, object] = {"fired": False}
@@ -3433,24 +3516,53 @@ class JarvisApp(App):
             if getattr(inv, "requester", None)
             else suggest_pattern(inv.name, inv.args, project_root=self._workspace_root())
         )
-        self.push_screen(
-            PermissionModal(
-                inv,
-                vault_path=self._vault_path(),
-                workspace_root=self._workspace_root(),
-                on_lost=partial(resolve, None),
-                note=note,
-                override=override,
-                proxy_mark=proxy_mark,
-                pattern_hint=pattern_hint,
-            ),
-            resolve,
+        modal = PermissionModal(
+            inv,
+            vault_path=self._vault_path(),
+            workspace_root=self._workspace_root(),
+            on_lost=partial(resolve, None),
+            note=note,
+            override=override,
+            proxy_mark=proxy_mark,
+            pattern_hint=pattern_hint,
+            queue_pos=queue_pos,
+            queue_total=queue_total,
+            batch_n=batch_n,
         )
-        await done.wait()
+        self.push_screen(modal, resolve)
+        # #378 AC3: 超时自动拒绝（permission_state 携带 approval_timeout_seconds，
+        # build_permission_interrupts 注入；≤0 = 禁用）
+        from src.approval_queue import approval_timeout_seconds
+
+        timeout_s = approval_timeout_seconds(self.permission_state)
+        if timeout_s > 0:
+            try:
+                await asyncio.wait_for(done.wait(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                self._approval_timeout_reject(modal, resolve, inv, timeout_s)
+                await done.wait()  # dismiss 触发 resolve → done 置位（恰好一次）
+        else:
+            await done.wait()
         if gen != self._hitl_generation:
             return None
         value = holder.get("value")
         return value if isinstance(value, dict) else None
+
+    def _approval_timeout_reject(self, modal, resolve, inv, timeout_s: float) -> None:
+        """#378 AC3: 审批超时 = 自动拒绝 + 通知（reject 决策经图流转：主线收到
+        REJECT_MESSAGE、子代理任务以失败结果回主会话；通知面向用户）。"""
+        try:
+            self.notify(
+                f"审批超时（{timeout_s:.0f}s），已自动拒绝：{inv.name}",
+                timeout=8,
+                markup=False,
+            )
+        except Exception:  # noqa: BLE001 — app 收尾期 notify 失败不影响拒绝决策
+            pass
+        try:
+            modal.dismiss({"decision": "reject"})
+        except Exception:  # noqa: BLE001 — 屏栈异常路径：直接认领拒绝决策
+            resolve({"decision": "reject"})
 
     def _on_turn_incomplete(self, thread_id: str) -> None:
         self._mark_hitl_resolved(thread_id, set(self._pending_hitl_keys))

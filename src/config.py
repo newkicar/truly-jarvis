@@ -41,6 +41,8 @@ GLOBAL_DEFAULTS: dict = {
         "write_file": "ask",
         "edit_file": "ask",
         "delete": "ask",
+        # #378: 审批卡等待超时（秒）——超时自动拒绝并通知；≤0 = 禁用超时
+        "approval_timeout_seconds": 600,
     },
     "hooks": {"permission": []},
     "rag": {

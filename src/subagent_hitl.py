@@ -167,8 +167,20 @@ class SubAgentHitlWrapper(Runnable):
         }
 
     def _set_pending(self, main_tid: str, desc: str, payload: dict) -> None:
+        # #378: requester 附 worktree 绑定（队列条目来源标记：哪个代理在哪个工作树等审批）
+        requester = dict(payload.get("requester") or {})
+        try:
+            from src.worktrees import current_binding
+
+            binding = current_binding()
+            if binding is not None and "worktree" not in requester:
+                requester["worktree"] = binding.worktree
+        except Exception:  # noqa: BLE001 — 绑定读取故障不得阻断挂起
+            pass
+        payload["requester"] = requester
         entry = {"subagent_name": self.name, "task_desc": desc, "payload": payload, "ts": time.time()}
-        subagent_pending_set(self.permission_state, main_tid, entry)
+        # #378: 按子代理 id 索引（sub_key=self.name）——并发子代理并存不互相覆盖
+        subagent_pending_set(self.permission_state, main_tid, entry, sub_key=self.name)
         self.ledger[main_tid] = {"payload": payload, "task_desc": desc}
 
     def _cleanup_sub_thread(self, sub_cfg: dict) -> None:
@@ -247,7 +259,7 @@ class SubAgentHitlWrapper(Runnable):
         if main_tid in self.ledger:
             # 主线恢复重放：interrupt() 返回审批决策 -> 子图断点恢复（恰好一次）
             entry = self.ledger.pop(main_tid)
-            subagent_pending_clear(self.permission_state, main_tid)
+            subagent_pending_clear(self.permission_state, main_tid, sub_key=self.name)
             decisions = interrupt(entry["payload"])
             decisions = self._normalize_decisions(decisions, entry["payload"])
             res = self.inner.invoke(Command(resume=decisions), sub_cfg)
@@ -274,7 +286,7 @@ class SubAgentHitlWrapper(Runnable):
         sub_cfg = self._sub_config(main_tid)
         if main_tid in self.ledger:
             entry = self.ledger.pop(main_tid)
-            subagent_pending_clear(self.permission_state, main_tid)
+            subagent_pending_clear(self.permission_state, main_tid, sub_key=self.name)
             decisions = interrupt(entry["payload"])
             decisions = self._normalize_decisions(decisions, entry["payload"])
             res = await self.inner.ainvoke(Command(resume=decisions), sub_cfg)
