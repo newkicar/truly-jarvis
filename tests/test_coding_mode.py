@@ -46,9 +46,12 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 # prompt/suffix 未动，两哈希不变）
 # #356：主代理工具清单增 question（助手/编码两模式注入，issue 要求）——
 # 仅 _ASSISTANT_MAIN_TOOLS 快照更新；提示词/纪律/描述三哈希不受影响。
+# #376：task 描述增 dev/verify/merge 工作流角色指引（何时用哪个角色 + 派活
+# prompt 必含验收标准与 worktree 路径）——OVERRIDES 哈希四次更新；
+# prompt/suffix 未动，两哈希不变。
 _ASSISTANT_PROMPT_SHA = "bb7c12490cf22258a86e8094eef3d45f3c12464eec485fc5d990941946e85421"
 _ASSISTANT_SUFFIX_SHA = "1a38132b332eccfe2722283b2a2ba82701287250183a65392a40185930d5476d"
-_ASSISTANT_OVERRIDES_SHA = "80b78581567825354f71a4f2af344f57e84da83c3fd3aef5ae537469daa040a1"
+_ASSISTANT_OVERRIDES_SHA = "d18adea1a84d605ea818e11be3ceb892705a8f92bcb87a57e737c72ebd6b1c35"
 _ASSISTANT_MAIN_TOOLS = [
     "complete_goal",
     "create_goal",
@@ -265,7 +268,11 @@ def test_build_agent_coding_spy_assembly(monkeypatch):
 
 
 def test_build_agent_assistant_spy_gp_unchanged(monkeypatch):
-    """助手模式全装配对照：GP + researcher + knowledge_keeper 照旧（AC1 装配面）。"""
+    """助手模式全装配对照：GP + researcher + knowledge_keeper 照旧（AC1 装配面）。
+
+    #376：子代理面追加 dev/verify/merge 工作流角色（assistant 模式注册；
+    coding 面仍冻结 explore/general，见 test_build_agent_coding_spy_assembly）。
+    """
     case = _Case("assistant_build")
     captured: dict = {}
     try:
@@ -282,7 +289,15 @@ def test_build_agent_assistant_spy_gp_unchanged(monkeypatch):
         assert "quick_search" in tool_names
         assert _GOAL_TOOLS <= tool_names
         sub_names = [s["name"] for s in captured.get("subagents", [])]
-        assert sub_names == ["general-purpose", "researcher", "knowledge_keeper"]
+        # #376：researcher/knowledge_keeper/GP 原样保留，末尾追加工作流三角色
+        assert sub_names == [
+            "general-purpose",
+            "researcher",
+            "knowledge_keeper",
+            "dev",
+            "verify",
+            "merge",
+        ]
     finally:
         case.teardown()
 

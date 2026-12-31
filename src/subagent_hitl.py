@@ -92,8 +92,18 @@ def _build_inner(
     from deepagents.middleware.summarization import create_summarization_middleware
 
     model_sub = resolve_model(spec.get("model", model))
+    # #376: 可选 fs_tools 键——FilesystemMiddleware 工具清单白名单（verify/merge
+    # 只读角色：write/edit/delete 清单外 = 工具实例根本不创建，「Excluded tools
+    # are omitted entirely, not just hidden」——工具清单级架构强制）。缺键 =
+    # 默认全量供给（既有子代理行为逐字不变）。权限层兜底另由 spec middleware
+    # 里的 WorkflowWriteGuard 承担（双保险，见 workflow_agents.py）。
+    fs_tools = spec.get("fs_tools")
     middleware: list[Any] = [
-        FilesystemMiddleware(backend=backend, _permissions=None),
+        FilesystemMiddleware(
+            backend=backend,
+            _permissions=None,
+            **({"tools": list(fs_tools)} if fs_tools is not None else {}),
+        ),
         create_summarization_middleware(model_sub, backend),
         PatchToolCallsMiddleware(),
     ]

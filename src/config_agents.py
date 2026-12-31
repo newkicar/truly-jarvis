@@ -15,10 +15,16 @@ from src.permissions import (
     build_permission_deny_middleware,
     build_permission_interrupts,
 )
+from src.workflow_agents import WORKFLOW_ROLES
 
 log = logging.getLogger(__name__)
 
-RESERVED_AGENT_NAMES = frozenset({"researcher", "knowledge_keeper", "general-purpose"})
+# #376: 工作流角色名（dev/verify/merge）同列保留——agents.<role> 的配置面只有
+# model/prompt_extra 两键（workflow_agents.role_config 消费），同名自定义子代理
+# 拒收（防遮蔽内置角色；插件层 D6 地板经 src/plugins.py 共用本集合）。
+RESERVED_AGENT_NAMES = frozenset(
+    {"researcher", "knowledge_keeper", "general-purpose"} | set(WORKFLOW_ROLES)
+)
 
 
 def build_config_subagents(

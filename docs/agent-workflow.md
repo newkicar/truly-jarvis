@@ -14,7 +14,8 @@
 | 合并 Agent（merge） | 管理合并队列：rebase 要求、CI 核对、按序合并、合并后验证 main | 不得合并自己写的 PR；合并动作默认需人确认 |
 
 > 仓库内对应实现：`src/subagents.py` 的 researcher/knowledge_keeper/explore/general（#346）；
-> dev/verify/merge 三角色由 Issue #376 落地（`src/workflow_agents.py`），落地前由外部 Agent 代理。
+> dev/verify/merge 三角色已由 #376 落地（`src/workflow_agents.py`，assistant 模式子代理面；
+> verify/merge 只读 = fs_tools 工具清单 + WorkflowWriteGuard 权限层双保险，不靠提示词）。
 
 ## 1. 任务规划（第 1 步，开工前必做）
 
