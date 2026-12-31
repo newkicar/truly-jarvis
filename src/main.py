@@ -255,6 +255,39 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
     print("\n")
 
 
+def _cli_bg_event(task, status: str) -> None:
+    """#364: CLI 后台子代理事件 → stdout 行（后台线程直调 print，短行原子）。
+
+    CLI 无审批面：on_approval 不接 → 后台 HITL 任务保持挂起（绝不静默放行），
+    退出时 main() finally cancel_all 取消。结果注入仍走 jump_in（下一轮可见）。
+    """
+    from src.background_subagents import (
+        STATUS_AWAITING,
+        STATUS_CANCELLED,
+        STATUS_DONE,
+        STATUS_FAILED,
+    )
+
+    name = getattr(task, "subagent_name", "?")
+    tid = getattr(task, "task_id", "?")
+    if status == "submitted":
+        msg = f"[后台任务 {tid}] 已启动（{name}）"
+    elif status == STATUS_AWAITING:
+        msg = f"[后台任务 {tid}]（{name}）等待审批（CLI 无审批面，任务挂起至退出）"
+    elif status == STATUS_DONE:
+        msg = f"[后台任务 {tid}] 完成，结果将注入下一轮"
+    elif status == STATUS_FAILED:
+        msg = f"[后台任务 {tid}] 失败：{getattr(task, 'error', '') or '未知错误'}"
+    elif status == STATUS_CANCELLED:
+        msg = f"[后台任务 {tid}] 已取消"
+    else:
+        return
+    try:
+        print(msg, flush=True)
+    except Exception:  # noqa: BLE001 — 收尾期输出失败不影响后台线程
+        pass
+
+
 def main(argv=None) -> int:  # noqa: C901
     raw_args = argv if argv is not None else sys.argv
     args = raw_args[1:]
@@ -437,6 +470,10 @@ def main(argv=None) -> int:  # noqa: C901
         if not use_tui:
             for line in startup_lines:
                 print(line)
+            # #364: CLI 后台子代理事件通知（stdout 行；无审批面 → HITL 任务挂起至退出取消）
+            _bg_reg_cli = getattr(agent, "_jarvis_bg_registry", None)
+            if _bg_reg_cli is not None:
+                _bg_reg_cli.set_callbacks(on_event=_cli_bg_event)
 
         try:
             if use_tui:
@@ -463,6 +500,13 @@ def main(argv=None) -> int:  # noqa: C901
             else:
                 _run_session(agent, thread_id, sched, permission_state, config)
         finally:
+            # #364: 应用退出取消全部在途后台子代理任务（守护线程协作退出，无僵尸）
+            try:
+                _bg_reg = getattr(agent, "_jarvis_bg_registry", None)
+                if _bg_reg is not None:
+                    _bg_reg.cancel_all()
+            except Exception:  # noqa: BLE001 — 清理纪律：收尾异常不阻断 shutdown 链
+                pass
             try:
                 gc_handle.stop()
             except Exception:  # noqa: BLE001 — GC 纪律：收尾异常不阻断 shutdown 链

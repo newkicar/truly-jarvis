@@ -1939,6 +1939,10 @@ class JarvisApp(App):
         # tui-ux14 #04: 插队消息缓存区（单一事实源 JumpInRegistry，与主代理 before_model 注入共享）
         self._queue = jump_in_registry or JumpInRegistry()
         self._queue.on_change(self._schedule_queue_refresh)
+        # #364: 后台子代理注册表接线（状态栏 notify + HITL 审批卡）。registry 重建
+        # 路径按引用透传（/model、/mode 重建同一实例存活），回调只接一次；
+        # _gate_command_worker 换 agent 后补接一次（防御首装无 registry 的边界）。
+        self._wire_bg_registry(agent)
         self.title = "JARVIS"
         self._restore_theme()
         self._update_sub_title()
@@ -2590,6 +2594,92 @@ class JarvisApp(App):
         """
         self.notify(message, timeout=6, markup=False)
 
+    # -- #364: 后台子代理前端接线 ------------------------------------------------
+
+    def _wire_bg_registry(self, agent) -> None:
+        """#364: 给后台子代理注册表挂前端回调（注册表方法从后台线程调用，须线程安全）。
+
+        无 registry（测试 fake agent / 旧构建）静默跳过。回调为 app 绑定方法，
+        重建路径 registry 同实例透传 → 幂等重接无副作用。
+        """
+        reg = getattr(agent, "_jarvis_bg_registry", None)
+        if reg is None:
+            return
+        try:
+            reg.set_callbacks(on_event=self._bg_task_event, on_approval=self._bg_task_approval)
+        except Exception:  # noqa: BLE001 — 接线失败不阻断启动（任务仍可运行，仅无前端提示）
+            pass
+
+    def _bg_task_event(self, task, status: str) -> None:
+        """#364: 后台任务生命周期事件 → 状态栏 notify（后台线程直调，同 _guard_notify 纪律）。"""
+        from src.background_subagents import (
+            STATUS_AWAITING,
+            STATUS_CANCELLED,
+            STATUS_DONE,
+            STATUS_FAILED,
+        )
+
+        name = getattr(task, "subagent_name", "?")
+        tid = getattr(task, "task_id", "?")
+        if status == "submitted":
+            msg = f"后台任务 {tid} 已启动（{name}）"
+        elif status == STATUS_AWAITING:
+            msg = f"后台任务 {tid}（{name}）等待审批"
+        elif status == STATUS_DONE:
+            msg = f"后台任务 {tid} 完成，结果将注入下一轮"
+        elif status == STATUS_FAILED:
+            msg = f"后台任务 {tid} 失败：{getattr(task, 'error', '') or '未知错误'}"
+        elif status == STATUS_CANCELLED:
+            msg = f"后台任务 {tid} 已取消"
+        else:
+            return
+        try:
+            self.notify(msg, timeout=6, markup=False)
+        except Exception:  # noqa: BLE001 — app 收尾期 notify 失败不影响后台线程
+            pass
+
+    def _bg_task_approval(self, task, payload: dict) -> None:
+        """#364: 后台任务 HITL 审批（后台线程调用）→ UI 线程弹卡等裁决。
+
+        绝不静默放行：模态丢失/未知决策 → reject_approval（任务以失败结果回主会话，
+        AC③）；等待期间任务被取消（删会话/退出）→ 决策作废（registry 状态机兜底）。
+        """
+        from src.background_subagents import STATUS_CANCELLED
+
+        try:
+            result = self.call_from_thread(self._bg_ask_decisions, task, payload)
+        except Exception:  # noqa: BLE001 — app 未在运行/收尾中 → 按放弃处理
+            result = None
+        if getattr(task, "status", None) == STATUS_CANCELLED:
+            return
+        reg = getattr(self.agent, "_jarvis_bg_registry", None)
+        if reg is None:
+            return
+        if result is None:
+            reg.reject_approval(task.task_id)
+        else:
+            reg.resolve_approval(task.task_id, result)
+
+    async def _bg_ask_decisions(self, task, payload: dict):
+        """#364: 逐 action 弹 PermissionModal 收集决策（UI 线程协程；call_from_thread 分发）。
+
+        决策语义与主线审批逐字一致（streaming.collect_interrupt_decisions_async 共享
+        内核：hook 前置裁决 / approve / reject / always_approve 两阶段意图 / edit）。
+        """
+        from types import SimpleNamespace
+
+        from src import streaming
+
+        return await streaming.collect_interrupt_decisions_async(
+            [SimpleNamespace(value=payload)],
+            lambda inv: self._wait_modal_dismiss(inv, thread_id=task.main_tid),
+            permission_state=self.permission_state,
+            thread_id=task.main_tid,
+            on_always_approve=lambda name: self.notify(
+                f"已设置 {name} = allow（已写入 jarvis.json）", timeout=6, markup=False
+            ),
+        )
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         # tui-ux16: 点击「有新消息」hint → 跳到日志底部
         if event.button.id == "jump_hint":
@@ -2820,6 +2910,7 @@ class JarvisApp(App):
         #（worker 线程写；UI 读发生在门释放后）
         if agent_box[0] is not self.agent:
             self.agent = agent_box[0]
+            self._wire_bg_registry(self.agent)  # #364: 补接后台注册表回调（同实例幂等）
         self.call_from_thread(
             self._apply_command_result, result, new_thread, self._yolo_notify_text(text)
         )

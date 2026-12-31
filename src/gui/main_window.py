@@ -768,6 +768,11 @@ class MainWindow(QMainWindow):
                 # 重建型命令（/mode #346、/model #111 回落）→ runtime.agent 指向新 agent
                 # （worker 线程写字段；主线程读发生在门释放后 / 下一回合取用时）
                 self.presenter.runtime.agent = agent_box[0]
+                # #364: 补接后台注册表回调（registry 同实例透传，幂等防御）
+                try:
+                    self.presenter._wire_bg_registry()
+                except Exception:  # noqa: BLE001
+                    pass
             if replay_cid:
                 self.presenter.start_replay(new_tid or tid, replay_cid)
             elif new_tid:

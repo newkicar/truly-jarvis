@@ -59,6 +59,8 @@ GLOBAL_DEFAULTS: dict = {
         "edit_feedback_max": 10,
     },
     "goals": {"max_turns": 200},
+    # #364: 后台子代理并发上限（按主会话计在途任务数；task 工具 background=true）
+    "subagent": {"max_background": 2},
     "tui": {"copy_on_select": True},
     "share_agent_skills": True,
     # #160: GUI MCP 注入开关（双击 exe 开箱可用：缺省 True，配了 servers 即生效）
@@ -315,6 +317,10 @@ class Config:
     # 梦境沉淀//compact 等杂务全走主模型（零行为变化）；配置后杂务优先小模型，
     # 调用失败自动回落主模型并日志留痕，绝不阻塞主流程。
     model_small: dict = field(default_factory=dict)
+    # #364: 后台子代理并发上限（jarvis.json subagent.max_background，缺省 2：
+    # task 工具 background=true 按主会话计在途任务数，超限返回可行动错误；
+    # 钳 [0, 50]，0 = 禁用后台任务）
+    subagent_max_background: int = 2
     # tui-ux15: 梦境沉淀（dream 段：enabled/cron，缺省 enabled=True、cron='0 3 * * *'）
     dream: dict[str, object] = field(default_factory=dict)
     # gui15 G2: 自动压缩上下文阈值（token）；>0 时启用 LangChain SummarizationMiddleware
@@ -862,6 +868,20 @@ def load_config(  # noqa: C901
         else:
             goals_token_budget = max(0, min(goals_token_budget, 9999999999))
 
+    # #364: subagent.max_background 缺省 2；非整数回落默认 + warning；钳 [0, 50]
+    subagent_cfg = data.get("subagent", {})
+    if not isinstance(subagent_cfg, dict):
+        logging.warning("subagent 段非对象，忽略: %r", subagent_cfg)
+        subagent_cfg = {}
+    try:
+        subagent_max_background = int(subagent_cfg.get("max_background", 2))
+    except (TypeError, ValueError):
+        logging.warning(
+            "subagent.max_background 非整数，回落默认 2: %r", subagent_cfg.get("max_background")
+        )
+        subagent_max_background = 2
+    subagent_max_background = max(0, min(subagent_max_background, 50))
+
     share_agent_skills = data.get("share_agent_skills", True)
     if not isinstance(share_agent_skills, bool):
         logging.warning("share_agent_skills 非布尔，回落默认 True: %r", share_agent_skills)
@@ -946,6 +966,7 @@ def load_config(  # noqa: C901
         temperature=temperature,
         reasoning_effort=reasoning_effort,
         model_small=model_small,
+        subagent_max_background=subagent_max_background,
         mode=mode_raw,
         model_profiles=model_profiles_raw,
         dream=dream_cfg,

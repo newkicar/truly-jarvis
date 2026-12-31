@@ -54,6 +54,16 @@ class GuiRuntime:
 
     def close(self) -> None:
         self.closed = True
+        # #364: 取消本项目全部在途后台子代理任务（唤醒挂起 + 清子线程 checkpoint + 日志）。
+        # 生命周期绑定 checkpointer：close 后子代理图写 checkpoint 必失败，主动取消比
+        # 让任务以 DB 异常失败干净。注意：close_idle() 空闲回收（切项目）同样走此路径
+        # → 切项目即取消该项目在途后台任务（TUI 单 agent 无此问题；GUI 多项目语义）。
+        try:
+            _bg_reg = getattr(self.agent, "_jarvis_bg_registry", None)
+            if _bg_reg is not None:
+                _bg_reg.cancel_all()
+        except Exception:  # noqa: BLE001 — 清理尽力而为，不阻断 close 链
+            pass
         # 级联关调度器门（SchedulerGate 由 build_runtime 挂在 runtime 上；不级联则
         # apscheduler 非 daemon 线程泄漏贯穿后续测试，CI GC 期 SIGSEGV 根因）。
         # RegistryEntry.close() 先 shutdown 再 close()，双调幂等（shutdown 置 _sched=None）。
@@ -271,6 +281,50 @@ class GuiPresenter:
         # project_name_supplier(root) → 项目展示名（UI 展示语义，缺省回落 Path(project_root).name）。
         self._active_root_supplier: Callable[[], Any] | None = None
         self._project_name_supplier: Callable[[Any], str] | None = None
+        # #364: 后台子代理生命周期事件 → 状态栏（后台线程直调；Qt signal 跨线程
+        # queued connection 线程安全）。审批卡接线不做（GUI 卡片面复杂）：后台 HITL
+        # 任务保持挂起 + 状态栏提示，runtime.close() 时取消（已知限制，见交付报告）。
+        self._wire_bg_registry()
+
+    def _wire_bg_registry(self) -> None:
+        """#364: 给当前 agent 的后台注册表挂事件回调（幂等；重建换 agent 后由
+        main_window 调用点补接——registry 同实例透传，通常无需重接）。"""
+        reg = getattr(self.runtime.agent, "_jarvis_bg_registry", None)
+        if reg is None:
+            return
+        try:
+            reg.set_callbacks(on_event=self._bg_task_event)
+        except Exception:  # noqa: BLE001 — 接线失败不阻断（任务仍运行，仅无状态栏提示）
+            pass
+
+    def _bg_task_event(self, task, status: str) -> None:
+        """#364: 后台任务事件 → 状态栏常驻提示（与 TUI _bg_task_event 同语义）。"""
+        from src.background_subagents import (
+            STATUS_AWAITING,
+            STATUS_CANCELLED,
+            STATUS_DONE,
+            STATUS_FAILED,
+        )
+
+        name = getattr(task, "subagent_name", "?")
+        tid = getattr(task, "task_id", "?")
+        main_tid = getattr(task, "main_tid", "") or ""
+        if status == "submitted":
+            msg = f"后台任务 {tid} 已启动（{name}）"
+        elif status == STATUS_AWAITING:
+            msg = f"后台任务 {tid}（{name}）等待审批（GUI 暂无后台审批入口，退出时取消）"
+        elif status == STATUS_DONE:
+            msg = f"后台任务 {tid} 完成，结果将注入下一轮"
+        elif status == STATUS_FAILED:
+            msg = f"后台任务 {tid} 失败：{getattr(task, 'error', '') or '未知错误'}"
+        elif status == STATUS_CANCELLED:
+            msg = f"后台任务 {tid} 已取消"
+        else:
+            return
+        try:
+            self.bridge.status.emit(main_tid, msg)
+        except Exception:  # noqa: BLE001 — 收尾期信号失败不影响后台线程
+            pass
 
     def _get_lock(self, tid: str) -> "Lock":
         with self._locks_guard:
