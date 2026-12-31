@@ -419,7 +419,9 @@ class GuiPresenter:
 
         def _n() -> None:
             model = getattr(self.runtime.agent, "_jarvis_model", None)
-            name = generate_session_name(model, user_text)
+            # #363: 命名优先杂务小模型（未配置 → None，照走主模型）
+            small = getattr(self.runtime.agent, "_jarvis_small_model", None)
+            name = generate_session_name(model, user_text, small_model=small)
             if name:
                 self.session_registry.rename(tid, name, ai_generated=True)
                 self.bridge.refresh_sessions.emit()

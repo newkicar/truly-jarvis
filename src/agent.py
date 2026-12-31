@@ -196,10 +196,32 @@ def session_date_line(*, now: datetime | None = None) -> str:
     )
 
 
-def build_environment_block(config: Config) -> str:
-    """轻量运行环境（对标 OpenCode environment；不含用户所在地，ADR-0003）。"""
-    platform = sys.platform
+def build_tooling_block(config: Config) -> str:
+    """#363: 工具相关说明块（稳定层——工具/MCP 配置不变则逐字不变）。
+
+    从 build_environment_block 拆出：工具/子代理/Skills 行与运行环境无关，
+    紧跟主提示词放在最稳前缀，最小化网关前缀缓存的失配面；整体顺序见
+    build_main_prompt。
+    """
     mcp_n = len((config.mcps or {}).get("servers") or {}) if isinstance(config.mcps, dict) else 0
+    return "\n".join(
+        [
+            "## 工具与技能",
+            "- 主代理工具: quick_search, execute, read/grep/glob/ls, task, write_todos"
+            + (f", MCP×{mcp_n}" if mcp_n else ""),
+            "- 子代理: researcher（联网+vault）, knowledge_keeper（Inbox 沉淀）",
+            "- Skills: deepagents 已 discovery frontmatter；相关任务 read_file 对应 SKILL.md",
+        ]
+    )
+
+
+def build_environment_block(config: Config) -> str:
+    """轻量运行环境（对标 OpenCode environment；不含用户所在地，ADR-0003）。
+
+    #363: 工具相关行拆入 build_tooling_block（稳定层）；本块只保留
+    平台/项目根/知识库/记忆等环境行，置于日期行之前（易变端）。
+    """
+    platform = sys.platform
     vault_line = (
         f"- 知识库 /vault/: {config.vault_path}"
         if config.vault_path is not None
@@ -212,22 +234,26 @@ def build_environment_block(config: Config) -> str:
             f"- 项目根 /workspace/: {config.project_root}",
             vault_line,
             f"- 记忆 /memories/: {config.memory_dir}",
-            "- 主代理工具: quick_search, execute, read/grep/glob/ls, task, write_todos"
-            + (f", MCP×{mcp_n}" if mcp_n else ""),
-            "- 子代理: researcher（联网+vault）, knowledge_keeper（Inbox 沉淀）",
-            "- Skills: deepagents 已 discovery frontmatter；相关任务 read_file 对应 SKILL.md",
         ]
     )
 
 
-def build_main_prompt(*, config: Config | None = None, now: datetime | None = None) -> str:
-    """主系统提示词：会话日期 + 可选环境块 + 正文 + 可选项目指令（AGENTS.md）。"""
-    date_line = session_date_line(now=now)
-    parts = [f"## 当前会话\n{date_line}"]
+def build_main_prompt(
+    *,
+    config: Config | None = None,
+    now: datetime | None = None,
+    memory_index_text: str = "",
+) -> str:
+    """主系统提示词——#363 按缓存稳定性排序组装（前稳后变）：
+
+    主提示词 → 工具相关说明 → AGENTS.md 项目指令 → memory 索引 → 运行环境 → 会话日期。
+    输入不变的相邻两轮文本逐字节一致（日期行日粒度、跨天才变），前缀缓存命中面最大。
+    harness suffix 由 deepagents 追加在末尾、profile 后缀由 _build_system_prompt
+    追加在末尾，均不在本函数职责内。
+    """
+    parts = [MAIN_SYSTEM_PROMPT]
     if config is not None:
-        parts.append(build_environment_block(config))
-    parts.append(MAIN_SYSTEM_PROMPT)
-    if config is not None:
+        parts.append(build_tooling_block(config))
         from src.project_paths import load_project_instructions
 
         # #345 第三步：单文件体积护栏（instructions.max_kb，缺省 32KB）
@@ -236,6 +262,11 @@ def build_main_prompt(*, config: Config | None = None, now: datetime | None = No
         )
         if instructions:
             parts.append(f"## 项目指令（AGENTS.md，优先级高于你的默认习惯）\n{instructions}")
+    if memory_index_text:
+        parts.append(memory_index_text)
+    if config is not None:
+        parts.append(build_environment_block(config))
+    parts.append(f"## 当前会话\n{session_date_line(now=now)}")
     return "\n\n".join(parts)
 
 
@@ -385,6 +416,41 @@ def _make_proxy_review_model(
             )
             return main_model
     return main_model
+
+
+def _make_small_model(config: Config) -> BaseChatModel | None:
+    """#363: 杂务小模型客户端（压缩摘要/会话命名/梦境沉淀//compact）。
+
+    config.model_small 未配置（resolve_model_small 返回 {}）→ None（杂务照走
+    主模型，零行为变化）；配置 → 与主模型同端点/凭据，model_id/temperature/
+    reasoning_effort 取 small 段（#344 语义，档位缺省 low——杂务不需要深推理）；
+    不挂 profile（max_input_tokens 属主模型上下文）。构造失败 → warning + None
+    （杂务回落主模型，绝不阻塞启动）。
+    """
+    small = getattr(config, "model_small", None) or {}
+    small_id = str(small.get("model_id") or "").strip()
+    if not small_id:
+        return None
+    try:
+        return JarvisChatOpenAI(
+            base_url=config.base_url,
+            api_key=SecretStr(config.api_key),
+            model=small_id,
+            temperature=small.get("temperature"),
+            reasoning_effort=str(small.get("reasoning_effort") or "low"),
+            max_retries=3,
+            timeout=120,
+            reasoning_passthrough=bool(getattr(config, "reasoning_passthrough", True)),
+        )
+    except Exception as exc:  # noqa: BLE001 - 构造失败回落主模型干杂务，告警可操作
+        logging.warning(
+            "杂务小模型 %s 构造失败（%s: %s），杂务将走主模型；"
+            "请检查 jarvis.json model.small 配置",
+            small_id,
+            type(exc).__name__,
+            exc,
+        )
+        return None
 
 
 def _make_backend(config: Config, extra_skill_routes=None, *, soft_sandbox=None, hard_sandbox=None) -> CompositeBackend:
@@ -953,7 +1019,7 @@ def _flagged_skills(config, profile_spec):
     return _flagged
 
 
-def _build_compaction_middleware(model, backend, config):
+def _build_compaction_middleware(model, backend, config, small_model=None):
     """#194 上下文压缩：仅非默认配置（keep_first / auto_compaction > 0）时构造钉头版。
 
     返回构造好的实例（注入 registry compaction 槽）或 None（默认配置 / 环境
@@ -993,6 +1059,7 @@ def _build_compaction_middleware(model, backend, config):
                 auto_compaction=_auto_compaction,
                 keep_recent=_keep_recent,
                 dump_dir=str(tool_output_dir(config.project_root)),
+                summary_model=small_model,  # #363: 杂务小模型（None = 主模型照旧）
             )
         except Exception as exc:  # noqa: BLE001 环境不可用时跳过压缩，不影响启动
             logging.warning("上下文压缩中间件不可用，跳过: %s", exc)
@@ -1010,6 +1077,7 @@ def _build_middleware_stack(
     skills,
     jump_in_registry,
     mode: str = "assistant",
+    small_model=None,
 ):
     """装配主代理中间件栈（ADR-0027 / #298：顺序契约单源化）。
 
@@ -1040,7 +1108,7 @@ def _build_middleware_stack(
         ),
         # #08: manual-only skill（disable-model-invocation）不进模型上下文；仅主代理挂
         "jarvis_skills": _build_skills_middleware(backend, config, profile_spec, skills),
-        "compaction": _build_compaction_middleware(model, backend, config),
+        "compaction": _build_compaction_middleware(model, backend, config, small_model),
         # ticket 05: profile workspace_only confines file tools to the profile workspace
         **({} if profile_spec is None or not profile_spec.workspace_only else {
             "workspace_file_guard": _build_workspace_file_guard(profile_spec),
@@ -1111,13 +1179,13 @@ def _build_system_prompt(config, profile_spec, memory_index_text: str = "", mode
     #346: coding 模式基础正文换 build_coding_main_prompt（编码环境块 + 编码
     提示词 + AGENTS.md 项目指令，#345 护栏继续生效）；memory 索引段与 profile
     后缀拼接逻辑两模式一致。
+    #363: memory 索引段改传入 build_*_main_prompt 按稳定性排序落位
+    （AGENTS.md 之后、环境块之前），不再整段追加在全文末尾。
     """
     if mode == "coding":
-        system_prompt = build_coding_main_prompt(config=config)
+        system_prompt = build_coding_main_prompt(config=config, memory_index_text=memory_index_text)
     else:
-        system_prompt = build_main_prompt(config=config)
-    if memory_index_text:
-        system_prompt = system_prompt + "\n\n" + memory_index_text
+        system_prompt = build_main_prompt(config=config, memory_index_text=memory_index_text)
     if profile_spec is not None:
         from src.profiles.spec import PROFILE_CONFLICT_NOTE
 
@@ -1138,6 +1206,7 @@ def _attach_runtime_metadata(
     jump_in_registry,
     profile_spec,
     middleware,
+    small_model=None,
 ):
     """把 _jarvis_* 运行时元数据注入 compiled 对象（属性名即兼容契约）。
 
@@ -1153,6 +1222,9 @@ def _attach_runtime_metadata(
     setattr(compiled, "_jarvis_checkpoint_warn_gb", config.execution_checkpoint_warn_gb)
     setattr(compiled, "_jarvis_profile_snapshot", profile_spec.snapshot if profile_spec is not None else None)
     setattr(compiled, "_jarvis_middlewares", middleware)
+    # #363: 杂务小模型（压缩摘要/会话命名/梦境沉淀//compact 消费方 getattr 读；
+    # 未配置 = None → 这些路径照走主模型）
+    setattr(compiled, "_jarvis_small_model", small_model)
     # #111: /model 重建回落上下文（引用共享；live 切换不需要，重建路径用）
     setattr(compiled, "_jarvis_rebuild_ctx", model_switch.RebuildContext(
         config,
@@ -1208,6 +1280,8 @@ def build_agent(
     model, checkpointer, store = _resolve_model_stores(
         config, model, checkpointer, store, profile_spec
     )
+    # #363: 杂务小模型（jarvis.json model.small；未配置 → None，杂务照走主模型）
+    small_model = _make_small_model(config)
     interrupt_on, permission_state, deny_middleware = _resolve_permissions(
         config, model, permission_state, profile_spec
     )
@@ -1250,6 +1324,7 @@ def build_agent(
         skills,
         jump_in_registry,
         mode,
+        small_model=small_model,
     )
     system_prompt = _build_system_prompt(config, profile_spec, memory_index_text, mode)
     # #356: 子代理面滤掉 question——GP（general-purpose）spec 无 tools 键，
@@ -1292,6 +1367,7 @@ def build_agent(
         jump_in_registry,
         profile_spec,
         middleware,
+        small_model=small_model,
     )
     return compiled
 

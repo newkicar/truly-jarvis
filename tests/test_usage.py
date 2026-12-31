@@ -193,11 +193,13 @@ def test_render_two_models_per_model_pricing_wins_over_flat():
 
 # ---------- usage_text ----------
 
-def test_usage_text_without_config_two_lines():
+def test_usage_text_without_config_three_lines():
+    """#363: record() 路径带 recent 环形缓冲 → 会话累计后多一行缓存命中率。"""
     usage.record("tu", "m", {"input_tokens": 100, "output_tokens": 10})
     text = usage.usage_text("tu", None)
     assert text.splitlines() == [
         "会话累计: 输入 100 tokens（含缓存 0）· 输出 10 tokens · LLM 调用 1 次",
+        "缓存命中率(近 1 次): 0.0%（缓存 0 / 输入 100）",
         "  - m: 输入 100（缓存 0） / 输出 10（1 次调用）",
     ]
 
@@ -206,14 +208,65 @@ def test_usage_text_no_data_fallback():
     assert usage.usage_text("never-used", None) == "无数据（模型未返回 usage_metadata）。"
 
 
-def test_usage_text_with_config_five_lines():
+def test_usage_text_with_config_six_lines():
     cfg = SimpleNamespace(context_limit=100000, model_id="mimo-v2.5", pricing={"input": 1.0, "output": 4.0})
     usage.record("t9", "mimo-v2.5", _um(100, 10))
     text = usage.usage_text("t9", cfg)
     assert text.splitlines() == [
         "上下文占用: 100/100000 (0.1%)",
         "会话累计: 输入 100 tokens（含缓存 0）· 输出 10 tokens · LLM 调用 1 次",
+        "缓存命中率(近 1 次): 0.0%（缓存 0 / 输入 100）",
         "当前模型: mimo-v2.5",
         "  - mimo-v2.5: 输入 100（缓存 0） / 输出 10（1 次调用）",
         "预计成本（pricing）: $0.0001",
+    ]
+
+
+# ---------- #363: 缓存命中率（环形缓冲 + cache_hit_rate + render 行） ----------
+
+
+def test_cache_hit_rate_value():
+    usage.record("t1", "a", _um(100, 10, cached_tokens=25))
+    usage.record("t1", "a", _um(200, 10, cached_tokens=50))
+    assert usage.cache_hit_rate("t1") == 75 / 300
+
+
+def test_cache_hit_rate_no_data_is_none():
+    assert usage.cache_hit_rate("never") is None
+    usage.record("t2", "a", _um(0, 5))  # 零输入调用不进环形缓冲
+    assert usage.cache_hit_rate("t2") is None
+
+
+def test_cache_hit_rate_window_caps_recent_n():
+    for _ in range(25):
+        usage.record("t3", "a", _um(100, 1, cached_tokens=0))
+    usage.record("t3", "a", _um(100, 1, cached_tokens=100))
+    # 环形缓冲只留最近 20 条：19 条零缓存 + 1 条全缓存
+    assert usage.cache_hit_rate("t3") == 100 / 2000
+    assert usage.cache_hit_rate("t3", n=1) == 1.0
+
+
+def test_cache_hit_rate_thread_isolation():
+    usage.record("t1", "a", _um(100, 1, cached_tokens=100))
+    usage.record("t2", "a", _um(100, 1, cached_tokens=0))
+    assert usage.cache_hit_rate("t1") == 1.0
+    assert usage.cache_hit_rate("t2") == 0.0
+
+
+def test_render_hit_rate_line_present_with_recent():
+    snap = {
+        "models": {"m": {"input": 300, "output": 20, "cached": 75, "calls": 2}},
+        "last_input": 200,
+        "recent": [(100, 25), (200, 50)],
+    }
+    lines = usage.render_usage(snap).splitlines()
+    assert lines[1] == "缓存命中率(近 2 次): 25.0%（缓存 75 / 输入 300）"
+
+
+def test_render_hit_rate_absent_without_recent_key():
+    """手工快照（无 recent 键）渲染不变——旧快照形态兼容（精确行测试守护）。"""
+    snap = {"models": {"m": {"input": 10, "output": 1, "cached": 0, "calls": 1}}, "last_input": 10}
+    assert usage.render_usage(snap).splitlines() == [
+        "会话累计: 输入 10 tokens（含缓存 0）· 输出 1 tokens · LLM 调用 1 次",
+        "  - m: 输入 10（缓存 0） / 输出 1（1 次调用）",
     ]

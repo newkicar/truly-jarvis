@@ -90,19 +90,15 @@ CODING_TOOL_DESCRIPTION_OVERRIDES = {
 }
 
 
-def build_coding_environment_block(config) -> str:
-    """编码模式运行环境块（平台/项目根/记忆/工具/子代理）。
+def build_coding_tooling_block(config) -> str:
+    """编码模式工具相关说明块（#363 稳定层；从 build_coding_environment_block 拆出）。
 
-    与助手模式 build_environment_block 的差异：无知识库行、无 quick_search、
-    子代理行 = explore/general（AC 禁词约束；记忆 /memories/ 保留）。
+    与助手模式的差异：无 quick_search、子代理行 = explore/general（AC 禁词约束）。
     """
     mcp_n = len((config.mcps or {}).get("servers") or {}) if isinstance(config.mcps, dict) else 0
     return "\n".join(
         [
-            "## 运行环境",
-            f"- 平台: {sys.platform}",
-            f"- 项目根 /workspace/: {config.project_root}",
-            f"- 记忆 /memories/: {config.memory_dir}",
+            "## 工具与技能",
             "- 主代理工具: read/grep/glob/ls, write_file/edit_file, execute, write_todos, task"
             + (f", MCP×{mcp_n}" if mcp_n else ""),
             "- 子代理: explore（只读搜索）, general（多步执行）",
@@ -111,22 +107,36 @@ def build_coding_environment_block(config) -> str:
     )
 
 
-def build_coding_main_prompt(*, config=None, now=None) -> str:
-    """编码模式主系统提示词：会话日期 + 编码环境块 + 正文 + 可选项目指令（AGENTS.md）。
+def build_coding_environment_block(config) -> str:
+    """编码模式运行环境块（#363: 只保留平台/项目根/记忆行）。
 
-    结构与 agent.build_main_prompt 对齐（#345 的 AGENTS.md 护栏与 memory 索引
-    注入在 _build_system_prompt 层继续生效，本函数只管正文拼装）。
+    与助手模式 build_environment_block 的差异：无知识库行（AC 禁词约束；
+    记忆 /memories/ 保留）。工具相关行拆入 build_coding_tooling_block。
+    """
+    return "\n".join(
+        [
+            "## 运行环境",
+            f"- 平台: {sys.platform}",
+            f"- 项目根 /workspace/: {config.project_root}",
+            f"- 记忆 /memories/: {config.memory_dir}",
+        ]
+    )
+
+
+def build_coding_main_prompt(*, config=None, now=None, memory_index_text: str = "") -> str:
+    """编码模式主系统提示词（#363: 按缓存稳定性排序组装，与 agent.build_main_prompt 同构）。
+
+    主提示词 → 工具相关说明 → AGENTS.md 项目指令 → memory 索引 → 运行环境 → 会话日期。
+    （#345 的 AGENTS.md 护栏与 memory 索引注入在 _build_system_prompt 层继续生效，
+    本函数只管正文拼装。）
     """
     from src.agent import (
         session_date_line,  # 惰性 import：agent.py 模块级 import 本模块
     )
 
-    date_line = session_date_line(now=now)
-    parts = [f"## 当前会话\n{date_line}"]
+    parts = [CODING_SYSTEM_PROMPT]
     if config is not None:
-        parts.append(build_coding_environment_block(config))
-    parts.append(CODING_SYSTEM_PROMPT)
-    if config is not None:
+        parts.append(build_coding_tooling_block(config))
         from src.project_paths import load_project_instructions
 
         instructions = load_project_instructions(
@@ -134,4 +144,9 @@ def build_coding_main_prompt(*, config=None, now=None) -> str:
         )
         if instructions:
             parts.append(f"## 项目指令（AGENTS.md，优先级高于你的默认习惯）\n{instructions}")
+    if memory_index_text:
+        parts.append(memory_index_text)
+    if config is not None:
+        parts.append(build_coding_environment_block(config))
+    parts.append(f"## 当前会话\n{session_date_line(now=now)}")
     return "\n\n".join(parts)

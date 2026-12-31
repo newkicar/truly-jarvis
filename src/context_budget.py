@@ -47,9 +47,13 @@ def _section_main_prompt(config: Config) -> BudgetSection:
 
 
 def _section_environment_block(config: Config) -> BudgetSection:
-    from src.agent import build_environment_block
+    from src.agent import build_environment_block, build_tooling_block
 
-    return BudgetSection("环境块", len(build_environment_block(config)))
+    # #363: 环境块拆为工具块 + 环境块两段，计量口径 = 两段之和（总量守恒）
+    return BudgetSection(
+        "环境+工具块",
+        len(build_tooling_block(config)) + len(build_environment_block(config)),
+    )
 
 
 def _section_global_agents(config: Config) -> BudgetSection:

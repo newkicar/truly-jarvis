@@ -3,16 +3,20 @@
 数据来源 = 流式层 AIMessage 的 usage_metadata（langchain 1.x 标准字段），
 由 streaming 层代码聚合（`record`），**不**回扫 checkpoint 历史。
 按 thread_id × 模型标签 分组；成本行仅在 jarvis.json 配置 `pricing` 时显示。
+#363: 每线程环形缓冲记最近 N 次调用的 (input, cached)，供 /usage 缓存命中率行
+（cached_tokens / prompt_tokens，观测前缀缓存收益）。
 """
 
 from __future__ import annotations
 
 import copy
 import threading
+from collections import deque
 
 __all__ = [
     "NO_DATA_TEXT",
     "UNLABELED",
+    "cache_hit_rate",
     "clear",
     "occupancy_pct",
     "record",
@@ -26,6 +30,8 @@ __all__ = [
 UNLABELED = "（未标注）"
 #: 会话无任何 usage_metadata 时 /usage 的确定回落文案（验收 ⑥）。
 NO_DATA_TEXT = "无数据（模型未返回 usage_metadata）。"
+#: #363: 缓存命中率环形缓冲容量（每线程；只记 input>0 的 LLM 调用）。
+_CACHE_WINDOW = 20
 
 _STORE: dict[str, dict] = {}
 _LOCK = threading.Lock()
@@ -107,6 +113,13 @@ def record(thread_id: str, label, um) -> None:
         bucket["output"] += out
         bucket["cached"] += _cached_tokens(um)
         bucket["calls"] += 1
+        if inp > 0:
+            # #363: 命中率环形缓冲——只记有 prompt tokens 的调用（零输入调用
+            # 不贡献分母，记入只会稀释窗口）；maxlen 自动丢弃最旧条目
+            recent = entry.get("recent")
+            if recent is None:
+                recent = entry["recent"] = deque(maxlen=_CACHE_WINDOW)
+            recent.append((inp, _cached_tokens(um)))
         entry["last_input"] = inp
 
 
@@ -145,6 +158,22 @@ def occupancy_pct(thread_id: str, context_limit) -> "float | None":
     return last * 100.0 / limit
 
 
+def cache_hit_rate(thread_id: str, n: int = _CACHE_WINDOW) -> "float | None":
+    """#363: 最近 n 次调用的缓存命中率 = cached_tokens / input_tokens（0..1）。
+
+    数据源 = record 记下的 "recent" 环形缓冲（只含 input>0 的调用）；
+    无数据或总输入 ≤0 → None（调用方不显示命中率行）。
+    """
+    with _LOCK:
+        entry = _STORE.get(thread_id)
+        recent = list(entry.get("recent") or ()) if entry else ()
+    recent = recent[-n:] if n > 0 else []
+    inp = sum(x for x, _ in recent)
+    if inp <= 0:
+        return None
+    return sum(c for _, c in recent) / inp
+
+
 def _pricing_total(models: dict, pricing: dict) -> float:
     """按每 1M token 计价求和：per-model 条目（{标签: {"input":..,"output":..}}）优先，
     未命中的模型回落 flat pricing["input"]/pricing["output"]。缓存读入不折扣（全价 input）。"""
@@ -165,8 +194,9 @@ def _pricing_total(models: dict, pricing: dict) -> float:
 def render_usage(snap: dict, context_limit=0, model_id=None, pricing=None) -> str:
     """渲染 /usage 文本（纯函数，输入 = snapshot 深拷贝，可安全并发调用）。
 
-    行序：① 上下文占用（limit>0 且有 last_input）② 会话累计 ③ 当前模型（model_id 真值时）
-    ④ 按模型分组（插入序）⑤ 成本（pricing 真值时）。无数据 = NO_DATA_TEXT。
+    行序：① 上下文占用（limit>0 且有 last_input）② 会话累计 ③ 缓存命中率
+    （快照含 recent 且总输入 >0 时，#363）④ 当前模型（model_id 真值时）
+    ⑤ 按模型分组（插入序）⑥ 成本（pricing 真值时）。无数据 = NO_DATA_TEXT。
     """
     models = snap.get("models") or {}
     if not models:
@@ -181,6 +211,15 @@ def render_usage(snap: dict, context_limit=0, model_id=None, pricing=None) -> st
     tot_cached = sum(b["cached"] for b in models.values())
     n_calls = sum(b["calls"] for b in models.values())
     lines.append(f"会话累计: 输入 {tot_in} tokens（含缓存 {tot_cached}）· 输出 {tot_out} tokens · LLM 调用 {n_calls} 次")
+    recent = snap.get("recent") or ()
+    if recent:
+        r_in = sum(x for x, _ in recent)
+        r_cached = sum(c for _, c in recent)
+        if r_in > 0:
+            lines.append(
+                f"缓存命中率(近 {len(recent)} 次): {r_cached * 100.0 / r_in:.1f}%"
+                f"（缓存 {r_cached} / 输入 {r_in}）"
+            )
     if model_id:
         lines.append(f"当前模型: {model_id}")
     for label, b in models.items():

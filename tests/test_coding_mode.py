@@ -140,12 +140,16 @@ def test_assistant_subagents_snapshot():
 
 
 def test_assistant_system_prompt_contains_main_prompt_verbatim():
-    """装配面守恒：_build_system_prompt(assistant) 逐字包含 MAIN_SYSTEM_PROMPT。"""
+    """装配面守恒：_build_system_prompt(assistant) 逐字包含 MAIN_SYSTEM_PROMPT。
+
+    #363: 稳定性排序后主提示词位于全文之首（日期段移到最末）。
+    """
     case = _Case("assistant_prompt")
     try:
         prompt = _build_system_prompt(case.cfg(), None, "", "assistant")
-        assert prompt.startswith("## 当前会话")
+        assert prompt.startswith("你是 JARVIS")
         assert MAIN_SYSTEM_PROMPT in prompt
+        assert prompt.index("## 当前会话") > prompt.index(MAIN_SYSTEM_PROMPT)
     finally:
         case.teardown()
 
