@@ -1392,6 +1392,10 @@ def build_agent(
         orig_tool_factory=lambda: _orig_task_cell.get("tool"),
     )
 
+    # #364: task 同经 profile allow/deny 治理——与 main_tools/file_tools 同一治理面
+    # （#355 教训：过滤后拼接绕过 profile，restrictive allow 清单下 task 漏进清单）。
+    _task_tools = _apply_profile_tool_filter([task_tool], profile_spec)
+
     def _create():
         return create_deep_agent(
             model=model,
@@ -1401,7 +1405,7 @@ def build_agent(
             # #355: 同名替换上游 edit_file/grep（ToolNode 按名 dict 后注册者胜，
             # 模型清单与分发同时生效；名字不变 → 按名守卫链照常）。
             # #364: task 工具扩展（background/resume_id）同名替换，机制相同。
-            tools=[*main_tools, *file_tools, task_tool],
+            tools=[*main_tools, *file_tools, *_task_tools],
             middleware=middleware,  # type: ignore[list-item]
             memory=memory_arg,
             interrupt_on=interrupt_on,  # HITL 审批（javis.json permissions）

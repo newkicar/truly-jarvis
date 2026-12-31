@@ -289,7 +289,11 @@ class GuiPresenter:
     def _wire_bg_registry(self) -> None:
         """#364: 给当前 agent 的后台注册表挂事件回调（幂等；重建换 agent 后由
         main_window 调用点补接——registry 同实例透传，通常无需重接）。"""
-        reg = getattr(self.runtime.agent, "_jarvis_bg_registry", None)
+        # 防御：fake/第三方 runtime 可能无 agent 字段（#364 CI 回归：test_workspace_controller FakeRT）
+        agent = getattr(self.runtime, "agent", None)
+        if agent is None:
+            return
+        reg = getattr(agent, "_jarvis_bg_registry", None)
         if reg is None:
             return
         try:
