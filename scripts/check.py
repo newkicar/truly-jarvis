@@ -6,7 +6,8 @@ Usage:
     python scripts/check.py --full
     python scripts/check.py --fast --tests tests/test_x.py
 
---fast: Ruff base gate + complexity gate (if present) + targeted tests (if given)
+--fast: Ruff base gate + complexity gate (if present) + surface reminder
+  (if present) + targeted tests (if given)
 --full: --fast + full pytest suite
 
 Lint parity with CI (.github/workflows/ci.yml lint job, issue #351):
@@ -55,6 +56,9 @@ def planned_checks(full: bool, tests: list[str]) -> list[tuple[str, list[str]]]:
     gate = ROOT / "scripts" / "lint_gate.py"
     if gate.is_file():
         checks.append(("complexity-gate", [sys.executable, str(gate)]))
+    surface = ROOT / "scripts" / "check_surface.py"
+    if surface.is_file():
+        checks.append(("surface-reminder", [sys.executable, str(surface)]))
     if full:
         checks.append(("pytest-full", [sys.executable, "-m", "pytest", "tests/", "-q"]))
     elif tests:
