@@ -74,6 +74,10 @@ POLICY: dict[str, SlashPolicy] = {
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
         note=f"TUI 回合门排队；GUI 锁等待+chip——{_UNIFIED_300}；side 有专属拒绝指引（#120）",
     ),
+    "/redo": SlashPolicy(
+        tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=None,
+        note="#361 与 /undo 同路由（TUI 回合门排队；GUI 锁等待+chip）——撤销族操作，回合中排队防交错",
+    ),
     "/use": SlashPolicy(
         tui=TUI_GATE, gui=GUI_LOCK_WAIT, side=SIDE_ALLOW,
         note=f"TUI 回合门排队；GUI 锁等待+chip——{_UNIFIED_300}；side 放行 = #120 白名单",

@@ -310,6 +310,8 @@ class Config:
     execution_auto_compact_max_attempts: int = 1
     # #143: checkpoint 保留策略（execution.checkpoint_keep；GC 按线程保留最近 N 个边界点，缺省 50）
     execution_checkpoint_keep: int = 50
+    # #361: 回合边界自动快照（jarvis.json snapshot.auto，缺省 True；False = /undo 回落消息层撤回）
+    snapshot_auto: bool = True
     # #111: /model 模型候选表（jarvis.json models 段；条目 {name, reasoning?}；缺省空 = 现状零变化）
     models: list = field(default_factory=list)
     # #144 P0 护栏套件模块 A：工具结果护栏（jarvis.json execution 段；ToolResultGuardMiddleware L1/L2 阈值）
@@ -632,6 +634,15 @@ def load_config(  # noqa: C901
         logging.warning("execution.checkpoint_keep 非整数，回落默认 50: %r", execution_cfg.get("checkpoint_keep"))
         checkpoint_keep = 50
     checkpoint_keep = max(1, min(checkpoint_keep, 10000))
+    # #361: 回合边界自动快照开关（snapshot.auto；缺省 True，非布尔告警回落 True）
+    snapshot_cfg = data.get("snapshot", {})
+    if not isinstance(snapshot_cfg, dict):
+        logging.warning("snapshot 段应为对象，回落缺省配置: %r", snapshot_cfg)
+        snapshot_cfg = {}
+    snapshot_auto = snapshot_cfg.get("auto", True)
+    if not isinstance(snapshot_auto, bool):
+        logging.warning("snapshot.auto 非布尔，回落默认 True: %r", snapshot_auto)
+        snapshot_auto = True
     # #144 P0 护栏套件模块 A/D：工具结果护栏阈值 + checkpoint 高水位阈值（三键均可 jarvis.json 覆盖）
     try:
         tool_result_limit_kb = int(execution_cfg.get("tool_result_limit_kb", 64))
@@ -846,6 +857,7 @@ def load_config(  # noqa: C901
         execution_auto_compact_on_overflow=auto_compact_on_overflow,
         execution_auto_compact_max_attempts=auto_compact_max_attempts,
         execution_checkpoint_keep=checkpoint_keep,
+        snapshot_auto=snapshot_auto,
         pricing=pricing_cfg,
         models=models,
         memory_inject=memory_inject,
