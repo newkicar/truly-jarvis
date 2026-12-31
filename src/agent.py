@@ -1146,6 +1146,10 @@ def build_agent(
         memory_index_text = build_memory_index_text(config, memory_files)
     soft_sandbox, hard_sandbox = _build_sandboxes(config, permission_state)
     backend, skills = _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox)
+    # 工具面冻结面清单：改此处工具装配必跑 tests/test_agent.py /
+    # test_coding_mode.py / test_agent_profile_runtime.py / test_question_tool.py /
+    # test_file_tools.py（RULES.md: agent-tool-surface-frozen）；历史教训：
+    # #346 slash_policy / #348 middleware 注册表 / #355 工具清单三次同犯。
     main_tools = _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode)
     # #355: edit_file/grep 同名替换（容错匹配 + 正则），仅注入主代理 tools=——
     # file_tools 不进 default_tools（subagent_default_tools），子代理维持上游
