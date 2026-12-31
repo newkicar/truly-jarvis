@@ -844,6 +844,8 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
     MCP 保留（用户自配可能与编码相关）；文件工具/execute/write_todos/task 由
     deepagents 后端与注册表供给（不在本函数），eval 经中间件槽位 exclude 剔除
     （_build_middleware_stack coding 分支）。
+    #356: question 工具两模式都注入（仅主代理——build_agent 已把其从子代理
+    default_tools 滤出，GP 不继承）。
     """
     main_tools: list = []
     if mode != "coding":
@@ -856,6 +858,11 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
         from src.goal_tools import build_goal_tools
 
         main_tools.extend(build_goal_tools(permission_state, default_max_turns=config.goals_max_turns))
+    # #356: structured question tool — assistant/coding both modes (issue requirement);
+    # still subject to the profile allow/deny filter below (profile can deny it).
+    from src.question_tool import build_question_tool
+
+    main_tools.append(build_question_tool())
     # ticket 02: profile tool allow/deny filter on the main agent's
     # extra tools; an empty allow-list means unrestricted, deny always removes.
     if profile_spec is not None:
@@ -1139,6 +1146,10 @@ def build_agent(
         mode,
     )
     system_prompt = _build_system_prompt(config, profile_spec, memory_index_text, mode)
+    # #356: 子代理面滤掉 question——GP（general-purpose）spec 无 tools 键，
+    # 经 default_tools 继承主代理全量工具（subagent_hitl._build_inner）；命名子
+    # 代理（#287）均持显式白名单不受影响。子代理不直接问用户（issue 硬要求）。
+    subagent_default_tools = [t for t in main_tools if getattr(t, "name", "") != "question"]
     compiled = create_deep_agent(
         model=model,
         backend=backend,
@@ -1148,7 +1159,7 @@ def build_agent(
             interrupt_on=interrupt_on,
             checkpointer=checkpointer,
             permission_state=permission_state,
-            default_tools=main_tools,
+            default_tools=subagent_default_tools,
             backend=backend,
             extra_middleware=[deny_middleware],
             include_default_gp=mode != "coding",  # #346: coding 子代理面 = explore/general

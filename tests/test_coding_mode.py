@@ -42,6 +42,8 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 # 有意修改助手模式时须同步更新本组哈希并在 PR 说明——锁测试的职责所在）----
 # #348：execute 描述增 workdir/timeout/落盘三句 + harness 路径约定句同步（两哈希）；
 # 第三件再增 read_file/edit_file/grep/glob 四键（OVERRIDES 哈希二次更新）
+# #356：主代理工具清单增 question（助手/编码两模式注入，issue 要求）——
+# 仅 _ASSISTANT_MAIN_TOOLS 快照更新；提示词/纪律/描述三哈希不受影响。
 _ASSISTANT_PROMPT_SHA = "bb7c12490cf22258a86e8094eef3d45f3c12464eec485fc5d990941946e85421"
 _ASSISTANT_SUFFIX_SHA = "1a38132b332eccfe2722283b2a2ba82701287250183a65392a40185930d5476d"
 _ASSISTANT_OVERRIDES_SHA = "911ecb24919917f7e54cb7bd0c11deb583464a837ec4660b95fce80efbf2398b"
@@ -49,6 +51,7 @@ _ASSISTANT_MAIN_TOOLS = [
     "complete_goal",
     "create_goal",
     "get_goal",
+    "question",
     "quick_search",
     "update_goal",
 ]
@@ -163,7 +166,8 @@ def test_coding_system_prompt_within_2kb_no_forbidden():
 
 
 def test_coding_main_tools_trimmed_mcp_kept():
-    """coding：quick_search/goal×4 不注入；MCP 保留（用户自配可能编码相关）。"""
+    """coding：quick_search/goal×4 不注入；MCP 保留（用户自配可能编码相关）；
+    question 两模式都注入（#356 issue 要求）。"""
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel
 
@@ -180,7 +184,7 @@ def test_coding_main_tools_trimmed_mcp_kept():
             )
         ]
         names = sorted(t.name for t in _build_main_tools(case.cfg("coding"), mcp, {}, None, "coding"))
-        assert names == ["git_status"]
+        assert names == ["git_status", "question"]
         # 助手模式对照：同一 MCP 注入位，quick_search/goal 仍在
         assistant_names = sorted(
             t.name for t in _build_main_tools(case.cfg(), mcp, {}, None, "assistant")
@@ -188,6 +192,7 @@ def test_coding_main_tools_trimmed_mcp_kept():
         assert "quick_search" in assistant_names
         assert _GOAL_TOOLS <= set(assistant_names)
         assert "git_status" in assistant_names
+        assert "question" in assistant_names
     finally:
         case.teardown()
 

@@ -3,7 +3,7 @@ import asyncio
 import sys
 import threading
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -36,6 +36,7 @@ from src import (
     commands,
     goals,
     ime_shim,
+    question_tool,
     resilience,
     shell_backend,
     slash_policy,
@@ -81,6 +82,9 @@ from src.turn_gate import TurnGate
 # Esc 取消/撤回与 Ctrl+C 退出缓冲窗口（秒）：窗口内第二次按下才生效（工单 07；tui-ux15 三段化）。
 ESC_UNDO_WINDOW = 1.5
 QUIT_CONFIRM_WINDOW = 1.5
+
+# #356: question 桥等待裁决上限（秒）——超时 → 非交互回落（fail-safe 不挂死）。
+QUESTION_ASK_TIMEOUT_SECONDS = 600.0
 
 # ---------------------------------------------------------------------------
 # tui-ux22 01：pane 寻址纯 helper（双 pane 布局打底，用户不可见）
@@ -686,6 +690,287 @@ class PrefixModal(ModalScreen):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+# ---------------------------------------------------------------------------
+# #356: 结构化提问（question 工具）——逐题向导 modal + worker↔UI 桥载体
+# ---------------------------------------------------------------------------
+
+_QUESTION_ROW_POOL = question_tool.MAX_OPTIONS + 2  # 选项(≤5) + 「自己输入」 + 多选「确认」
+
+
+@dataclass
+class _QuestionSession:
+    """#356: 一次提问的 worker↔UI 桥载体（题组 / 归属 thread / 裁决 / 结果）。
+
+    worker 线程（工具调用侧）阻塞在 done.wait()；UI 线程经 modal 裁决写
+    result 后 done.set()；exit（on_unmount）/Esc#2 唤醒同样走 done.set()
+    （裁决=cancelled）。tid 用于 Esc#2 按线程定界唤醒（不连坐 YOLO 后台）。
+    """
+
+    questions: list
+    tid: str = ""
+    modal: object | None = None
+    result: object | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+
+
+class QuestionModal(ModalScreen):
+    """#356: 结构化提问向导（对标 OpenCode question 工具）——逐题展示。
+
+    行 = 选项（带 description）+「自己输入」（+ 多选「确认」行）。
+    ↑↓ 移动、数字/回车 作用：单选当场作答；多选数字切换勾选后到「确认」行
+    提交；「自己输入」→ 回车自由文本（原样带回）。Esc 取消整组提问。
+    dismiss 结果: QuestionOutcome(cancelled=True | answers=与 questions 一一对应，
+    多选以「、」连接)。布局遵循 Modal 规约（工单 01）；issue-10 on_lost 兜底
+    （异常路径销毁 → 按 cancelled 认领，等待方永不挂起）。
+    """
+
+    AUTO_FOCUS: ClassVar[str] = "#q_row_0"
+
+    BINDINGS = [
+        Binding("up", "move(-1)", show=False),
+        Binding("down", "move(1)", show=False),
+        Binding("enter", "activate", show=False),
+        Binding("escape", "cancel", show=False),
+        *[Binding(str(n), f"pick({n - 1})", show=False) for n in range(1, 10)],
+    ]
+
+    CSS = """
+    QuestionModal {
+        align: center middle;
+        background: $surface;
+    }
+    #q_box {
+        width: 80%;
+        height: auto;
+        max-height: 70%;
+        border: thick $primary;
+        background: $panel;
+        padding: 1 2;
+    }
+    #q_progress {
+        color: $text-muted;
+        height: auto;
+    }
+    #q_title {
+        color: $accent;
+        text-style: bold;
+        height: auto;
+        margin-bottom: 1;
+    }
+    .q_row {
+        height: auto;
+        width: 100%;
+        padding: 0 1;
+    }
+    .q_row.-cursor {
+        background: $boost;
+        text-style: bold;
+    }
+    #q_input {
+        width: 100%;
+        height: auto;
+        margin: 1 0;
+        display: none;
+    }
+    #q_hint {
+        color: $text-muted;
+        height: auto;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, questions: list, *, on_lost: Callable[[], None] | None = None):
+        super().__init__()
+        self.questions = questions
+        self._index = 0
+        self._answers: list[str] = []
+        self._cursor = 0
+        self._selected: set[int] = set()  # 多选已勾选选项下标
+        self._free: list[str] = []  # 多选自由文本补充项（原样带回）
+        self._input_active = False
+        # issue-10：弹窗经异常路径销毁（Textual 丢弃 result callback）时的兜底回调
+        self._on_lost = on_lost
+        self._settled = False
+
+    def dismiss(self, result: object | None = None):
+        """任何正常 dismiss 先置 _settled；on_unmount 兜底凭此恰好触发一次。"""
+        self._settled = True
+        return super().dismiss(result)
+
+    def on_unmount(self, event: events.Unmount) -> None:
+        """issue-10：弹窗销毁兜底，on_lost 恰好触发一次（正常路径不二次触发）。"""
+        if not self._settled and self._on_lost is not None:
+            self._settled = True
+            self._on_lost()
+
+    def compose(self) -> ComposeResult:
+        # 问题/选项/自由文本均为不可信文本：Label markup=False（崩溃.txt 纪律）
+        with VerticalScroll(id="q_box", can_focus=False):
+            yield Label("", id="q_progress", markup=False)
+            yield Label("", id="q_title", markup=False)
+            with Vertical(id="q_rows"):
+                for i in range(_QUESTION_ROW_POOL):
+                    row = Label("", id=f"q_row_{i}", markup=False)
+                    row.can_focus = True  # 游标行=焦点行：数字/回车/方向键自 Label 冒泡至 modal 绑定
+                    row.add_class("q_row")
+                    yield row
+            yield Input("", id="q_input", select_on_focus=False)
+            yield Label("↑↓ 移动 · 数字/回车 选择 · Esc 取消整组提问", id="q_hint", markup=False)
+
+    def on_mount(self) -> None:
+        self._render_question()
+
+    # -- 只读视图 ---------------------------------------------------------
+
+    @property
+    def _q(self) -> dict:
+        return self.questions[self._index]
+
+    @property
+    def _options(self) -> list[dict]:
+        return [o for o in self._q.get("options", []) if isinstance(o, dict)]
+
+    @property
+    def _multiple(self) -> bool:
+        return bool(self._q.get("multiple", False))
+
+    def _row_labels(self) -> list[str]:
+        """当前题的行文本：选项(+description) → 自己输入 → (多选) 确认（已选 N 项）。"""
+        rows = []
+        for opt in self._options:
+            label = str(opt.get("label", ""))
+            desc = str(opt.get("description", "") or "")
+            rows.append(f"{label} — {desc}" if desc else label)
+        rows.append(question_tool.FREE_TEXT_LABEL)
+        if self._multiple:
+            rows.append(f"确认（已选 {len(self._selected) + len(self._free)} 项）")
+        return rows
+
+    # -- 渲染 -------------------------------------------------------------
+
+    def _render_question(self) -> None:
+        self.query_one("#q_progress", Label).update(
+            f"问题 {self._index + 1}/{len(self.questions)}"
+        )
+        self.query_one("#q_title", Label).update(str(self._q.get("question", "")))
+        self._render_rows()
+
+    def _render_rows(self) -> None:
+        rows = self._row_labels()
+        for i in range(_QUESTION_ROW_POOL):
+            row = self.query_one(f"#q_row_{i}", Label)
+            if i < len(rows):
+                row.styles.display = "block"
+                tick = "[✓] " if (self._multiple and i in self._selected) else ""
+                marker = "❯ " if i == self._cursor else "  "
+                row.update(f"{marker}{tick}{rows[i]}")
+                row.set_class(i == self._cursor, "-cursor")
+            else:
+                row.styles.display = "none"
+                row.remove_class("-cursor")
+
+    def _focus_cursor(self) -> None:
+        self.query_one(f"#q_row_{self._cursor}", Label).focus()
+
+    # -- 动作 -------------------------------------------------------------
+
+    def action_move(self, delta: int) -> None:
+        if self._input_active:
+            return
+        n = len(self._row_labels())
+        self._cursor = (self._cursor + delta) % n
+        self._render_rows()
+        self._focus_cursor()
+
+    def action_pick(self, n: int) -> None:
+        """数字键：光标移到第 n 行并立即作用（单选=当场作答）。"""
+        if self._input_active:
+            return
+        rows = self._row_labels()
+        if 0 <= n < len(rows):
+            self._cursor = n
+            self._render_rows()
+            self._focus_cursor()  # 焦点随游标（焦点环与 -cursor 高亮一致）
+            self._activate_row(n)
+
+    def action_activate(self) -> None:
+        if self._input_active:
+            return
+        self._activate_row(self._cursor)
+
+    def action_cancel(self) -> None:
+        self.dismiss(question_tool.QuestionOutcome(cancelled=True))
+
+    def _activate_row(self, i: int) -> None:
+        n_opts = len(self._options)
+        if i < n_opts:
+            if self._multiple:
+                if i in self._selected:
+                    self._selected.discard(i)
+                else:
+                    self._selected.add(i)
+                self._render_rows()
+            else:
+                self._answers.append(str(self._options[i].get("label", "")))
+                self._advance()
+        elif i == n_opts:
+            self._open_input()
+        else:  # 多选确认行
+            self._confirm_multi()
+
+    def _open_input(self) -> None:
+        self._input_active = True
+        inp = self.query_one("#q_input", Input)
+        inp.styles.display = "block"
+        inp.value = ""
+        inp.focus()
+
+    def _close_input(self) -> None:
+        self._input_active = False
+        self.query_one("#q_input", Input).styles.display = "none"
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if not self._input_active:
+            return
+        text = event.value
+        if not text.strip():
+            # 空输入：回到行选择（不产生空答案）
+            self._close_input()
+            self._focus_cursor()
+            return
+        if self._multiple:
+            self._free.append(text)  # 自由文本原样带回（多选视为一项补充）
+            self._close_input()
+            self._render_rows()  # 「确认（已选 N 项）」计数刷新
+            self._focus_cursor()
+        else:
+            self._close_input()
+            self._answers.append(text)  # 自由文本原样带回
+            self._advance()
+
+    def _confirm_multi(self) -> None:
+        if not self._selected and not self._free:
+            self.notify("多选题请至少勾选一项（或自己输入）", timeout=3)
+            return
+        labels = [str(self._options[i].get("label", "")) for i in sorted(self._selected)]
+        labels.extend(self._free)
+        self._answers.append("、".join(labels))
+        self._advance()
+
+    def _advance(self) -> None:
+        """一题落定：进下一题（重建行）或 dismiss 交回整组答案。"""
+        self._close_input()
+        if self._index + 1 < len(self.questions):
+            self._index += 1
+            self._cursor = 0
+            self._selected = set()
+            self._free = []
+            self._render_question()
+            self._focus_cursor()
+        else:
+            self.dismiss(question_tool.QuestionOutcome(answers=list(self._answers)))
 
 
 def modal_edit_result(args: dict, values: dict) -> dict:
@@ -1481,6 +1766,10 @@ class JarvisApp(App):
         # tui-ux14 #03: 回合 worker 按 thread 管理——YOLO 会话切走后后台续跑
         self._turn_workers: dict[str, Worker] = {}
         self._bg_turns: set[str] = set()  # tui-ux14 #03: YOLO 后台回合（门释放时静默保留队列）
+        # #356: 结构化提问桥——worker 线程阻塞等 QuestionModal 裁决；
+        # on_unmount（exit 全量）/Esc#2（本线程）双保险唤醒，防进程收尾挂死
+        self._question_sessions: list[_QuestionSession] = []
+        self._question_lock = threading.Lock()
         self._hitl_generation = 0
         self._resolved_hitl: dict[str, set[str]] = defaultdict(set)
         self._pending_hitl_keys: set[str] = set()
@@ -1928,6 +2217,87 @@ class JarvisApp(App):
             got,
         )
 
+    # -- #356: 结构化提问桥（worker 线程阻塞等 QuestionModal 裁决） ----------
+
+    def _ask_question(self, questions: list) -> question_tool.QuestionOutcome | None:
+        """#356: worker 线程侧提问面：UI 侧推 QuestionModal 并等其裁决（on_mount 注册为 handler）。
+
+        - sched-* 定时任务线程：无交互面 → None（工具回落非交互提示）；
+        - 600s 超时 → None（fail-safe：模型按合理默认继续，永不挂死）；
+        - exit（on_unmount）/Esc#2 唤醒 → cancelled 裁决（工具返回「用户取消了提问」）。
+        """
+        from src.jump_in_queue import get_current_thread_id
+
+        tid = str(get_current_thread_id() or "")
+        if tid.startswith("sched-"):
+            return None
+        session = _QuestionSession(questions=list(questions), tid=tid)
+        with self._question_lock:
+            self._question_sessions.append(session)
+        try:
+            self.call_from_thread(self._push_question_modal, session)
+            if not session.done.wait(timeout=QUESTION_ASK_TIMEOUT_SECONDS):
+                try:
+                    self.call_from_thread(self._dismiss_question_modal, session)
+                except Exception:  # noqa: BLE001 app 可能正在收尾——超时回落已生效
+                    pass
+                return None
+            outcome = session.result
+            return outcome if isinstance(outcome, question_tool.QuestionOutcome) else None
+        finally:
+            with self._question_lock:
+                try:
+                    self._question_sessions.remove(session)
+                except ValueError:
+                    pass
+
+    def _push_question_modal(self, session: _QuestionSession) -> None:
+        """UI 线程侧：推 QuestionModal；裁决与丢失（issue-10）均归 _question_resolve。"""
+        if session.done.is_set():
+            return  # 已被唤醒（Esc#2/exit）——不再弹
+        modal = QuestionModal(
+            session.questions,
+            on_lost=partial(
+                self._question_resolve, session, question_tool.QuestionOutcome(cancelled=True)
+            ),
+        )
+        session.modal = modal
+        self.push_screen(modal, partial(self._question_resolve, session))
+
+    def _question_resolve(self, session: _QuestionSession, outcome: object) -> None:
+        """裁决归一（幂等）：非 QuestionOutcome（含 None）按 cancelled 认领。"""
+        if not session.done.is_set():
+            session.result = (
+                outcome
+                if isinstance(outcome, question_tool.QuestionOutcome)
+                else question_tool.QuestionOutcome(cancelled=True)
+            )
+            session.done.set()
+
+    def _dismiss_question_modal(self, session: _QuestionSession) -> None:
+        """超时 fail-safe：modal 仍在屏则撤掉（裁决已超时，无人认领）。"""
+        modal = session.modal
+        if modal is not None:
+            try:
+                modal.dismiss(question_tool.QuestionOutcome(cancelled=True))
+            except Exception:  # noqa: BLE001 屏已弹出等
+                pass
+
+    def _wake_pending_questions(self, only_tid: str | None = None) -> None:
+        """#356: 唤醒待裁决的提问等待（裁决=cancelled）。
+
+        exit 路径（on_unmount）传 None 全量唤醒；Esc#2 传当轮 thread_id 只唤醒
+        本线程会话（不连坐 YOLO 后台 / 其他会话的提问）。
+        """
+        with self._question_lock:
+            sessions = list(self._question_sessions)
+        for s in sessions:
+            if only_tid is not None and s.tid != only_tid:
+                continue
+            if not s.done.is_set():
+                s.result = question_tool.QuestionOutcome(cancelled=True)
+                s.done.set()
+
     def _schedule_queue_refresh(self) -> None:
         """tui-ux14 #04: registry on_change 回调（worker 线程经 call_from_thread 刷 UI；UI 线程直刷——Textual 8.2.8 call_from_thread 同线程抛 RuntimeError；_thread_id 未设=app 未跑 → no-op）。"""
         try:
@@ -2050,10 +2420,20 @@ class JarvisApp(App):
             self.call_after_refresh(self._submit_startup_prompt)
         #347 守卫降噪：登记用户侧通知器（Stagnation/NoProgress 达阈值 → toast）
         resilience.register_guard_notifier(self._guard_notify)
+        # #356: 注册 question handler（worker 线程阻塞等 QuestionModal 裁决；
+        # on_unmount 对称注销，防跨 app 实例泄漏）
+        question_tool.set_handler(self._ask_question)
 
     def on_unmount(self, event: events.Unmount) -> None:
         #347: 注销守卫通知器（防跨 app 实例泄漏；App 收尾路径同样触发）
         resilience.unregister_guard_notifier(self._guard_notify)
+        # #356: 注销 question handler + 唤醒全部待裁决等待——worker 是 executor
+        # 线程，不唤醒会被 concurrent.futures atexit join 挂死进程收尾；
+        # on_unmount 是 /exit、Ctrl+Q、Ctrl+C 双击全部退出路径的唯一收口。
+        # 注意绑定方法每次属性访问生成新对象——身份比较必须用 ==（is 恒 False）。
+        if question_tool.get_handler() == self._ask_question:
+            question_tool.clear_handler()
+        self._wake_pending_questions()
 
     def _guard_notify(self, message: str, thread_id: str) -> None:
         """守卫用户侧提示（#347）：worker 线程直调（Textual notify 线程安全）。
@@ -2942,6 +3322,9 @@ class JarvisApp(App):
             shell_backend.kill_active(owner=self.thread_id)
             worker.cancel()
             self._turn_workers.pop(self.thread_id, None)
+            # #356: 本线程卡在 question 且 modal 未上屏（call_from_thread 未送达窗口）
+            # → 按 cancelled 唤醒；modal 已上屏时 Esc 归 modal 处理，不达此处。
+            self._wake_pending_questions(only_tid=self.thread_id)
             self.notify(
                 f"已取消；再按一次 Esc（{ESC_UNDO_WINDOW:g}s 内）可撤回上一轮",
                 timeout=ESC_UNDO_WINDOW,
