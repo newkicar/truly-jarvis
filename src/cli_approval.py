@@ -147,6 +147,7 @@ def _cli_pattern_decision(inv, _read) -> dict | None:
 
 
 def _cli_always_approve(inv, permission_state: dict | None, _read) -> dict:
+    from src.approval_patterns import is_dangerous_command
     from src.permissions import GATED_TOOLS, extract_command_prefix
     from src.tool_call import command as _command
 
@@ -156,6 +157,14 @@ def _cli_always_approve(inv, permission_state: dict | None, _read) -> dict:
     # #362 合规边界：子代理审批（requester 非空）不学模式，走旧前缀/整工具流
     # （subagent_hitl 链路的决策形状与 #362 前逐字一致）。
     if not getattr(inv, "requester", None):
+        # #362 打磨（裁定 4）：危险命令与 TUI/GUI 对齐（无建议档、按钮禁用）——
+        # 拒绝存任何前缀/模式（回落旧前缀流回车=默认仍可存 "rm *" 的洞堵死），
+        # 仅 [y] 本次放行 / [n] 拒绝可用；[a] 提示后重选（_CLI_RETRY 回主循环）。
+        # 复用 suggest_pattern 同源判定（is_dangerous_command/DANGEROUS_COMMANDS），
+        # 避免两套名单。子代理旧流（requester）不受影响（#362 前行为冻结）。
+        if inv.name == "execute" and is_dangerous_command(_command(inv.args or {})):
+            print("    危险命令不支持持久放行（仅 [y] 本次放行 / [n] 拒绝可用）")
+            return _CLI_RETRY
         decided = _cli_pattern_decision(inv, _read)
         if decided is not None:
             return decided

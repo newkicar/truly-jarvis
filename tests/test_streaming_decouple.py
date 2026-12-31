@@ -875,6 +875,46 @@ def test_cli_always_approve_subagent_file_whole_tool():
     assert out == {"decision": "always_approve"}
 
 
+def test_cli_always_approve_dangerous_refuses_save(capsys):
+    """#362 打磨（裁定 4）：危险命令与 TUI/GUI 对齐（无建议档、按钮禁用）——
+    [a] 拒绝存任何前缀/模式（堵死旧前缀流回车默认仍可存 "rm *" 的洞），
+    提示后回主循环重选；仅 [y] 本次放行 / [n] 拒绝可用。"""
+    inv = commands.ToolInvocation("execute", "rm -rf x", {"command": "rm -rf x"}, None)
+    prompts: list[str] = []
+    answers = iter(["a", "y"])
+
+    def _read(p):
+        prompts.append(p)
+        try:
+            return next(answers)
+        except StopIteration:
+            raise EOFError
+
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read)
+    assert out == {"decision": "approve"}, "危险命令 [a] 拒存后重选，y = 仅本次放行"
+    assert "危险命令不支持持久放行" in capsys.readouterr().out
+    # 未进入前缀/模式持久化流（两类持久化提示均含「将写回」）
+    assert "将写回" not in "\n".join(prompts)
+
+
+def test_cli_always_approve_safe_command_saves_pattern_as_usual():
+    """#362 打磨（裁定 4）对照：安全命令 → 模式流照常（回车采纳建议模式）。"""
+    inv = commands.ToolInvocation("execute", "git status", {"command": "git status"}, None)
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read_seq(["a", ""]))
+    assert out == {"decision": "always_approve", "pattern": "git status *"}
+
+
+def test_cli_always_approve_dangerous_subagent_legacy_frozen():
+    """#362 合规边界对照：子代理（requester）危险命令仍走旧前缀流——
+    打磨的危险收敛仅主代理路径（子代理决策形状 #362 前逐字冻结）。"""
+    inv = commands.ToolInvocation(
+        "execute", "rm -rf x", {"command": "rm -rf x"},
+        {"subagent_name": "researcher", "task_desc": "清理"},
+    )
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read_seq(["a", ""]))
+    assert out == {"decision": "always_approve", "prefix": "rm"}
+
+
 def test_cli_edit_keeps_blank_and_replaces_set():
     inv = commands.ToolInvocation("write_file", "/x", {"path": "/x", "content": "old"}, None)
     out = cli_approval.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["e", "", "new"]))
