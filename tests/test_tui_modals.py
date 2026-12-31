@@ -217,6 +217,47 @@ async def test_permission_modal_s_opens_pattern_modal_for_execute() -> None:
         await pilot.pause()
         await cm.__aexit__(None, None, None)
 
+
+@pytest.mark.asyncio
+async def test_subagent_modal_always_keeps_legacy_semantics() -> None:
+    """#362 合规边界：子代理审批（requester）不学模式——「始终允许」恒可点，
+    execute → 旧 PrefixModal 前缀流；文件工具 → 旧整工具放行（决策形状 #362 前逐字）。"""
+    sub = {"subagent_name": "researcher", "task_desc": "查状态"}
+    host = _start()
+    cm = host.run_test(size=(80, 24))
+    pilot = await cm.__aenter__()
+    try:
+        # execute 子代理卡：按钮可点 + s → PrefixModal（默认前缀 git）
+        inv_exec = ToolInvocation(
+            name="execute", path="git status", args={"command": "git status"}, requester=sub
+        )
+        host.push_screen(PermissionModal(inv_exec))  # pattern_hint=None（CardAsk 侧不生成）
+        await pilot.pause()
+        btn = host.screen.query_one("#btn_always", Button)
+        assert not btn.disabled, "子代理卡「始终允许」恒可点（旧语义保留）"
+        await pilot.press("s")
+        await pilot.pause()
+        assert isinstance(host.screen, PrefixModal), "子代理 execute 应弹旧 PrefixModal"
+        assert host.screen.query_one("#prefix_input", Input).value == "git"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(host.screen, PermissionModal)
+
+        # 文件工具子代理卡：s → 直接整工具放行（无二级 Modal、无模式流）
+        captured: list = []
+        inv_file = ToolInvocation(
+            name="write_file", path="/tmp/x.py", args={"file_path": "/tmp/x.py"}, requester=sub
+        )
+        host.push_screen(PermissionModal(inv_file), captured.append)
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        assert captured == [{"decision": "always_approve"}], "子代理文件工具 = 旧整工具放行"
+    finally:
+        host.exit()
+        await pilot.pause()
+        await cm.__aexit__(None, None, None)
+
 def _buttons_within(host, ids: tuple[str, ...], screen_h: int) -> None:
     """断言按钮 region 完整落在 screen_h 行屏内。
 

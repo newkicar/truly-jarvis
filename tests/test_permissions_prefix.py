@@ -270,3 +270,49 @@ def test_bare_pattern_without_space_still_wildcard() -> None:
     r = {"*": "ask", "git*": "allow"}
     assert resolve_tool_action(r, "git") == "allow"
     assert resolve_tool_action(r, "git status") == "allow"
+
+
+# --- #362 日志留痕（命中模式免弹卡 → info 日志；整工具/YOLO/ask 不留）---
+
+def _fake_request(tool: str, args: dict):
+    return type("R", (), {"tool_call": {"name": tool, "args": args}})()
+
+
+def test_pattern_skip_leaves_log_trace(caplog) -> None:
+    """命中具体模式免弹卡 → when 返回 False 且留 info 痕（工具/值/模式）。"""
+    import logging
+
+    from src.permissions import _build_when
+
+    state = _state(tools={"execute": {"*": "ask", "git status *": "allow"}})
+    when = _build_when(state, "execute", state["tools"]["execute"])
+    with caplog.at_level(logging.INFO, logger="src.permissions"):
+        assert when(_fake_request("execute", {"command": "git status"})) is False
+    assert "模式命中免审批" in caplog.text
+    assert "git status *" in caplog.text
+
+
+def test_pattern_skip_no_trace_for_whole_tool(caplog) -> None:
+    """整工具 allow（无具体模式）→ 不留痕（留痕语义=学过的模式在挡卡片）。"""
+    import logging
+
+    from src.permissions import _build_when
+
+    state = _state(tools={"execute": {"*": "allow"}})
+    when = _build_when(state, "execute", state["tools"]["execute"])
+    with caplog.at_level(logging.INFO, logger="src.permissions"):
+        assert when(_fake_request("execute", {"command": "git status"})) is False
+    assert "模式命中免审批" not in caplog.text
+
+
+def test_pattern_skip_no_trace_for_ask(caplog) -> None:
+    """ask（弹卡）→ 不留痕。"""
+    import logging
+
+    from src.permissions import _build_when
+
+    state = _state(tools={"execute": {"*": "ask"}})
+    when = _build_when(state, "execute", state["tools"]["execute"])
+    with caplog.at_level(logging.INFO, logger="src.permissions"):
+        assert when(_fake_request("execute", {"command": "git status"})) is True
+    assert "模式命中免审批" not in caplog.text

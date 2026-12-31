@@ -840,6 +840,41 @@ def test_cli_always_approve_execute_prefix_eof_reject(capsys):
     assert "安全拒绝" in capsys.readouterr().out
 
 
+def test_cli_always_approve_subagent_execute_legacy_prefix():
+    """#362 合规边界：子代理审批（requester）不学模式——execute 走旧前缀流
+    （提示语为「命令前缀」而非模式流；回车=默认前缀 git）。"""
+    inv = commands.ToolInvocation(
+        "execute", "git status", {"command": "git status"},
+        {"subagent_name": "researcher", "task_desc": "查状态"},
+    )
+    prompts: list[str] = []
+    answers = iter(["a", ""])
+
+    def _read(p):
+        prompts.append(p)  # 提示语经 input_fn 参数传递（非 print），记录判别
+        try:
+            return next(answers)
+        except StopIteration:
+            raise EOFError
+
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read)
+    assert out == {"decision": "always_approve", "prefix": "git"}
+    joined = "\n".join(prompts)
+    # 旧前缀流提示在（「命令前缀」）；模式流专属提示不在（「将写回 jarvis.json」）
+    assert "命令前缀" in joined and "将写回 jarvis.json" not in joined
+
+
+def test_cli_always_approve_subagent_file_whole_tool():
+    """#362 合规边界：子代理文件工具 → 旧整工具放行（无模式询问，
+    输入序列只消耗 'a'；多读即 EOF 安全拒绝 → 断言失败）。"""
+    inv = commands.ToolInvocation(
+        "write_file", "/x", {"file_path": "/x", "content": "c"},
+        {"subagent_name": "researcher", "task_desc": "写文件"},
+    )
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read_seq(["a"]))
+    assert out == {"decision": "always_approve"}
+
+
 def test_cli_edit_keeps_blank_and_replaces_set():
     inv = commands.ToolInvocation("write_file", "/x", {"path": "/x", "content": "old"}, None)
     out = cli_approval.cli_prompt_action(inv, permission_state=None, input_fn=_read_seq(["e", "", "new"]))

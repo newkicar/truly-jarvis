@@ -494,15 +494,20 @@ class PermissionModal(ModalScreen):
         with Horizontal(id="perm_buttons"):
             yield Button("一次性覆盖" if self.override else "放行", id="btn_approve", variant="success")
             # #362: 无模式建议（危险前缀/项目外路径）→ 按钮保留但禁用
-            # （按钮行 4 个稳定 = 焦点/布局契约不变；「无档可点」= 不可学习）
+            # （按钮行 4 个稳定 = 焦点/布局契约不变；「无档可点」= 不可学习）。
+            # 子代理审批（requester）例外：恒可点，走旧前缀/整工具流（不学模式）。
             yield Button(
                 "始终允许",
                 id="btn_always",
                 variant="primary",
-                disabled=not self.pattern_hint,
+                disabled=not self.pattern_hint and not self._is_subagent(),
             )
             yield Button("拒绝", id="btn_reject", variant="error")
             yield Button("编辑参数", id="btn_edit", variant="default")
+
+    def _is_subagent(self) -> bool:
+        """#362 合规边界：requester 非空 = 子代理审批（subagent_hitl 挂起链）。"""
+        return bool(getattr(self.inv, "requester", None))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn_approve":
@@ -536,7 +541,12 @@ class PermissionModal(ModalScreen):
 
         无建议（危险前缀/项目外路径/不可学习工具）→ 提示并留在审批 Modal；
         文件工具不再直接整工具放行（旧行为），与 execute 同走模式确认流。
+        子代理审批（requester）→ #362 合规边界：不学模式，走旧语义
+        （execute=PrefixModal 前缀可编辑 / 文件工具=整工具，#362 前行为逐字保留）。
         """
+        if self._is_subagent():
+            self._legacy_always()
+            return
         from src.approval_patterns import validate_pattern_edit
         from src.tool_call import arg_value
 
@@ -560,6 +570,24 @@ class PermissionModal(ModalScreen):
             self.dismiss({"decision": "always_approve", "pattern": pat})
 
         self.app.push_screen(PatternModal(self.pattern_hint, tool), got)
+
+    def _legacy_always(self) -> None:
+        """旧「永久放行」语义（#362 前行为，子代理审批专用）：
+        execute → PrefixModal（前缀可编辑）；文件工具 → 整工具放行。"""
+        from src.permissions import extract_command_prefix
+        from src.tool_call import command
+
+        if self.inv.name != "execute":
+            self.dismiss({"decision": "always_approve"})
+            return
+        default = extract_command_prefix(command(self.inv.args or {}))
+
+        def got(prefix) -> None:
+            if not prefix:
+                return  # 取消：留在审批 Modal
+            self.dismiss({"decision": "always_approve", "prefix": prefix})
+
+        self.app.push_screen(PrefixModal(default), got)
 
 
 class GoalChangeModal(ModalScreen):
@@ -3291,11 +3319,15 @@ class JarvisApp(App):
 
         proxy_mark = bool(proxy_active(self.permission_state, tid))
         self._maybe_warn_ime_drift()
-        # #362: 模式学习建议（危险前缀/项目外路径 → None → 审批卡隐藏「始终允许」档）
+        # #362: 模式学习建议（危险前缀/项目外路径 → None → 审批卡禁用「始终允许」档）。
+        # 合规边界：子代理审批（requester 非空）不学模式 → None，弹窗按钮恒可点、
+        # 走旧前缀/整工具流（action_always 的 requester 分支）。
         from src.approval_patterns import suggest_pattern
 
-        pattern_hint = suggest_pattern(
-            inv.name, inv.args, project_root=self._workspace_root()
+        pattern_hint = (
+            None
+            if getattr(inv, "requester", None)
+            else suggest_pattern(inv.name, inv.args, project_root=self._workspace_root())
         )
         self.push_screen(
             PermissionModal(

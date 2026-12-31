@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import shlex
 from datetime import datetime, timezone
@@ -23,6 +24,8 @@ from pathlib import Path
 
 from src.guard import GuardMiddleware
 from src.tool_call import ToolCallView, arg_value, command
+
+logger = logging.getLogger(__name__)
 
 # 需要审批的工具（deepagents 默认 gated tools）；read/glob/grep 只读工具不审批。
 GATED_TOOLS = ("execute", "write_file", "edit_file", "delete")
@@ -765,6 +768,36 @@ def _extract_args_from_request(request) -> dict:
     return getattr(request, "args", None) or {}
 
 
+def _log_pattern_skip(state: dict, tool: str, args: dict) -> None:
+    """#362 日志留痕：调用命中具体模式规则（非整工具 "*"）免弹卡时记一行 info。
+
+    只读扫描当前规则集取**最后命中**的 allow 模式（与 resolve_tool_action
+    「最后匹配胜出」同口径）；整工具 allow / YOLO / 启发式免审批无具体模式
+    → 不留痕（留痕语义 = 「学过的模式在替你挡卡片」，可审计可排查）。
+    任何异常吞掉不影响裁决（留痕是旁路观测）。
+    """
+    try:
+        value = _arg_value(tool, args)
+        rule = (state.get("tools") or {}).get(tool)
+        if not isinstance(rule, dict) or not value:
+            return
+        matched = None
+        for pattern, act in rule.items():
+            if (
+                isinstance(act, str)
+                and act == "allow"
+                and pattern != "*"
+                and _match_pattern(pattern, str(value))
+            ):
+                matched = pattern
+        if matched is not None:
+            logger.info(
+                "[permissions] 模式命中免审批: %s(%r) → %r", tool, str(value)[:120], matched
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _build_when(state: dict, tool: str, rule: object):
     """构造 when 谓词：按 state 里该工具的当前规则 + 调用参数决定是否中断。
 
@@ -783,7 +816,11 @@ def _build_when(state: dict, tool: str, rule: object):
         args = _extract_args_from_request(request)
         # #244: 透传 request（用户意图上下文）进文件工具裁决 prompt；block 层
         # 保持 request=None——缓存键不含 request，同轮 when/block 模型只调一次。
-        return _action_for_args(state, tool, args, request) == "ask"
+        action = _action_for_args(state, tool, args, request)
+        if action == "allow":
+            # #362: 免弹卡留痕（命中具体模式规则时记日志；整工具/YOLO 不留）
+            _log_pattern_skip(state, tool, args)
+        return action == "ask"
     return when
 
 

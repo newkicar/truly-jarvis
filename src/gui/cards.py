@@ -61,6 +61,10 @@ class ApprovalCard(QFrame):
         pattern_hint: str | None = None,
     ) -> None:
         super().__init__(parent)
+        # #362 合规边界：子代理判定以 inv.requester 为准（参数缺省时从 inv 派生，
+        # 直接构造卡片/旧载荷路径行为一致）——requester 非空 = 子代理审批，
+        # 不学模式，「始终允许」走旧前缀/整工具流（_legacy_always）。
+        requester = requester or getattr(inv, "requester", None)
         self._on_decision = on_decision
         self._on_abandon = on_abandon
         self._locked = False
@@ -84,6 +88,9 @@ class ApprovalCard(QFrame):
         self.setObjectName("approval-card")
         # 卡片宽度随面板收缩（内容用 _soft_break 断行，不再顶出窗口）；配色全走 theme QSS
         self.setMinimumWidth(0)
+        # #362 合规边界：子代理审批（requester 非空）不学模式，「始终允许」保留
+        # 旧语义（execute=前缀编辑 / 文件工具=整工具），按钮不因无建议而禁用
+        self._requester = requester
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 8, 10, 8)
 
@@ -163,7 +170,9 @@ class ApprovalCard(QFrame):
         self.btn_giveup.setObjectName("btn-danger")
         self.btn_always.setObjectName("btn-ghost")
         self.btn_edit.setObjectName("btn-ghost")
-        if pattern_hint is None:
+        if pattern_hint is None and not requester:
+            # 无建议档（危险命令/项目外路径）且非子代理 → 禁用；
+            # 子代理卡（requester）恒可点（走旧前缀/整工具流，见 _on_always_clicked）
             self.btn_always.setEnabled(False)
         btns1 = QHBoxLayout()
         for b in (self.btn_approve, self.btn_always, self.btn_reject, self.btn_edit, self.btn_giveup):
@@ -185,6 +194,10 @@ class ApprovalCard(QFrame):
 
     # ---- 始终允许（#362 模式学习：确认系统建议模式，可改窄；「全」= 整工具旧逃生门）
     def _on_always_clicked(self) -> None:
+        if self._requester:
+            # #362 合规边界：子代理审批不学模式，保留旧「永久放行」语义
+            self._legacy_always()
+            return
         if not self._pattern_hint:
             # 无建议档（危险命令/项目外路径）：按钮已禁用，防御性无操作
             # （不弹任何决策——「禁用」即「无档可点」，不回落整工具放行）
@@ -206,6 +219,39 @@ class ApprovalCard(QFrame):
         host.setLayout(row)
         self.layout().insertWidget(self.layout().count() - 1, host)
         host.show()
+
+    def _legacy_always(self) -> None:
+        """旧「永久放行」语义（#362 前行为，子代理审批专用）：
+        execute → 前缀编辑行（默认 extract_command_prefix）；文件工具 → 整工具放行。"""
+        inv = self._inv
+        if inv.name == "execute":
+            from src.permissions import extract_command_prefix
+
+            cmd = str((inv.args or {}).get("command", ""))
+            default_prefix = extract_command_prefix(cmd)
+            row = QHBoxLayout()
+            lab = QLabel(f"前缀（默认 {default_prefix}）:")
+            lab.setObjectName("card-label")
+            self._prefix_edit = QLineEdit(default_prefix)
+            self._prefix_edit.setObjectName("card-input")
+            self._prefix_edit.setFixedWidth(240)
+            self._prefix_edit.setFont(md_render.mono_font())
+            ok = QPushButton("确认永久放行")
+            ok.setObjectName("btn-primary")
+            ok.clicked.connect(
+                lambda: self._decide(
+                    {"decision": "always_approve", "prefix": self._prefix_edit.text().strip() or default_prefix}
+                )
+            )
+            row.addWidget(lab)
+            row.addWidget(self._prefix_edit)
+            row.addWidget(ok)
+            host = QFrame()
+            host.setLayout(row)
+            self.layout().insertWidget(self.layout().count() - 1, host)
+            host.show()
+        else:
+            self._decide({"decision": "always_approve"})
 
     def _confirm_pattern(self) -> None:
         from src.approval_patterns import validate_pattern_edit
@@ -411,10 +457,14 @@ class CardAsk:
         diff = _file_diff(inv, self._runtime)
         # ①c 7-tuple：尾位 = 子代理请求方（再水合随 payload 重建）；6-tuple 旧消费方兼容
         # #362 8-tuple：再追加模式建议位（card_widget_from_payload 直读；旧消费方按长度兼容）
+        # #362 合规边界：子代理审批（requester 非空）不生成模式建议——卡片走旧
+        # 前缀/整工具流（ApprovalCard._legacy_always），模式学习仅限主代理审批。
         from src.approval_patterns import suggest_pattern
 
-        pattern_hint = suggest_pattern(
-            inv.name, inv.args, project_root=self._runtime.config.project_root
+        pattern_hint = (
+            None
+            if getattr(inv, "requester", None)
+            else suggest_pattern(inv.name, inv.args, project_root=self._runtime.config.project_root)
         )
         payload = (
             inv, preview, card_id, on_decision, on_abandon, diff,
@@ -465,12 +515,15 @@ def _suggest_for_payload(payload) -> str | None:
     """#362: 由 payload 的 inv 现算模式建议（再水合/旧载荷路径）。
 
     5–7-tuple 旧载荷不携带 runtime（尾位是 requester 等语义位，不能错位取），
-    project_root=None → fail-safe 不生成建议（隐藏「始终允许」档）；
+    project_root=None → fail-safe 不生成建议；7-tuple 且 requester 非空
+    （子代理审批）→ #362 合规边界直接 None（卡片走旧前缀/整工具流）。
     8-tuple（CardAsk 注入 pattern_hint 位）不走本函数。
     """
     from src.approval_patterns import suggest_pattern
 
     try:
+        if len(payload) > 6 and payload[6]:
+            return None  # 子代理审批：不学模式
         inv = payload[0]
         return suggest_pattern(inv.name, inv.args)
     except Exception:

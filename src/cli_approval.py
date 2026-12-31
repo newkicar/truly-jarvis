@@ -130,39 +130,44 @@ def _cli_read_pattern(_read, inv, suggested: str, tool: str) -> str | None:
         print("    模式必须覆盖本次调用（只能改窄，不能改宽）；请重新输入。")
 
 
-def _cli_always_approve(inv, permission_state: dict | None, _read) -> dict:
+def _cli_pattern_decision(inv, _read) -> dict | None:
+    """#362 模式流：有建议 → 读模式并组装决策（EOF=安全拒绝 / 「全」=整工具 /
+    其他=pattern）；无建议 → None（调用方回落旧前缀/整工具流）。"""
     from src.approval_patterns import suggest_pattern
+
+    suggested = suggest_pattern(inv.name, inv.args, project_root=_cli_project_root())
+    if not suggested:
+        return None
+    pat = _cli_read_pattern(_read, inv, suggested, inv.name)
+    if pat is None:
+        return {"decision": "reject"}
+    if pat == "*":
+        return {"decision": "always_approve", "prefix": "*"}
+    return {"decision": "always_approve", "pattern": pat}
+
+
+def _cli_always_approve(inv, permission_state: dict | None, _read) -> dict:
     from src.permissions import GATED_TOOLS, extract_command_prefix
     from src.tool_call import command as _command
 
     if permission_state is None or inv.name not in GATED_TOOLS:
         print(f"    无法持久化 {inv.name} 的 always approve（非 gated tool 或未配置）")
         return {"decision": "always_approve"}
+    # #362 合规边界：子代理审批（requester 非空）不学模式，走旧前缀/整工具流
+    # （subagent_hitl 链路的决策形状与 #362 前逐字一致）。
+    if not getattr(inv, "requester", None):
+        decided = _cli_pattern_decision(inv, _read)
+        if decided is not None:
+            return decided
     if inv.name == "execute":
-        # #362 模式学习：execute 始终走模式流；建议缺失（危险前缀/config 不可用）
-        # 回落旧「命令前缀」流程（「全」= 整工具逃生门在两个流程都保留）。
-        suggested = suggest_pattern(inv.name, inv.args, project_root=_cli_project_root())
-        if suggested:
-            pat = _cli_read_pattern(_read, inv, suggested, inv.name)
-            if pat is None:
-                return {"decision": "reject"}
-            if pat == "*":
-                return {"decision": "always_approve", "prefix": "*"}
-            return {"decision": "always_approve", "pattern": pat}
+        # 建议缺失（危险前缀/config 不可用）回落旧「命令前缀」流程
+        # （「全」= 整工具逃生门在两个流程都保留）。
         default = extract_command_prefix(_command(inv.args or {}))
         p = _cli_read_execute_prefix(_read, inv, default)
         if p is None:
             return {"decision": "reject"}
         return {"decision": "always_approve", "prefix": p}
-    # 文件工具：无建议（项目外/根路径/config 不可用）→ 整工具（旧行为）
-    suggested = suggest_pattern(inv.name, inv.args, project_root=_cli_project_root())
-    if suggested:
-        pat = _cli_read_pattern(_read, inv, suggested, inv.name)
-        if pat is None:
-            return {"decision": "reject"}
-        if pat == "*":
-            return {"decision": "always_approve", "prefix": "*"}
-        return {"decision": "always_approve", "pattern": pat}
+    # 文件工具：子代理 或 无建议（项目外/根路径/config 不可用）→ 整工具（旧行为）
     return {"decision": "always_approve"}
 
 

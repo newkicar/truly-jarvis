@@ -215,7 +215,8 @@ def test_payload_5_tuple_suggests_none(qtbot):
 
 
 def test_payload_7_tuple_requester_no_hint(qtbot):
-    """#362: 7-tuple 旧载荷尾位 requester 不误读为模式建议；危险命令 → 禁用。"""
+    """#362: 7-tuple 旧载荷尾位 requester 不误读为模式建议；子代理卡 →
+    建议 None 但按钮可点（旧前缀/整工具流，不学模式）。"""
     from src.gui.cards import card_widget_from_payload
 
     inv = _inv("execute", {"command": "rm -rf x"})
@@ -223,7 +224,7 @@ def test_payload_7_tuple_requester_no_hint(qtbot):
         (inv, "rm", "cid", lambda r: None, lambda: None, None, {"name": "sub"})
     )
     assert card._pattern_hint is None
-    assert not card.btn_always.isEnabled()
+    assert card.btn_always.isEnabled(), "子代理卡恒可点（#362 合规边界：旧语义保留）"
 
 
 def test_payload_7_tuple_file_suggests_none_without_root(qtbot):
@@ -236,6 +237,61 @@ def test_payload_7_tuple_file_suggests_none_without_root(qtbot):
     )
     assert card._pattern_hint is None
     assert not card.btn_always.isEnabled()
+
+
+# ---- #362 合规边界：子代理审批（requester）不学模式，保留旧「永久放行」语义
+
+def _sub_inv(name, args):
+    from src import commands
+
+    return commands.ToolInvocation(
+        name=name,
+        path=str(args.get("command", args.get("file_path", ""))),
+        args=args,
+        requester={"subagent_name": "researcher", "task_desc": "查一下状态"},
+    )
+
+
+def test_subagent_card_always_enabled_legacy_execute(qtbot):
+    """#362: 子代理 execute 卡 → 「始终允许」可点（不因无建议禁用），
+    点击走旧前缀编辑流（默认 extract_command_prefix），确认 → prefix 决策。"""
+    inv = _sub_inv("execute", {"command": "git status"})
+    out: list = []
+    card = ApprovalCard(inv, "git status", lambda r: out.append(r), lambda: out.append(None))
+    qtbot.addWidget(card)
+    assert card._pattern_hint is None
+    assert card.btn_always.isEnabled(), "子代理卡恒可点（旧语义保留）"
+    card.btn_always.click()
+    assert card._prefix_edit.text() == "git"  # 旧前缀默认值
+    for b in card.findChildren(QPushButton):
+        if "确认永久放行" in b.text():
+            b.click()
+            break
+    assert out == [{"decision": "always_approve", "prefix": "git"}]
+
+
+def test_subagent_card_file_whole_tool(qtbot):
+    """#362: 子代理文件工具卡 → 点击「始终允许」= 旧整工具放行（无模式流）。"""
+    inv = _sub_inv("write_file", {"file_path": "a/b.txt"})
+    out: list = []
+    card = ApprovalCard(inv, "a/b.txt", lambda r: out.append(r), lambda: out.append(None))
+    qtbot.addWidget(card)
+    assert card.btn_always.isEnabled()
+    card.btn_always.click()
+    assert out == [{"decision": "always_approve"}]
+
+
+def test_payload_7_tuple_subagent_legacy_enabled(qtbot):
+    """#362: 7-tuple 旧载荷带 requester → 建议 None 但按钮可点（旧语义流）。"""
+    from src.gui.cards import card_widget_from_payload
+
+    inv = _sub_inv("execute", {"command": "git status"})
+    card = card_widget_from_payload(
+        (inv, "git status", "cid", lambda r: None, lambda: None, None,
+         {"subagent_name": "researcher", "task_desc": "t"})
+    )
+    assert card._pattern_hint is None
+    assert card.btn_always.isEnabled()
 
 
 # ---- 全链路：真实卡片 + 脚本 mock（拒绝→改道→放行）
