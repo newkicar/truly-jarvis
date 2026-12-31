@@ -166,8 +166,11 @@ def test_cli_handle_interrupts_edit_returns_edited_action(monkeypatch):
     assert decision["edited_action"]["args"]["command"] == "echo safe"
 
 
-def test_cli_handle_interrupts_always_approve_updates_state_and_json(monkeypatch, tmp_path):
-    """CLI a + 「全」：execute 整工具放行 → permission_state 更新并写 jarvis.json（工单 03 兜底路径）。"""
+def test_cli_handle_interrupts_always_approve_defers_state_and_json(monkeypatch, tmp_path):
+    """CLI a + 「全」：#350 两阶段提交——收集期只记意图（不改 state、不写
+    jarvis.json），意图入 resume 载荷 always_approve_intents 键；持久化由
+    _apply_deferred_approvals 在 resume 被成功消费后完成（旧「点击即改」是
+    #350 when 谓词漂移根因）。工单 03 持久化内核本身不变（直调断言保留）。"""
     from src import cli_approval
 
     interrupts = [_fake_interrupt("execute", {"command": "git status"})]
@@ -181,12 +184,8 @@ def test_cli_handle_interrupts_always_approve_updates_state_and_json(monkeypatch
         written["permissions"] = permissions
         written["path"] = json_path
 
-    def fake_apply(st, tool, action, value="*"):
-        st["tools"][tool] = action
-
     monkeypatch.setattr(cmds, "project_root", lambda: tmp_path)
     monkeypatch.setattr(perms, "dump_permissions_json", fake_dump)
-    monkeypatch.setattr(perms, "apply_permission_override", fake_apply)
 
     real_cli = cli_approval.cli_prompt_action
     _seq = iter(["a", "全"])  # 第一次=选 a；第二次=前缀「全」=整工具放行（工单 03 兜底）
@@ -203,16 +202,20 @@ def test_cli_handle_interrupts_always_approve_updates_state_and_json(monkeypatch
     resume = cli_approval.cli_handle_interrupts(interrupts, permission_state=state)
     assert resume is not None
     assert resume["decisions"][0]["type"] == "approve"
-    assert state["tools"]["execute"] == "allow"
-    assert written["permissions"] == {"execute": "allow"}
-    # 工单 03 主路径：带具体前缀 → dict 规则写回
+    # 阶段一：收集期不改共享状态、不写 jarvis.json（#350 修复核心不变量）
+    assert state["tools"]["execute"] == "ask"
+    assert written == {}
+    # 意图入载荷（「全」→ prefix "*"，整工具放行的持久化语义由内核保留）
+    assert resume["always_approve_intents"] == [
+        {"tool": "execute", "args": {"command": "git status"}, "prefix": "*"}
+    ]
+    # 工单 03 主路径（持久化内核直调，#350 不改内核）：带具体前缀 → dict 规则写回
     state2 = {"default": "ask", "tools": {"execute": "ask"}}
     written2: dict = {}
     perms.dump_permissions_json = lambda p_, path_: written2.update(p=p_) or None
     cmds.always_approve(state2, "execute", args={"command": "git status"}, prefix="git")
     assert state2["tools"]["execute"] == {"*": "ask", "git *": "allow"}
     assert written2["p"]["execute"] == {"*": "ask", "git *": "allow"}
-    assert written["path"] == tmp_path / "jarvis.json"
 
 
 # ----------------------------------------------------------------------
