@@ -73,7 +73,10 @@ def test_cli_handle_interrupts_edit_contract(monkeypatch):
 
 
 def test_cli_handle_interrupts_always_approve_contract(monkeypatch):
-    """always_approve → permission_state 经 commands.always_approve 持久化 + 决策 approve。"""
+    """#350 两阶段提交：always_approve → 收集期不持久化（不调
+    commands.always_approve、不改 state），意图入 resume 载荷
+    always_approve_intents 键（上线前剥离，resume 被成功消费后由
+    _apply_deferred_approvals 落盘）。"""
     _stub_prompt(monkeypatch, {"decision": "always_approve"})
     state = {"default": "ask", "tools": {"execute": "ask"}}
     recorded: list = []
@@ -82,9 +85,12 @@ def test_cli_handle_interrupts_always_approve_contract(monkeypatch):
         lambda st, tool, **kw: recorded.append((st, tool)) or True,
     )
     resume = cli_approval.cli_handle_interrupts([_fake_interrupt()], permission_state=state)
-    assert resume == {"decisions": [{"type": "approve"}]}
-    assert recorded, "always_approve 必须走 commands.always_approve 持久化"
-    assert recorded[0] == (state, "execute")
+    assert resume["decisions"] == [{"type": "approve"}]
+    assert not recorded, "收集期不得立即调 commands.always_approve（#350 when 漂移根因）"
+    assert state["tools"]["execute"] == "ask"  # 收集期不改共享状态
+    intents = resume["always_approve_intents"]
+    assert len(intents) == 1
+    assert intents[0]["tool"] == "execute"
 
 
 def test_cli_handle_interrupts_abandon_returns_none(monkeypatch):

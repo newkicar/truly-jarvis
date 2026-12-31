@@ -13,6 +13,11 @@ from src import commands, resilience, usage
 
 REJECT_MESSAGE = "用户拒绝了该操作，请更换方案或询问用户。不要重试相同调用。"
 
+# #350 两阶段提交：resume 载荷内携带 always-approve 延迟持久化意图的内部键
+# （非上线键——_prepare_stream_io 构建 Command(resume=...) 前剥掉；langchain
+# HITL 中间件只读 "decisions" 键，额外键虽被容忍但不入 checkpoint 更干净）。
+_ALWAYS_APPROVE_KEY = "always_approve_intents"
+
 # tui-ux10: Esc drain 看门狗轮询间隔（秒）——取消后立即请求 drain，不等 item 到达。
 _DRAIN_WATCHDOG_INTERVAL_S = 0.05
 
@@ -88,9 +93,22 @@ def _fallback_status_code(msg: str) -> int | None:
     return None
 
 
+def _is_decision_count_drift(msg: str) -> bool:
+    """#350: 决策数与悬挂工具调用数不一致族（resume 重跑时 when 谓词漂移的
+    langchain 校验 ValueError；#350 修复后正常路径不再产生，保留为兜底）。"""
+    return "Number of human decisions" in msg or "hanging tool calls" in msg
+
+
 def _is_approval_error(msg: str) -> bool:
-    """#186: HITL 审批决策异常（langchain _process_decision 的 ValueError 族）。"""
-    return "Unexpected human decision" in msg or "is not allowed for tool" in msg
+    """#186: HITL 审批决策异常（langchain _process_decision 的 ValueError 族）。
+
+    #350: 追加决策数/悬挂数不一致族（Number of human decisions / hanging tool calls）。
+    """
+    return (
+        "Unexpected human decision" in msg
+        or "is not allowed for tool" in msg
+        or _is_decision_count_drift(msg)
+    )
 
 
 def _is_gateway_sanitized_family(msg: str) -> bool:
@@ -131,6 +149,13 @@ def format_agent_error(exc: BaseException) -> str:
         return f"上下文超限且自动压缩失败（历史未改动）：{exc.compact_result}{guide}"
     name = type(exc).__name__
     msg = _short_msg(exc)
+    if _is_decision_count_drift(msg):
+        # #350: 决策数与悬挂工具调用数不一致（审批期间权限状态漂移）——不再裸吐 ValueError。
+        return (
+            "审批决策数与待审批的工具调用数不一致（审批期间权限状态发生变化，本轮已中止）。\n"
+            "请重新执行审批；若反复出现：开新会话（/delete-session）后重试，"
+            "或检查 jarvis.json 的 permissions 配置。"
+        )
     if _is_approval_error(msg):
         return (
             "审批决策与工具配置不匹配（该决策类型未被当前工具允许，本轮已中止）。\n"
@@ -397,13 +422,18 @@ def _handle_always_approve(
     on_always_approve,
     thread_id: str,
     decisions: list[dict],
+    intents: list[dict] | None = None,
 ) -> None:
+    """#350 两阶段提交（阶段一）：只登记持久化意图，不碰权限状态/不写 jarvis.json。
+
+    旧实现在此立即 commands.always_approve（点击即改共享 state）→ langgraph resume
+    重跑节点时 when 谓词读到新规则、被永久放行的调用退出中断集 → 决策数 ≠ 悬挂数
+    ValueError（issue #350）。意图改由 _apply_deferred_approvals 在 resume 被成功
+    消费后落盘；UI 点击时「已永久放行」提示（on_always_approve）保留即时。
+    """
     if permission_state is not None:
-        commands.always_approve(
-            permission_state,
-            inv.name,
-            args=inv.args,
-            prefix=result.get("prefix"),
+        (intents if intents is not None else []).append(
+            {"tool": inv.name, "args": inv.args, "prefix": result.get("prefix")}
         )
         if on_always_approve:
             on_always_approve(inv.name)
@@ -420,8 +450,13 @@ def _dispatch_decision(
     on_always_approve,
     thread_id: str,
     decisions: list[dict],
+    intents: list[dict] | None = None,
 ) -> str:
-    """分发单条 ask_action 结果 → append 决策；返回 "ok"/"break"/"abort"。"""
+    """分发单条 ask_action 结果 → append 决策；返回 "ok"/"break"/"abort"。
+
+    #350: intents = always-approve 延迟持久化意图收集列表（None = 一次性列表，
+    调用方不关心持久化；生产路径 collect_interrupt_decisions 恒传真实列表）。
+    """
     decision = result.get("decision")
     if decision == "approve":
         _safe_emit("approval_approved", inv.name, thread_id)
@@ -432,7 +467,15 @@ def _dispatch_decision(
         _safe_emit("approval_rejected", inv.name, thread_id)
         decisions.append({"type": "reject", "message": REJECT_MESSAGE})
     elif decision == "always_approve":
-        _handle_always_approve(inv, result, permission_state, on_always_approve, thread_id, decisions)
+        _handle_always_approve(
+            inv,
+            result,
+            permission_state,
+            on_always_approve,
+            thread_id,
+            decisions,
+            intents if intents is not None else [],
+        )
     elif decision == "edit":
         edited = result.get("edited") or {}
         decisions.append(
@@ -460,6 +503,7 @@ def _collect_one_action(
     thread_id: str,
     on_always_approve,
     decisions: list[dict],
+    intents: list[dict] | None = None,
 ) -> str:
     """单条 action 的决策收集；返回 "ok"/"break"（子代理归一化后破内循环）/"abort"（主线放弃）。"""
     from src.permission_hooks import resolve_permission_hook
@@ -491,6 +535,7 @@ def _collect_one_action(
         on_always_approve=on_always_approve,
         thread_id=thread_id,
         decisions=decisions,
+        intents=intents,
     )
 
 
@@ -506,8 +551,15 @@ def collect_interrupt_decisions(
 
     #107: 显式 thread_id 优先（turn 级唯一读源）；缺失回落共享键（写入已封死，
     回落恒 "" = fail-safe 更严）。
+
+    #350 两阶段提交（阶段一）：always-approve 只登记意图到
+    ``always_approve_intents`` 键（仅当存在意图时附加，无意图载荷形状逐字不变），
+    收集期不修改 permission_state / 不写 jarvis.json——保证 resume 重跑时 when
+    谓词稳定、中断集不缩水。意图由 _apply_deferred_approvals 在 resume 被成功
+    消费后持久化（阶段二）。
     """
     decisions: list[dict] = []
+    intents: list[dict] = []
     thread_id = thread_id or _fallback_thread_id(permission_state)
 
     for interrupt in interrupts:
@@ -525,12 +577,16 @@ def collect_interrupt_decisions(
                 thread_id=thread_id,
                 on_always_approve=on_always_approve,
                 decisions=decisions,
+                intents=intents,
             )
             if outcome == "abort":
                 return None
             if outcome == "break":
                 break
-    return {"decisions": decisions}
+    payload: dict = {"decisions": decisions}
+    if intents:
+        payload[_ALWAYS_APPROVE_KEY] = intents
+    return payload
 
 
 def consume_stream_events(
@@ -1129,6 +1185,48 @@ def _stream_with_resilience(state: _TurnState):
             state.attempt += 1
 
 
+def _wire_resume(payload: Any) -> Any:
+    """#350: resume 上线前剥掉内部延迟持久化意图键（langchain HITL 只读
+    "decisions" 键；意图留在内存 state.resume，由 _apply_deferred_approvals
+    在 resume 被成功消费后使用，不入 checkpoint）。非 dict / 无意图键原样返回。
+    """
+    if isinstance(payload, dict) and _ALWAYS_APPROVE_KEY in payload:
+        return {k: v for k, v in payload.items() if k != _ALWAYS_APPROVE_KEY}
+    return payload
+
+
+def _apply_deferred_approvals(state: _TurnState) -> None:
+    """#350 两阶段提交（阶段二）：resume 已被 langchain 成功消费，落盘延迟的
+    always-approve 意图（state 升格 + jarvis.json 写回，走真实 commands.always_approve）。
+
+    仅在流正常返回的路径调用（_run_agent_turn_impl 主循环）；任何异常路径不调用
+    = fail-safe：规则不持久化，用户下轮重新审批。落盘后从 state.resume 清掉意图键
+    （幂等：重复调用不重复写）。单次持久化失败不炸回合（此时工具已执行、resume 已
+    消费）：经 on_status 提示后放弃剩余意图。
+    """
+    payload = state.resume
+    if not isinstance(payload, dict):
+        return
+    intents = payload.pop(_ALWAYS_APPROVE_KEY, None)
+    if not intents or state.permission_state is None:
+        return
+    try:
+        for intent in intents:
+            commands.always_approve(
+                state.permission_state,
+                intent["tool"],
+                args=intent.get("args"),
+                prefix=intent.get("prefix"),
+            )
+    except Exception as exc:
+        cb = state.callbacks.get("on_status")
+        if cb:
+            cb(
+                f"永久放行规则持久化失败（{type(exc).__name__}），"
+                "本次未写入 jarvis.json；下轮同操作仍需审批。"
+            )
+
+
 def _prepare_stream_io(state: _TurnState) -> None:
     """每轮 stream 输入三分支：HITL resume / checkpoint 重放 / 全新轮次
     （新轮次分支先 finalize 上一轮，原语义保留）。"""
@@ -1137,7 +1235,7 @@ def _prepare_stream_io(state: _TurnState) -> None:
     if state.resume:
         from langgraph.types import Command
 
-        state.stream_input = Command(resume=state.resume)
+        state.stream_input = Command(resume=_wire_resume(state.resume))
         state.stream_config = state.base_config
     elif state.replay_pending:
         state.stream_input = None
@@ -1358,6 +1456,7 @@ def _run_agent_turn_impl(
 
     try:
         while not state.is_cancelled():
+            was_resume = bool(state.resume)
             _prepare_stream_io(state)
             try:
                 state.consumed, state.stream = _stream_with_resilience(state)
@@ -1368,6 +1467,11 @@ def _run_agent_turn_impl(
                 continue
             if state.is_cancelled():
                 return _cancelled_outcome(state)
+            if was_resume:
+                # #350 阶段二：携带 resume 的流已被成功消费 → 落盘延迟的
+                # always-approve 意图（state 升格 + jarvis.json 写回）。
+                # 异常/取消/递归路径不落（fail-safe：下轮重新审批）。
+                _apply_deferred_approvals(state)
             _render_unconsumed_fallback(state)
             turn = _process_turn_interrupts(state)
             if turn is not None:

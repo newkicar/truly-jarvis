@@ -572,7 +572,11 @@ def test_dispatch_reject_appends_reject_message():
     assert decisions == [{"type": "reject", "message": REJECT_MESSAGE}]
 
 
-def test_dispatch_always_approve_persists_and_callbacks(monkeypatch):
+def test_dispatch_always_approve_defers_persistence(monkeypatch):
+    """#350 两阶段提交（阶段一）：always_approve 收集期只登记意图，不立即调
+    commands.always_approve（旧「点击即改共享 state」→ resume 重跑 when 谓词漂移
+    → 决策数 ≠ 悬挂数 ValueError）。UI「已永久放行」回调仍即时；意图入 intents
+    列表（载荷非上线键 always_approve_intents，resume 被成功消费后落盘）。"""
     seen = []
     on_ao = []
 
@@ -581,14 +585,21 @@ def test_dispatch_always_approve_persists_and_callbacks(monkeypatch):
 
     monkeypatch.setattr(commands, "always_approve", fake)
     inv = _exec_inv()
+    decisions: list = []
+    intents: list = []
     out = _dispatch_decision(
         {"decision": "always_approve", "prefix": "git"}, inv, 0,
         permission_state={"p": 1}, on_always_approve=on_ao.append,
-        thread_id="t", decisions=[],
+        thread_id="t", decisions=decisions, intents=intents,
     )
     assert out == "ok"
-    assert seen == [("execute", {"command": "git status"}, "git")]
+    # 阶段一不持久化：state 变更与 jarvis.json 写延迟到 resume 被成功消费后
+    assert seen == []
     assert on_ao == ["execute"]
+    assert decisions == [{"type": "approve"}]
+    assert intents == [
+        {"tool": "execute", "args": {"command": "git status"}, "prefix": "git"}
+    ]
 
 
 def test_dispatch_always_approve_appends_approve_decision(monkeypatch):
