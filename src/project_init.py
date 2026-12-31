@@ -38,6 +38,16 @@ JARVIS_JSON_TEMPLATE: dict = {
         # #344: 采样温度（float，可选）——未设置时不传该参数（网关/模型自己的默认）；
         # 想恢复旧行为（写死 0）取消下行注释并设 0："temperature": 0
         # "temperature": 0,
+        # #358: 模型家族档案用户覆盖（同名覆盖内置、新名新增；键 = 档案名，
+        # 条目 {match, prompt_suffix, tool_description_overrides, defaults}；
+        # 三级优先级：用户显式 > 档案 defaults > 全局默认）。示例：
+        # "profiles": {
+        #   "qwen": {"match": "qwen*", "prompt_suffix": "- 家族微调一行",
+        #            "defaults": {"reasoning_effort": "low"}}
+        # }
+        # 已知边界：defaults 的 reasoning_effort / context_limit 会被配置解析
+        # 默认值遮蔽（load_config 恒填 high / 131072），temperature 可达；
+        # 详见 src/model_profiles.py「已知边界」。
     },
     # 知识库（可选）：填路径启用 /vault/；留空 "" 或删除本键 = 无知识库。
     # 兼容旧键 obsidian_vault（knowledge_base 优先）。

@@ -72,7 +72,7 @@ from src.wiki import make_wiki_tools
 
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
-_HARNESS_REGISTERED: dict[str, str] = {}  # 注册键 → 注册时模式（#346：mode 切换须重注册）
+_HARNESS_REGISTERED: dict[str, tuple] = {}  # 注册键 → (模式, 档案 token)（#346 mode / #358 用户档案变化须重注册）
 
 # deepagents HarnessProfile：对抗性推理约束（对标 opencode beast.txt——
 # 逐条打击模型已知弱点，不是语气加强；见 .scratch 教程笔记 0002 课）
@@ -235,14 +235,36 @@ def build_main_prompt(*, config: Config | None = None, now: datetime | None = No
     return "\n\n".join(parts)
 
 
-def _harness_suffix_for_model(model_id: str) -> str:
+def _harness_suffix_for_model(model_id: str, config: object | None = None) -> str:
+    """模型 → harness suffix（#358：家族档案后缀追加；generic/无档案 = 旧版逐字不变）。
+
+    config 传入时解析用户档案（jarvis.json model.profiles 覆盖）；缺省 = 仅内置表
+    （test_context_budget._section_harness 等单参调用点零改动）。
+    """
     mid = (model_id or "").lower()
     if "muse" in mid:
         return JARVIS_HARNESS_SUFFIX + MUSE_HARNESS_EXTRA
+    from src.model_profiles import resolve_model_profile
+
+    prof, _source = resolve_model_profile(model_id, config)
+    if prof.prompt_suffix:
+        return JARVIS_HARNESS_SUFFIX + "\n" + prof.prompt_suffix
     return JARVIS_HARNESS_SUFFIX
 
 
-def _register_jarvis_harness(model_id: str, mode: str = "assistant") -> None:
+def _tool_overrides_for_model(model_id: str, config: object | None = None) -> dict[str, str]:
+    """模型 → 工具描述覆盖（#358：家族档案覆盖合并到通用覆盖之上；generic = 旧版原样）。"""
+    from src.model_profiles import resolve_model_profile
+
+    prof, _source = resolve_model_profile(model_id, config)
+    if not prof.tool_description_overrides:
+        return dict(TOOL_DESCRIPTION_OVERRIDES)
+    merged = dict(TOOL_DESCRIPTION_OVERRIDES)
+    merged.update(prof.tool_description_overrides)
+    return merged
+
+
+def _register_jarvis_harness(model_id: str, mode: str = "assistant", config: object | None = None) -> None:
     """为当前模型注册 HarnessProfile（deepagents 标准扩展点，非场景 middleware）。
 
     deepagents 对预构建模型实例按 `provider:model` 键查表（如 openai:mimo-v2.5），
@@ -257,6 +279,10 @@ def _register_jarvis_harness(model_id: str, mode: str = "assistant") -> None:
     execute/task/write_todos 全部重写回助手值；GP enabled=False 残留对助手
     无影响——wrap_subagents_with_hitl 恒供给具名 general-purpose，deepagents
     自动添加条件不成立）。
+
+    #358: config 传入时解析用户档案（model.profiles 覆盖内置家族），suffix/工具
+    描述覆盖随用户配置变化；_HARNESS_REGISTERED 值改为 (mode, profile_token)，
+    token 变化（用户档案增删改）即重注册——同 mode 同 token 跳过（幂等不变）。
     """
     if mode == "coding":
         profile = HarnessProfile(
@@ -266,14 +292,17 @@ def _register_jarvis_harness(model_id: str, mode: str = "assistant") -> None:
         )
     else:
         profile = HarnessProfile(
-            system_prompt_suffix=_harness_suffix_for_model(model_id),
-            tool_description_overrides=dict(TOOL_DESCRIPTION_OVERRIDES),
+            system_prompt_suffix=_harness_suffix_for_model(model_id, config),
+            tool_description_overrides=_tool_overrides_for_model(model_id, config),
         )
+    from src.model_profiles import profile_token
+
+    token = profile_token(model_id, mode, config)
     for key in (model_id, f"openai:{model_id}"):
-        if _HARNESS_REGISTERED.get(key) == mode:
+        if _HARNESS_REGISTERED.get(key) == (mode, token):
             continue
         register_harness_profile(key, profile)
-        _HARNESS_REGISTERED[key] = mode
+        _HARNESS_REGISTERED[key] = (mode, token)
 
 
 def _register_coding_harness(model_id: str) -> None:
@@ -288,7 +317,26 @@ def harness_profile_loaded(model_id: str) -> bool:
 def _make_model(config: Config, model_id: str | None = None) -> BaseChatModel:
     # dotdir: context_limit > 0 时挂 profile.max_input_tokens，deepagents 压缩中间件
     # 按 0.85/0.10 比例推导压缩时机，不再依赖超模型上限的固定默认值。
-    _ctx = int(getattr(config, "context_limit", 0) or 0)
+    # #358: 三级参数优先级（用户显式 config > 家族档案 defaults > 全局默认）；
+    # 模型名缺省 = config.model_id（与下方构造参数同源，档案按同一模型解析）。
+    from src.model_profiles import resolve_model_profile, resolve_param_defaults
+
+    _eff_model_id = model_id or config.model_id
+    _prof, _source = resolve_model_profile(_eff_model_id, config)
+    _raw_ctx = int(getattr(config, "context_limit", 0) or 0)
+    _params = resolve_param_defaults(
+        explicit={
+            "temperature": getattr(config, "temperature", None),
+            "reasoning_effort": getattr(config, "reasoning_effort", None),
+            "context_limit": _raw_ctx,
+        },
+        profile=_prof,
+        config=config,
+    )
+    # profile.max_input_tokens 挂载语义（保持旧版）：config 显式 context_limit=0 =
+    # 「不启用压缩」，profile/全局默认不得覆盖该显式禁用；>0 时取三级解析结果
+    # （用户显式 > 档案 defaults > 全局默认，#358）。
+    _ctx = 0 if _raw_ctx == 0 else int(_params.get("context_limit") or 0)
     # #343: JarvisChatOpenAI = ChatOpenAI + reasoning 捕获/回传（捕获恒开；
     # 回传由 model.reasoning_passthrough 开关控制，缺省 True）。
     # #344: temperature 不再写死 0——配置未设（None）时不传该参数（网关/模型自己的
@@ -297,9 +345,9 @@ def _make_model(config: Config, model_id: str | None = None) -> BaseChatModel:
     return JarvisChatOpenAI(
         base_url=config.base_url,
         api_key=SecretStr(config.api_key),
-        model=model_id or config.model_id,
-        temperature=getattr(config, "temperature", None),
-        reasoning_effort=getattr(config, "reasoning_effort", "high"),
+        model=_eff_model_id,
+        temperature=_params.get("temperature"),
+        reasoning_effort=_params.get("reasoning_effort", "high"),
         # HTTP 层瞬断自愈（流中断后的业务级重试在 src/resilience.py 决策表）。
         max_retries=3,
         timeout=120,
@@ -666,15 +714,16 @@ def _register_harness(config, profile_spec):
 
     #346: coding 模式走 _register_coding_harness（编码 suffix/覆盖/GP 禁用）；
     助手模式路径逐字不变（monkeypatch seam `_fake(name)` 单参调用兼容）。
+    #358: config 透传给注册层解析用户档案（model.profiles 覆盖内置家族）。
     """
     if str(getattr(config, "mode", "assistant") or "assistant") == "coding":
         _register_coding_harness(config.model_id)
         if profile_spec is not None and profile_spec.model_id != config.model_id:
             _register_coding_harness(profile_spec.model_id)
         return
-    _register_jarvis_harness(config.model_id)
+    _register_jarvis_harness(config.model_id, config=config)
     if profile_spec is not None and profile_spec.model_id != config.model_id:
-        _register_jarvis_harness(profile_spec.model_id)
+        _register_jarvis_harness(profile_spec.model_id, config=config)
 
 
 def _build_subagent_specs(config, guards, deny_middleware, mode: str = "assistant"):

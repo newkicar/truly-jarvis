@@ -431,6 +431,8 @@ def main(argv=None) -> int:  # noqa: C901
             mcp_tool_count=len(mcp_tools),
             thread_id=thread_id,
             jobs=jobs,
+            model_id=config.model_id,
+            config=config,
         )
         if not use_tui:
             for line in startup_lines:

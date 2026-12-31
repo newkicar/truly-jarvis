@@ -115,6 +115,15 @@ jarvis -n
 | `/reload-schedules` | 热重载 `schedules/*.json` |
 | `/sched-pending [list|approve|reject|cancel <task_id>]` | 处置待审批定时运行（无参列 pending；approve=断点恢复，reject/cancel=显式终结） |
 | `/profiles [id] [--validate]` | 列出三层全部身份 / 严格校验单个身份 |
+| `/doctor` | 诊断模型/配置/会话 checkpoint 是否健康（含当前模型档案行） |
+
+**模型家族档案**（#358）：内置 qwen / mimo / kimi / deepseek / gpt / muse / generic
+（generic 兜底 = 行为与旧版一致）。切换模型（`/model`）自动重匹配；启动日志与
+`/doctor` 显示当前档案。用户可在 `jarvis.json` 的 `model.profiles` 覆盖同名内置或
+新增档案（条目 `{match, prompt_suffix, tool_description_overrides, defaults}`）；
+参数优先级：用户显式 > 档案 defaults > 全局默认。已知边界：档案 `defaults` 的
+reasoning_effort / context_limit 两项会被配置解析默认值遮蔽（temperature 可达），
+详见 `src/model_profiles.py`「已知边界」。
 
 ---
 
