@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-r"""装配面模块 → 受影响测试检索（错误台账：#357 首次 / #364 第二次，「装配面变更→消费测试检索遗漏」族）。
+r"""装配面模块 → 受影响测试检索（错误台账：#357 首次 / #364 第二次与第三次，「装配面变更→消费测试检索遗漏」族）。
 
 装配面模块（主代理装配 / 流式内核 / 命令内核 / GUI presenter / 重建上下文）的
 消费测试面广，改动时本地定向门禁往往未覆盖、CI 全量才兜底拦下。本脚本内置
-manifest：给定改动文件，输出必须运行的消费测试文件清单。
+manifest（src 装配面模块 + scripts/ 检查工具）：给定改动文件，
+输出必须运行的消费测试文件清单。
 
 用法：
     python scripts/check_surface.py src/agent.py [更多文件...]   # 列出消费测试
@@ -12,6 +13,10 @@ manifest：给定改动文件，输出必须运行的消费测试文件清单。
 
 grep 兜底（manifest 可能漂移时检索新消费者，发现后回填 SURFACE_MANIFEST）：
     grep -rln "_build_main_tools\|RebuildContext\|create_deep_agent\|GuiPresenter\|switch_mode" tests/
+
+scripts/ 检查工具钉测检索（#364 第三轮教训：检查工具自身也在检索面内，
+发现后回填 SURFACE_MANIFEST）：
+    grep -rln "planned_checks\|lint_gate\|check_surface\|check_pr" tests/
 
 check.py --fast 已挂 surface-reminder（无参模式 = 仅提醒不阻断）；
 RULES.md 登记见 `agent-assembly-surface-search`。
@@ -76,6 +81,11 @@ SURFACE_MANIFEST: dict[str, tuple[str, ...]] = {
         "tests/test_model_switch.py",
         "tests/test_coding_mode.py",
     ),
+    # 检查工具自身（scripts/）→ 钉测（#364 第三轮教训：刚建的检查工具成了检索盲区
+    # ——check.py 插 surface-reminder 步骤时漏了 test_check_script.py 契约断言）。
+    # scripts/check_surface.py / scripts/check_pr.py 暂无钉测，docstring grep 兜底检索后回填。
+    "scripts/check.py": ("tests/test_check_script.py",),
+    "scripts/lint_gate.py": ("tests/test_lint_gate.py", "tests/test_check_script.py"),
 }
 
 
