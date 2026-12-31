@@ -221,6 +221,10 @@ POLICY: dict[str, SlashPolicy] = {
         tui=TUI_IMMEDIATE, gui=GUI_LOCK_WAIT, side=None,
         note="默认路由；另有 GUI 后置处理（status/kick/badge，前端）与 side 专属拒绝指引（#120）",
     ),
+    "/worktree": SlashPolicy(
+        tui=TUI_IMMEDIATE, gui=GUI_LOCK_WAIT, side=None,
+        note="#377 worktree 隔离层：create/list/remove 纯本地 git+清单操作，默认路由（TUI 通用 immediate 路径零接线；GUI 走既有 lock_wait 分发）；side 禁用（side 只读语义不建工作区）",
+    ),
     "/side": SlashPolicy(
         tui=TUI_IMMEDIATE, gui=GUI_LOCK_WAIT, side=None,
         note="默认路由；/side close 参数级例外留前端（#120）；side 槽拒绝指引区分「已有侧边会话」（#120）",

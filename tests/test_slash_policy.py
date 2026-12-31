@@ -25,9 +25,9 @@ def test_every_completion_command_has_explicit_policy_row():
     assert not extra, f"POLICY 出现补全表外命令（须显式决策）: {extra}"
 
 
-def test_policy_table_covers_exactly_42_rows():
-    """行数契约：41 条补全命令 + /approve-for-me = 42 行（防漏行/重复决策；#361 +/redo，#362 +/permissions）。"""
-    assert len(slash_policy.POLICY) == 42
+def test_policy_table_covers_exactly_43_rows():
+    """行数契约：42 条补全命令 + /approve-for-me = 43 行（防漏行/重复决策；#361 +/redo，#362 +/permissions，#377 +/worktree）。"""
+    assert len(slash_policy.POLICY) == 43
 
 
 def test_deliberate_fork_rows_encoded():

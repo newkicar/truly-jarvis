@@ -975,8 +975,8 @@ def _apply_profile_tool_filter(tools: list, profile_spec) -> list:
     ]
 
 
-def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant"):
-    """构造主代理工具清单（快搜 + MCP + /goal；ticket 02 allow/deny 过滤）。
+def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant", worktree_occupancy=None):
+    """构造主代理工具清单（快搜 + MCP + /goal + worktree；ticket 02 allow/deny 过滤）。
 
     #346: coding 模式裁剪——quick_search 与 goal×4 不注入（编码任务干扰项），
     MCP 保留（用户自配可能与编码相关）；文件工具/execute/write_todos/task 由
@@ -984,6 +984,8 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
     （_build_middleware_stack coding 分支）。
     #356: question 工具两模式都注入（仅主代理——build_agent 已把其从子代理
     default_tools 滤出，GP 不继承）。
+    #377: worktree×3（create/list/remove）两模式都注入（并行开发隔离层；issue
+    # 硬要求「主代理不受影响」由绑定语义保证，非工具面差异），同过 allow/deny。
     """
     main_tools: list = []
     if mode != "coding":
@@ -1001,6 +1003,17 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
     from src.question_tool import build_question_tool
 
     main_tools.append(build_question_tool())
+    # #377: worktree 生命周期工具 ×3 — assistant/coding both modes（并行开发
+    # 隔离层；force 移除 HITL 确认走 doom 同款 interrupt payload）。
+    from src.worktrees import build_worktree_tools
+
+    main_tools.extend(
+        build_worktree_tools(
+            permission_state,
+            config.project_root,
+            occupancy=worktree_occupancy,
+        )
+    )
     # ticket 02: profile tool allow/deny filter（#355: 与 file_tools 共享 _apply_profile_tool_filter）。
     main_tools = _apply_profile_tool_filter(main_tools, profile_spec)
     return main_tools
@@ -1315,7 +1328,16 @@ def build_agent(
     # test_coding_mode.py / test_agent_profile_runtime.py / test_question_tool.py /
     # test_file_tools.py（RULES.md: agent-tool-surface-frozen）；历史教训：
     # #346 slash_policy / #348 middleware 注册表 / #355 工具清单三次同犯。
-    main_tools = _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode)
+    # #377: worktree 占用表 + 生命周期 manager（工具面/注册表面/task 工具共享
+    # 同一占用表——冲突可行动错误的唯一真源；manager 供 task 工具解析 issue 号/路径）
+    from src.worktrees import WorktreeManager, default_occupancy
+
+    _wt_occupancy = default_occupancy()
+    _wt_manager = WorktreeManager(config.project_root, occupancy=_wt_occupancy)
+    main_tools = _build_main_tools(
+        config, mcp_tools, permission_state, profile_spec, mode,
+        worktree_occupancy=_wt_occupancy,
+    )
     # #355: edit_file/grep 同名替换（容错匹配 + 正则），仅注入主代理 tools=——
     # file_tools 不进 default_tools（subagent_default_tools），子代理维持上游
     # FilesystemMiddleware 工具面，零泄漏。治理面：与 main_tools 同过 profile
@@ -1376,6 +1398,7 @@ def build_agent(
             checkpointer=checkpointer,
             jump_in_registry=jump_in_registry,
             permission_state=permission_state,
+            worktree_occupancy=_wt_occupancy,
         )
     else:
         background_registry.update_bindings(
@@ -1384,12 +1407,14 @@ def build_agent(
             jump_in_registry=jump_in_registry,
             max_background=bg_max,
             permission_state=permission_state,
+            worktree_occupancy=_wt_occupancy,
         )
     _orig_task_cell: dict = {}
     task_tool = build_task_tool(
         registry=background_registry,
         permission_state=permission_state,
         orig_tool_factory=lambda: _orig_task_cell.get("tool"),
+        worktree_manager=_wt_manager,
     )
 
     # #364: task 同经 profile allow/deny 治理——与 main_tools/file_tools 同一治理面

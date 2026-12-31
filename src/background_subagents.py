@@ -155,6 +155,9 @@ class BackgroundTask:
     result_text: str = ""
     error: str = ""
     resume_of: str | None = None  # 追问续接的原任务 id（None = 新任务）
+    worktree: str | None = None  # #377: 绑定的 worktree 绝对路径（None = 无绑定）
+    worktree_project_root: str | None = None  # #377: 绑定解析时的项目根（指令文件例外基准）
+    owner: str | None = None  # #377: 占用者文案（task 工具层登记占用表用）
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     approval_payload: dict | None = None  # 最近一次挂起的 HITL payload（前端卡片用）
@@ -217,6 +220,7 @@ class BackgroundTaskRegistry:
         permission_state: dict | None = None,
         on_event: Callable[[BackgroundTask, str], None] | None = None,
         on_approval: Callable[[BackgroundTask, dict], None] | None = None,
+        worktree_occupancy: Any = None,
     ) -> None:
         self._lock = threading.RLock()
         self._tasks: dict[str, BackgroundTask] = {}
@@ -228,6 +232,8 @@ class BackgroundTaskRegistry:
         self._permission_state = permission_state if isinstance(permission_state, dict) else {}
         self._on_event = on_event
         self._on_approval = on_approval
+        # #377: worktree 占用表（与工具构建器共享同一实例；None = 不登记占用）
+        self._worktree_occupancy = worktree_occupancy
 
     # -- 查询 ---------------------------------------------------------------
 
@@ -259,6 +265,7 @@ class BackgroundTaskRegistry:
         jump_in_registry: Any = None,
         max_background: int | None = None,
         permission_state: dict | None = None,
+        worktree_occupancy: Any = None,
     ) -> None:
         """重建路径按引用透传旧 registry 时刷新绑定（在途任务不受影响：
         运行中线程持有提交时的 wrapper 局部引用，新任务用新绑定）。"""
@@ -273,6 +280,9 @@ class BackgroundTaskRegistry:
                 self.max_background = max(0, int(max_background))
             if permission_state is not None:
                 self._permission_state = permission_state
+            # #377: worktree 占用表刷新（agent 重建传新实例时；None = 保持现状）
+            if worktree_occupancy is not None:
+                self._worktree_occupancy = worktree_occupancy
 
     def set_callbacks(self, on_event=_UNSET, on_approval=_UNSET) -> None:
         """前端注册回调（未传的参数保持现状；传 None = 显式清空）。"""
@@ -291,8 +301,18 @@ class BackgroundTaskRegistry:
         subagent_name: str,
         description: str,
         resume_id: str | None = None,
+        worktree: str | None = None,
+        worktree_project_root: str | None = None,
+        worktree_owner: str | None = None,
     ) -> BackgroundTask:
-        """提交后台任务；超限/参数不可行抛 :class:`BackgroundLimitError`。"""
+        """提交后台任务；超限/参数不可行抛 :class:`BackgroundLimitError`。
+
+        #377: ``worktree``（绝对路径，调用方经 WorktreeManager.lookup 解析）随任务
+        持有（_run_task 在子代理 invoke 期间 set 绑定，_finalize 释放占用）；
+        占用登记在本层锁内完成（thread.start 之前——竞态安全；冲突抛
+        WorktreeConflict → 调用方转可行动文本）；
+        resume 追问未显式传 worktree 时继承原任务的绑定。
+        """
         if _bg_depth.get() >= 1:
             raise BackgroundLimitError("不允许嵌套后台子代理（深度上限 1）。")
         with self._lock:
@@ -320,6 +340,10 @@ class BackgroundTaskRegistry:
                     )
                 resume_of = prev.task_id
                 sub_tid = prev.sub_tid  # 追问续接同一子线程（携带完整历史）
+                # #377: 追问未显式传 worktree → 继承原任务的绑定（隔离语义跨追问连续）
+                if worktree is None and prev.worktree:
+                    worktree = prev.worktree
+                    worktree_project_root = prev.worktree_project_root
             else:
                 sub_tid = f"{main_tid}:sub:{subagent_name}:bg:{task_id}"
             active = sum(
@@ -331,6 +355,12 @@ class BackgroundTaskRegistry:
                     f"当前在途 {active} 个）。请等待在途任务完成或取消后再试；"
                     "也可在 jarvis.json 调大 subagent.max_background。"
                 )
+            # #377: 占用登记（锁内、thread.start 之前——竞态安全：任务线程放行前
+            # 占用已登记，_finalize 必能释放；冲突抛 WorktreeConflict → 调用方转文本）
+            if worktree and self._worktree_occupancy is not None:
+                self._worktree_occupancy.bind(
+                    worktree, worktree_owner or f"{subagent_name}(bg:{task_id})"
+                )
             task = BackgroundTask(
                 task_id=task_id,
                 main_tid=main_tid,
@@ -338,6 +368,9 @@ class BackgroundTaskRegistry:
                 description=description,
                 sub_tid=sub_tid,
                 resume_of=resume_of,
+                worktree=worktree,
+                worktree_project_root=worktree_project_root,
+                owner=worktree_owner,
             )
             self._tasks[task_id] = task
         self._fire_event(task, "submitted")
@@ -426,6 +459,18 @@ class BackgroundTaskRegistry:
         """后台守护线程主体：invoke 子代理图 → HITL 挂起循环 → 结果注入。"""
         wrapper = self._wrappers.get(task.subagent_name)
         token = _bg_depth.set(1)
+        # #377: worktree 绑定（新线程空 context——显式 set；_finalize 前必复位）
+        wt_token = None
+        if task.worktree:
+            from src.worktrees import WorktreeBinding, set_binding
+
+            wt_token = set_binding(
+                WorktreeBinding(
+                    worktree=task.worktree,
+                    project_root=task.worktree_project_root or "",
+                    owner=task.owner or f"{task.subagent_name}(bg:{task.task_id})",
+                )
+            )
         try:
             if wrapper is None:  # 防御：submit 已校验，双保险
                 raise RuntimeError(f"子代理 {task.subagent_name} 不可用")
@@ -441,6 +486,10 @@ class BackgroundTaskRegistry:
                     task.error = f"{type(exc).__name__}: {exc}"
                     task.finished_at = time.time()
         finally:
+            if wt_token is not None:
+                from src.worktrees import reset_binding
+
+                reset_binding(wt_token)
             _bg_depth.reset(token)
             self._finalize(task)
 
@@ -537,6 +586,13 @@ class BackgroundTaskRegistry:
         """任务终结：注入主会话（jump_in）+ 前端事件（锁外；取消不注入、不重复发事件）。"""
         with self._lock:
             status = task.status
+        # #377: 占用释放（取消/失败/完成一律释放；注入之前——释放失败不阻注入；
+        # 按 task.owner 精确释放——登记方为 task 工具层 _submit_and_ack）
+        if task.worktree and self._worktree_occupancy is not None:
+            try:
+                self._worktree_occupancy.release(task.worktree)
+            except Exception:  # noqa: BLE001
+                logger.warning("worktree occupancy release failed (%s)", task.worktree, exc_info=True)
         if status == STATUS_CANCELLED:
             return  # 取消路径已发 cancelled 事件；结果不注入（会话已结束/删除）
         if self._jump_in is not None:
@@ -593,6 +649,16 @@ class TaskToolSchema364(BaseModel):
             "its full history. Runs in the background like a normal background task."
         ),
     )
+    worktree: Optional[str] = Field(
+        default=None,
+        description=(
+            "Worktree binding (Issue #377): issue number (e.g. '377') or absolute "
+            "worktree path of a tool-managed worktree (see worktree_list). The "
+            "subagent's file tools and execute default root are scoped inside the "
+            "worktree; one worktree = one subagent task at a time. Follow-up "
+            "(resume_id) inherits the original binding."
+        ),
+    )
 
 
 def _resolve_orig_tool(orig_tool: Any, orig_tool_factory: Callable[[], Any] | None) -> Any:
@@ -620,6 +686,67 @@ def _resolve_main_tid(runtime: Any, pstate: dict) -> str:
     return tid
 
 
+def _resolve_worktree_binding(worktree: str | None, manager: Any) -> tuple[Any, str | None, Any]:
+    """#377: 解析 worktree 参数 → (binding | None, 错误文案 | None, 所用 manager | None)。
+
+    manager 注入形态：WorktreeManager 鸭子类型（测试传桩）；生产路径传 None 时
+    按项目根现造 WorktreeManager（占用表 = 进程级默认单例，与后台运行器共享）。
+    返回 manager 供调用方在同步任务 finally 释放占用（绑定生命周期随任务闭合）。
+    异常一律转可行动错误文本（不炸图）。
+    """
+    if not worktree or not str(worktree).strip():
+        return None, None, None
+    if manager is None:
+        try:
+            from src.project_paths import get_project_root
+            from src.worktrees import WorktreeManager
+
+            manager = WorktreeManager(get_project_root())
+        except Exception as exc:  # noqa: BLE001
+            return None, f"worktree 绑定失败：{type(exc).__name__}: {exc}", None
+    try:
+        record = manager.lookup(str(worktree).strip())
+        owner = f"task(issue-{record.issue})"  # 冲突/审计文案用（同步路径短任务）
+        binding = manager.resolve_binding(str(worktree).strip(), owner)
+        return binding, None, manager
+    except Exception as exc:  # noqa: BLE001 — WorktreeError/WorktreeConflict 转文本
+        return None, str(exc), manager
+
+
+def _release_sync_binding(manager: Any, binding: Any) -> None:
+    """同步任务结束释放占用（不抛——清理失败不掩盖任务结果；后台路径由 _finalize 释放）。"""
+    if binding is None or manager is None:
+        return
+    try:
+        manager.occupancy.release(binding.worktree)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _resolve_bg_worktree(worktree: str | None, manager: Any) -> tuple[str | None, str | None, str | None]:
+    """#377: 后台路径 worktree 参数 → (worktree 路径, 项目根, 错误文案 | None)。
+
+    与 :func:`_resolve_worktree_binding` 的区别：后台路径**不**在此登记占用
+    （占用登记在 registry.submit 锁内、thread.start 之前完成——竞态安全），
+    只做 lookup 解析路径。异常一律转可行动错误文本（不炸图）。
+    """
+    if not worktree or not str(worktree).strip():
+        return None, None, None
+    if manager is None:
+        try:
+            from src.project_paths import get_project_root
+            from src.worktrees import WorktreeManager
+
+            manager = WorktreeManager(get_project_root())
+        except Exception as exc:  # noqa: BLE001
+            return None, None, f"worktree 绑定失败：{type(exc).__name__}: {exc}"
+    try:
+        record = manager.lookup(str(worktree).strip())
+        return str(record.path), str(manager.project_root), None
+    except Exception as exc:  # noqa: BLE001 — WorktreeError/WorktreeConflict 转文本
+        return None, None, str(exc)
+
+
 def _submit_and_ack(
     registry: BackgroundTaskRegistry,
     pstate: dict,
@@ -627,6 +754,8 @@ def _submit_and_ack(
     subagent_type: str,
     resume_id: Optional[str],
     runtime: Any,
+    worktree: Optional[str] = None,
+    wt_manager: Any = None,
 ) -> str:
     """提交后台任务并返回 ack/错误文本（工具层异常一律转文本，不炸图）。"""
     main_tid = _resolve_main_tid(runtime, pstate)
@@ -635,53 +764,137 @@ def _submit_and_ack(
             "后台任务提交失败：无法确定当前会话 thread（缺少 turn 上下文）。"
             "请在正常对话回合内调用，或改用 background=false 同步执行。"
         )
+    # #377: worktree 参数 → 绑定（issue 号或路径；占用登记在 registry.submit
+    # 锁内完成——竞态安全；后台任务持有绑定，_run_task 消费；追问未显式传 →
+    # 继承原任务绑定）。异常一律转可行动文本（不炸图）。
+    wt_path, wt_root, wt_err = _resolve_bg_worktree(worktree, wt_manager)
+    if wt_err is not None:
+        return wt_err
+    # #377: 占用登记在 registry.submit 内部完成（锁内、thread.start 之前——
+    # 竞态安全：任务线程放行前占用已登记；_finalize 必能释放）。
     try:
         t = registry.submit(
             main_tid=main_tid,
             subagent_name=subagent_type,
             description=description,
             resume_id=resume_id,
+            worktree=wt_path,
+            worktree_project_root=wt_root,
+            worktree_owner=f"{subagent_type}(pending)",
         )
     except BackgroundLimitError as exc:
-        return str(exc)  # 可行动错误文本（超限/参数不可行）
+        return str(exc)  # 可行动错误文本（超限/参数不可行/占用冲突）
     except Exception as exc:  # noqa: BLE001 — 提交失败转错误文本，不炸图
         return f"后台任务提交失败：{type(exc).__name__}: {exc}"
+    # owner 文案定稿（task_id 已知；占用表按路径键——改写 owner 值即可；
+    # 任务已终结则不重写——_finalize 已释放，重写即泄漏）
+    if wt_path and t is not None:
+        from src.background_subagents import ACTIVE_STATUSES
+
+        t.owner = f"{subagent_type}(bg:{t.task_id})"
+        reg = getattr(registry, "_worktree_occupancy", None)
+        if reg is not None and t.status in ACTIVE_STATUSES:
+            try:
+                reg.release(wt_path)
+                reg.bind(wt_path, t.owner)
+            except Exception:  # noqa: BLE001 — 改写失败不阻任务（占位文案仍在，功能无损）
+                pass
+    bound = f"，已绑定 worktree {wt_path}" if wt_path else ""
     return (
-        f"后台任务已启动：id={t.task_id}，子代理={t.subagent_name}。"
+        f"后台任务已启动：id={t.task_id}，子代理={t.subagent_name}{bound}。"
         f"任务在后台运行，完成后结果自动注入下一轮对话；"
         f"可用该 id 追问（resume_id={t.task_id}）。"
     )
 
 
-def _make_task_funcs(registry: BackgroundTaskRegistry, pstate: dict, orig_tool: Any, orig_tool_factory: Callable[[], Any] | None):
-    """构建 task 工具的（同步, 异步）实现对（runtime 参数注解决定 ToolRuntime 注入）。"""
+def _run_sync_task(orig: Any, description: str, subagent_type: str, runtime: Any, binding: Any) -> Any:
+    """同步委托上游 task 工具：有绑定 → binding_scope 包裹；无绑定 → 原样委托。
+
+    从 _make_task_funcs.task 拆出（降 C901；行为逐字不变）。
+    """
+    if binding is None:
+        return orig.func(description, subagent_type, runtime)
+    from src.worktrees import binding_scope
+
+    with binding_scope(binding):
+        return orig.func(description, subagent_type, runtime)
+
+
+async def _run_async_task(orig: Any, description: str, subagent_type: str, runtime: Any, binding: Any) -> Any:
+    """异步委托上游 task 工具：有绑定 → binding_scope 包裹；无绑定 → 原样委托。
+
+    从 _make_task_funcs.atask 拆出（降 C901；行为逐字不变）。
+    """
+    if binding is None:
+        if getattr(orig, "coroutine", None) is None:
+            return orig.func(description, subagent_type, runtime)
+        return await orig.coroutine(description, subagent_type, runtime)
+    from src.worktrees import binding_scope
+
+    with binding_scope(binding):
+        if getattr(orig, "coroutine", None) is None:
+            return orig.func(description, subagent_type, runtime)
+        return await orig.coroutine(description, subagent_type, runtime)
+
+
+def _make_task_funcs(
+    registry: BackgroundTaskRegistry,
+    pstate: dict,
+    orig_tool: Any,
+    orig_tool_factory: Callable[[], Any] | None,
+    worktree_manager: Any = None,
+):
+    """构建 task 工具的（同步, 异步）实现对（runtime 参数注解决定 ToolRuntime 注入）。
+
+    #377: ``worktree_manager`` 注入形态（测试桩）；None = 生产路径按项目根现造。
+    同步路径（background=false 且无 resume_id）绑定作用域 = 委托上游工具执行期
+    （binding_scope with 块；中间件在子代理图内读绑定执行隔离）。
+    """
 
     def task(
         description: str,
         subagent_type: str,
         background: bool = False,
         resume_id: Optional[str] = None,
+        worktree: Optional[str] = None,
         runtime: ToolRuntime = None,
     ) -> Any:
         if not background and not resume_id:
             # 旧行为逐字不变：委托上游 task 工具（ambient config 合并语义原样保留）
             orig = _resolve_orig_tool(orig_tool, orig_tool_factory)
-            return orig.func(description, subagent_type, runtime)
-        return _submit_and_ack(registry, pstate, description, subagent_type, resume_id, runtime)
+            binding, err, mgr = _resolve_worktree_binding(worktree, worktree_manager)
+            if err is not None:
+                return err
+            try:
+                return _run_sync_task(orig, description, subagent_type, runtime, binding)
+            finally:
+                _release_sync_binding(mgr, binding)  # #377: 同步任务结束释放占用
+        return _submit_and_ack(
+            registry, pstate, description, subagent_type, resume_id, runtime,
+            worktree=worktree, wt_manager=worktree_manager,
+        )
 
     async def atask(
         description: str,
         subagent_type: str,
         background: bool = False,
         resume_id: Optional[str] = None,
+        worktree: Optional[str] = None,
         runtime: ToolRuntime = None,
     ) -> Any:
         if not background and not resume_id:
             orig = _resolve_orig_tool(orig_tool, orig_tool_factory)
-            if getattr(orig, "coroutine", None) is None:
-                return orig.func(description, subagent_type, runtime)
-            return await orig.coroutine(description, subagent_type, runtime)
-        return _submit_and_ack(registry, pstate, description, subagent_type, resume_id, runtime)
+            binding, err, mgr = _resolve_worktree_binding(worktree, worktree_manager)
+            if err is not None:
+                return err
+            try:
+                return await _run_async_task(orig, description, subagent_type, runtime, binding)
+            finally:
+                _release_sync_binding(mgr, binding)  # #377: 同步任务结束释放占用
+        return _submit_and_ack(
+            registry, pstate, description, subagent_type, resume_id, runtime,
+            worktree=worktree, wt_manager=worktree_manager,
+        )
 
     return task, atask
 
@@ -693,6 +906,7 @@ def build_task_tool(
     description: str | None = None,
     orig_tool: Any = None,
     orig_tool_factory: Callable[[], Any] | None = None,
+    worktree_manager: Any = None,
 ) -> Any:
     """构建 #364 扩展 task 工具（同名替换上游 task 工具，tools= 后注册者胜）。
 
@@ -702,11 +916,15 @@ def build_task_tool(
       委托其 ``func``/``coroutine``（旧行为零漂移；调用时解析 = 恒为
       private_state_keys setter 重建后的 final 版）。
     - 工具层异常一律转可行动错误文本返回（不炸图）。
+    - #377: ``worktree`` 参数（issue 号/路径）→ 同步路径 binding_scope 包裹委托、
+      后台路径 submit 持有绑定；``worktree_manager`` 注入形态供测试，None = 生产。
     """
     if orig_tool is None and orig_tool_factory is None:
         raise ValueError("build_task_tool 需要 orig_tool 或 orig_tool_factory 之一（#364）")
     pstate = permission_state if isinstance(permission_state, dict) else {}
-    task, atask = _make_task_funcs(registry, pstate, orig_tool, orig_tool_factory)
+    task, atask = _make_task_funcs(
+        registry, pstate, orig_tool, orig_tool_factory, worktree_manager=worktree_manager
+    )
 
     tool_description = description
     if tool_description is None:

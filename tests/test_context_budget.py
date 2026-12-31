@@ -102,7 +102,7 @@ def test_missing_dirs_failsoft(workdir, monkeypatch):
 
 
 def test_tool_schema_counts_local_tools(workdir, monkeypatch):
-    """工具 schema 段计到本地可构造工具（文件工具+execute+write_todos+quick_search+goal×4）。"""
+    """工具 schema 段计到本地可构造工具（文件工具+execute+write_todos+quick_search+goal×4+worktree×3）。"""
     monkeypatch.setenv("JARVIS_HOME", str(workdir / "jh"))
     cfg = _cfg(workdir)
     cfg.memory_dir.mkdir(parents=True)
@@ -112,8 +112,8 @@ def test_tool_schema_counts_local_tools(workdir, monkeypatch):
     sections = measure_context_budget(cfg)
     tools = next(s for s in sections if s.label == "工具 schema")
     assert tools.chars > 0
-    # 8 文件工具/execute + write_todos + quick_search + goal×4 = 14
-    assert "14 工具" in tools.note, tools.note
+    # 8 文件工具/execute + write_todos + quick_search + goal×4 + worktree×3 = 17
+    assert "17 工具" in tools.note, tools.note
     assert "task/MCP 未计" in tools.note
 
 

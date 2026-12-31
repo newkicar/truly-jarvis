@@ -172,6 +172,7 @@ def test_build_agent_injects_mcp_tools(tmp_path, monkeypatch):
     tool_names = [t.name for t in captured.get("tools", [])]
     # #355: file_tools（edit_file/grep 同名替换）追加在 main_tools（含 #356 question）之后，仅主代理注入
     # #364: 代理 task 工具（background/resume_id 扩展，同名替换上游注入版）殿后追加
+    # #377: worktree×3（create/list/remove）在 question 之后、file_tools 之前（main_tools 内）
     assert tool_names == [
         "quick_search",
         "git_status",
@@ -180,6 +181,9 @@ def test_build_agent_injects_mcp_tools(tmp_path, monkeypatch):
         "get_goal",
         "update_goal",
         "question",
+        "worktree_create",
+        "worktree_list",
+        "worktree_remove",
         "edit_file",
         "grep",
         "task",
@@ -206,6 +210,7 @@ def test_build_agent_no_mcp_tools_still_has_quick_search(tmp_path, monkeypatch):
     tool_names = [t.name for t in captured.get("tools", [])]
     # #355: file_tools（edit_file/grep 同名替换）追加在 main_tools（含 #356 question）之后，仅主代理注入
     # #364: 代理 task 工具（background/resume_id 扩展，同名替换上游注入版）殿后追加
+    # #377: worktree×3（create/list/remove）在 question 之后、file_tools 之前（main_tools 内）
     assert tool_names == [
         "quick_search",
         "create_goal",
@@ -213,6 +218,9 @@ def test_build_agent_no_mcp_tools_still_has_quick_search(tmp_path, monkeypatch):
         "get_goal",
         "update_goal",
         "question",
+        "worktree_create",
+        "worktree_list",
+        "worktree_remove",
         "edit_file",
         "grep",
         "task",
