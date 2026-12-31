@@ -334,6 +334,7 @@ def test_switch_mode_rebuild_replaces_config_shares_refs(monkeypatch):
             mcp_tools=None,
             jump_in_registry=None,
             profile_spec=None,
+            background_registry=None,  # #364: RebuildContext 新字段（fake 与生产 dataclass 对齐）
         )
         agent = SimpleNamespace(_jarvis_model="MODEL", _jarvis_rebuild_ctx=ctx)
         text, new = mode_switch.switch_mode(agent, "coding", rebuild_ctx=ctx)
@@ -346,6 +347,7 @@ def test_switch_mode_rebuild_replaces_config_shares_refs(monkeypatch):
         assert captured["store"] == "STORE"
         assert captured["permission_state"] is state  # 共享引用（审批状态不丢）
         assert captured["model"] == "MODEL"  # 模型实例复用（/model live 档位随带）
+        assert captured["background_registry"] is None  # #364: 注册表按引用透传
         assert (
             mode_switch.current_mode(
                 SimpleNamespace(_jarvis_rebuild_ctx=SimpleNamespace(config=captured["cfg"]))
@@ -377,6 +379,7 @@ def test_dispatch_mode_command_swaps_agent_box(monkeypatch):
             mcp_tools=None,
             jump_in_registry=None,
             profile_spec=None,
+            background_registry=None,  # #364: RebuildContext 新字段（fake 与生产 dataclass 对齐）
         )
         agent = SimpleNamespace(_jarvis_model=None, _jarvis_rebuild_ctx=ctx)
         box = [agent]
@@ -408,6 +411,7 @@ def test_dispatch_mode_command_no_agent_box(monkeypatch):
             mcp_tools=None,
             jump_in_registry=None,
             profile_spec=None,
+            background_registry=None,  # #364: RebuildContext 新字段（fake 与生产 dataclass 对齐）
         )
         agent = SimpleNamespace(_jarvis_model=None, _jarvis_rebuild_ctx=ctx)
         text, new_tid, replay = commands.dispatch_command(agent, "t1", "/mode coding", None)

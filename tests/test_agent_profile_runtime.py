@@ -258,7 +258,8 @@ class TestDefaultPathGate:
         captured = _spy_build(monkeypatch)
         agent = build_agent(cfg, model=ToolCapableFake(reply="ok"))
         # #355: file_tools（edit_file/grep）追加在 main_tools（含 question）之后；默认无 restrictive profile 不被过滤
-        assert _names(captured["tools"]) == ["quick_search", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep"]
+        # #364: task 工具尾随追加（同机制；同经治理面，默认不过滤）
+        assert _names(captured["tools"]) == ["quick_search", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep", "task"]
         assert captured["system_prompt"] == build_main_prompt(config=cfg)
         assert agent is not None
 
@@ -268,7 +269,8 @@ class TestDefaultPathGate:
         captured = _spy_build(monkeypatch)
         build_agent(cfg, model=ToolCapableFake(reply="ok"), mcp_tools=[_mcp_tool("git_status")])
         # #355: file_tools（edit_file/grep）追加在 main_tools（含 question）之后；默认无 restrictive profile 不被过滤
-        assert _names(captured["tools"]) == ["quick_search", "git_status", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep"]
+        # #364: task 工具尾随追加（同机制；同经治理面，默认不过滤）
+        assert _names(captured["tools"]) == ["quick_search", "git_status", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep", "task"]
 
     def test_default_memory_files(self, monkeypatch):
         home, ws = _new_home(), _new_workspace()
@@ -364,7 +366,8 @@ class TestBuildAgentWithSpec:
             profile_spec=spec,
         )
         # #355: edit_file/grep 不在 deny 清单 → 保留（治理面只移除被 deny 项）
-        assert _names(captured["tools"]) == ["other_tool", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep"]
+        # #364: task 同不在 deny 清单 → 保留（同一治理面）
+        assert _names(captured["tools"]) == ["other_tool", "create_goal", "complete_goal", "get_goal", "update_goal", "question", "edit_file", "grep", "task"]
 
     def test_tool_allow_restricts(self, monkeypatch):
         home, ws = _new_home(), _new_workspace()
@@ -379,6 +382,7 @@ class TestBuildAgentWithSpec:
         )
         # #355: allow 清单仅 git_status——file_tools（edit_file/grep）经同一治理面被过滤，
         # 不再绕过漏进清单（本断言即 #355 治理面回归守卫）。
+        # #364: task 在 restrictive allow 清单下同被过滤（同一治理面）。
         assert _names(captured["tools"]) == ["git_status"]
 
     def test_tool_deny_removes_file_tools(self, monkeypatch):

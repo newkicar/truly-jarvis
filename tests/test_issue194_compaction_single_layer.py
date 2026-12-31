@@ -34,7 +34,7 @@ from src.context_compaction import (
     KeepFirstCompactionMiddleware,
     build_compaction_middleware,
 )
-from tests.conftest import make_fake_config
+from tests.conftest import make_fake_config, stub_subagent_capture
 
 # 钉住上游 merge 机制（#194 修复语义直接依赖它：同名 → 原地替换）。
 # 上游若重构该私有函数，此 import 失败 = 机制契约已变，须人工重审。
@@ -81,7 +81,7 @@ def workdir():
 
 
 def _patched_build_agent(monkeypatch, config):
-    """跑真实 build_agent 装配，仅把 create_deep_agent 换成捕获桩。"""
+    """跑真实 build_agent 装配，仅把 create_deep_agent 换成捕获桩（#364: 同时经 stub_subagent_capture 捕获缝）。"""
     captured = {}
 
     def _stub(**kwargs):
@@ -89,6 +89,7 @@ def _patched_build_agent(monkeypatch, config):
         return SimpleNamespace()
 
     monkeypatch.setattr("src.agent.create_deep_agent", _stub)
+    stub_subagent_capture(monkeypatch)
     build_agent(config)
     return captured["middleware"]
 
