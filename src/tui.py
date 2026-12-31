@@ -356,7 +356,7 @@ class JarvisTextArea(PasteTextArea):
 class PermissionModal(ModalScreen):
     """HITL 审批覆盖层（对标 opencode permission dialog）。
 
-    四按钮：放行(a) / 永久放行(s) / 拒绝(d) / 编辑参数(e)。
+    四按钮：放行(a) / 始终允许(s) / 拒绝(d) / 编辑参数(e)。
     dismiss 结果: dict{"decision": "approve"|"reject"|"always_approve"|"edit",
     "message": str?, "edited": {name, args}?}；"cancel" 表示放弃本轮。
     """
@@ -564,6 +564,12 @@ class PermissionModal(ModalScreen):
             if not pattern:
                 return  # 取消：留在审批 Modal
             pat = pattern.strip()
+            if pat == "*":
+                # #362 打磨（裁定 1）：「全」= 整工具旧逃生门——决策形状镜像
+                # CLI（_cli_read_pattern "全"→"*"）与 GUI（_confirm_pattern）：
+                # {"decision": "always_approve", "prefix": "*"}（整工具 allow）。
+                self.dismiss({"decision": "always_approve", "prefix": "*"})
+                return
             if not validate_pattern_edit(tool, pat, str(original or "")):
                 self.app.notify("模式必须覆盖本次调用（只能改窄，不能改宽）；已留在审批弹窗")
                 return
@@ -1036,9 +1042,10 @@ class QuestionModal(ModalScreen):
 class PatternModal(ModalScreen):
     """#362 始终允许的模式确认：预填系统生成的建议模式，可编辑（只能改窄）。
 
-    确认后 dismiss(模式字符串)；取消/Esc dismiss(None) → 调用方留在审批 Modal。
-    取代旧 PrefixModal 的「前缀」编辑面（旧类保留兼容既有调用/测试，
-    PermissionModal 不再使用）。布局遵循 Modal 规约（工单 01）。
+    确认后 dismiss(模式字符串)；输入「全」dismiss("*") 哨兵（#362 打磨裁定 1，
+    整工具旧逃生门，调用方映射 prefix="*" 决策）；取消/Esc dismiss(None) →
+    调用方留在审批 Modal。取代旧 PrefixModal 的「前缀」编辑面（旧类保留兼容
+    既有调用/测试，PermissionModal 不再使用）。布局遵循 Modal 规约（工单 01）。
     """
 
     BINDINGS = [Binding("escape", "cancel", "取消")]
@@ -1087,7 +1094,8 @@ class PatternModal(ModalScreen):
         with VerticalScroll(id="pattern_box", can_focus=False):
             yield Label("始终允许（模式学习）", id="pattern_title")
             yield Label(
-                f"将写回 jarvis.json: \"{self.suggested}\": allow（可改窄，不可改宽）",
+                f"将写回 jarvis.json: \"{self.suggested}\": allow"
+                "（可改窄，不可改宽；输入「全」= 整工具）",
                 id="pattern_hint",
                 markup=False,
             )
@@ -1101,6 +1109,11 @@ class PatternModal(ModalScreen):
             self.dismiss(None)
             return
         val = self.query_one("#pattern_input", Input).value.strip()
+        if val == "全":
+            # #362 打磨（裁定 1）：「全」= 整工具旧逃生门（镜像 CLI/GUI 语义，
+            # dismiss "*" 哨兵；调用方 PermissionModal 映射 prefix="*" 决策形状）
+            self.dismiss("*")
+            return
         self.dismiss(val or None)
 
     def action_cancel(self) -> None:
