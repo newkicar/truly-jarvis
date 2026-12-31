@@ -529,3 +529,150 @@ def workdir():
     os.makedirs(base, exist_ok=False)
     yield Path(base)
     shutil.rmtree(base, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 工具输出修剪替代截参数（commit 3；AC：超长工具结果只留头尾+落盘路径，
+# 工具调用参数完整保留进摘要输入）
+# ---------------------------------------------------------------------------
+
+
+def _long_tool_message(characters: int = 9000):
+    """构造超长工具结果消息组（head 唯一标记 + 中段唯一标记 + tail 唯一标记）。
+
+    以 HumanMessage 开头：LC _trim_messages_for_summary 用 trim_messages
+    (start_on="human", strategy="last")，摘要区间首条非 human 会被剥掉；
+    真实压缩区间从会话首条（human）开始，测试构造对齐真实形态。
+    """
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    head = "HEADMARK-" + "A" * (characters // 3)
+    middle = "MIDMARK-" + "b" * (characters // 3)
+    tail = "C" * (characters // 3) + "-TAILMARK"
+    tool_call = {"name": "read_file", "args": {"file_path": "src/very_long_log.txt"}, "id": "tcL"}
+    return [
+        HumanMessage(content="看下这个大文件"),
+        AIMessage(content="读大文件", tool_calls=[tool_call]),
+        ToolMessage(content=head + middle + tail, tool_call_id="tcL", name="read_file"),
+    ]
+
+
+def test_tool_result_trim_head_tail_and_dump(workdir):
+    from langchain_core.messages import HumanMessage
+
+    from src.context_compaction import _TRIM_MARKER
+
+    model = _ScriptedModel([VALID_SUMMARY])
+    mw = KeepFirstCompactionMiddleware(
+        model, backend=_FakeBackend(), dump_dir=str(workdir / "dumps")
+    )
+    msgs = _long_tool_message() + [HumanMessage(content="看完了")]
+    original_content = msgs[2].content
+    mw._create_summary(msgs)
+    prompt = model.calls[0]
+    # 头尾保留、中段被修剪标记替代
+    assert "HEADMARK-" in prompt and "-TAILMARK" in prompt
+    assert "MIDMARK-" not in prompt
+    assert _TRIM_MARKER in prompt
+    # 落盘路径进 prompt（模型可 read_file 按需读全文）
+    assert "完整内容已落盘" in prompt
+    dumps = list((workdir / "dumps").glob("*.log"))
+    assert len(dumps) == 1
+    assert str(dumps[0]) in prompt
+    # 落盘文件 = 全文
+    assert dumps[0].read_text(encoding="utf-8") == original_content
+    # 工具调用参数完整保留（file_path 原样进摘要输入——摘要能写出「改动/读过的文件」）
+    assert "src/very_long_log.txt" in prompt
+
+
+def test_tool_result_trim_preserves_original_message(workdir):
+    """修剪只影响摘要输入副本：原消息（state/归档用）内容不动。"""
+    from langchain_core.messages import HumanMessage
+
+    model = _ScriptedModel([VALID_SUMMARY])
+    mw = KeepFirstCompactionMiddleware(
+        model, backend=_FakeBackend(), dump_dir=str(workdir / "dumps")
+    )
+    msgs = _long_tool_message() + [HumanMessage(content="看完了")]
+    mw._create_summary(msgs)
+    assert msgs[2].content.startswith("HEADMARK-")
+    assert "MIDMARK-" in msgs[2].content  # 原文未动
+
+
+def test_tool_result_trim_no_dump_dir_degraded(workdir):
+    """dump_dir=None：修剪仍生效，标记行降级为「未配置落盘目录」。"""
+    from langchain_core.messages import HumanMessage
+
+    model = _ScriptedModel([VALID_SUMMARY])
+    mw = KeepFirstCompactionMiddleware(model, backend=_FakeBackend())  # 无 dump_dir
+    msgs = _long_tool_message() + [HumanMessage(content="看完了")]
+    mw._create_summary(msgs)
+    prompt = model.calls[0]
+    assert "HEADMARK-" in prompt and "MIDMARK-" not in prompt
+    assert "未配置落盘目录，仅头尾可用" in prompt
+    assert not (workdir / "dumps").exists()  # 没配目录就不落盘
+
+
+def test_tool_result_trim_dump_failure_degraded(workdir):
+    """落盘失败（目录不可写）：修剪仍生效，标记行降级为「落盘失败」。"""
+    from langchain_core.messages import HumanMessage
+
+    blocker = workdir / "blocker"
+    blocker.write_text("i am a file", encoding="utf-8")
+    model = _ScriptedModel([VALID_SUMMARY])
+    mw = KeepFirstCompactionMiddleware(
+        model, backend=_FakeBackend(), dump_dir=str(blocker / "sub")  # 父级是文件 → mkdir OSError
+    )
+    msgs = _long_tool_message() + [HumanMessage(content="看完了")]
+    mw._create_summary(msgs)
+    prompt = model.calls[0]
+    assert "HEADMARK-" in prompt and "MIDMARK-" not in prompt
+    assert "落盘失败（目录不可写），仅头尾可用" in prompt
+
+
+def test_short_tool_result_not_trimmed():
+    """未超阈值（8000 字符）的工具结果原样进摘要输入。"""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    model = _ScriptedModel([VALID_SUMMARY])
+    mw = KeepFirstCompactionMiddleware(model, backend=_FakeBackend(), dump_dir="ignored")
+    short = "S" * 100
+    msgs = [
+        HumanMessage(content="搜一下"),
+        AIMessage(
+            content="x",
+            tool_calls=[{"name": "grep", "args": {"pattern": "foo"}, "id": "tcs"}],
+        ),
+        ToolMessage(content=short, tool_call_id="tcs", name="grep"),
+        HumanMessage(content="ok"),
+    ]
+    mw._create_summary(msgs)
+    prompt = model.calls[0]
+    assert short in prompt
+    assert "工具输出过长" not in prompt
+
+
+def test_factory_disables_truncate_args():
+    """AC：工厂两个分支都禁用上游截参数（truncate_args_settings=None → trigger None）。"""
+    mw_default = build_compaction_middleware(_ScriptedModel(), _FakeBackend())
+    assert mw_default._truncate_args_trigger is None
+    mw_auto = build_compaction_middleware(
+        _ScriptedModel(), _FakeBackend(), auto_compaction=50000, dump_dir="d"
+    )
+    assert mw_auto._truncate_args_trigger is None
+    assert mw_auto.dump_dir == "d"
+
+
+def test_agent_wiring_passes_dump_dir(workdir):
+    """agent._build_compaction_middleware 把 tool_output_dir(project_root) 传进工厂。"""
+    import dataclasses
+
+    from src.agent import _build_compaction_middleware
+
+    cfg = dataclasses.replace(
+        make_fake_config(workdir), auto_compaction=50000, keep_first_messages=0
+    )
+    mw = _build_compaction_middleware(_ScriptedModel(), _FakeBackend(), cfg)
+    assert mw is not None
+    expected = str(Path(cfg.project_root) / ".jarvis" / "tool-output")
+    assert mw.dump_dir == expected

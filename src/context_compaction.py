@@ -50,8 +50,11 @@ from langchain_core.messages import (
     AIMessage,
     AnyMessage,
     HumanMessage,
+    ToolMessage,
     get_buffer_string,
 )
+
+from src.tool_output import dump_tool_output
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +64,17 @@ _TOO_LONG_PLACEHOLDER = "Previous conversation was too long to summarize."
 
 # #360: compaction.keep_recent 缺省值（最近逐字保留的消息条数）
 _DEFAULT_KEEP_RECENT = 6
+
+# #360: 摘要输入的工具输出修剪阈值（字符）——被摘要区间的超长工具结果只留
+# 头尾 + 落盘路径（复用 #348 落盘），替代上游截断工具调用参数（参数完整
+# 保留，工厂 truncate_args_settings=None）。风格对齐 resilience.ToolResultGuard。
+_TRIM_TOOL_RESULT_LIMIT = 8000
+_TRIM_HEAD_CHARS = 3000
+_TRIM_TAIL_CHARS = 3000
+_TRIM_MARKER = "\n\n…（工具输出过长，中间已省略）…\n\n"
+_TRIM_NOTE_DUMPED = "\n\n完整内容已落盘：{path}——用 read_file 按需读（offset/limit 分页）"
+_TRIM_NOTE_FAILED = "\n\n落盘失败（目录不可写），仅头尾可用"
+_TRIM_NOTE_NO_DIR = "\n\n未配置落盘目录，仅头尾可用"
 
 # ---------------------------------------------------------------------------
 # #360 七节结构化摘要模板。章节标题保留英文（与 OpenCode compaction.ts 一致，
@@ -190,6 +204,7 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
         *,
         backend: Any,
         keep_first: int = 0,
+        dump_dir: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(model, backend=backend, **kwargs)
@@ -198,6 +213,8 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
         except (TypeError, ValueError):
             keep_first = 0
         self.keep_first = max(0, keep_first)
+        # #360: 超长工具输出落盘目录（None = 修剪但不落盘，标记行不含路径）
+        self.dump_dir = dump_dir
 
     @property
     def name(self) -> str:
@@ -251,18 +268,47 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
         return head, kept_middle, old_summary
 
     def _summarize_middle(self, middle: list[AnyMessage], old_summary: str | None) -> str:
-        """中间段 → 摘要文本：trim（token 预算）→ 模板 prompt → nudge 校验。"""
-        trimmed = self._lc_helper._trim_messages_for_summary(middle)
+        """中间段 → 摘要文本：工具输出修剪 → trim（token 预算）→ 模板 prompt → nudge 校验。"""
+        prepared = self._prepare_middle(middle)
+        trimmed = self._lc_helper._trim_messages_for_summary(prepared)
         if not trimmed:
             return _TOO_LONG_PLACEHOLDER
         return self._summary_with_nudge(self._build_prompt(trimmed, old_summary))
 
     async def _asummarize_middle(self, middle: list[AnyMessage], old_summary: str | None) -> str:
         """中间段 → 摘要文本（async 路径，与 sync 同逻辑、ainvoke 调用）。"""
-        trimmed = self._lc_helper._trim_messages_for_summary(middle)
+        prepared = self._prepare_middle(middle)
+        trimmed = self._lc_helper._trim_messages_for_summary(prepared)
         if not trimmed:
             return _TOO_LONG_PLACEHOLDER
         return await self._asummary_with_nudge(self._build_prompt(trimmed, old_summary))
+
+    def _prepare_middle(self, middle: list[AnyMessage]) -> list[AnyMessage]:
+        """摘要输入预处理：超长工具结果修剪（#360 第三件）。
+
+        只影响摘要 LLM 输入——model_copy 出副本改写，原消息（含 state 与
+        外置 conversation_history 归档；归档发生在 _create_summary 之前、
+        用全文）不受影响。工具调用参数不动（工厂已禁用截参数，文件路径/
+        命令完整进摘要输入，摘要才能准确写出「改动过的文件」）。
+        """
+        return [self._trim_one_tool_result(msg) for msg in middle]
+
+    def _trim_one_tool_result(self, msg: AnyMessage) -> AnyMessage:
+        """单条消息：str 内容超阈值的 ToolMessage → 头尾保留 + 落盘路径标记。"""
+        content = getattr(msg, "content", None)
+        if not isinstance(msg, ToolMessage) or not isinstance(content, str):
+            return msg
+        if len(content) <= _TRIM_TOOL_RESULT_LIMIT:
+            return msg
+        head = content[:_TRIM_HEAD_CHARS]
+        tail = content[-_TRIM_TAIL_CHARS:]
+        if self.dump_dir is None:
+            note = _TRIM_NOTE_NO_DIR
+        else:
+            dumped = dump_tool_output(self.dump_dir, msg.name or "tool", content)
+            note = _TRIM_NOTE_DUMPED.format(path=dumped) if dumped else _TRIM_NOTE_FAILED
+        trimmed = head + _TRIM_MARKER + tail + note
+        return msg.model_copy(update={"content": trimmed})
 
     def _build_prompt(self, messages: list[AnyMessage], old_summary: str | None) -> str:
         """按是否 update 模式选模板；消息 XML 序列化与上游同法（format="xml"）。"""
@@ -343,6 +389,7 @@ def build_compaction_middleware(
     keep_recent: int = 6,
     trim_tokens_to_summarize: int | None = None,
     token_counter: Any | None = None,
+    dump_dir: str | None = None,
 ) -> KeepFirstCompactionMiddleware:
     """构造 keep-first 压缩中间件（create_summarization_middleware 的钉头版）。
 
@@ -358,6 +405,9 @@ def build_compaction_middleware(
     成对不拆由上游 _find_safe_cutoff_point 保证（切点落在 ToolMessage 时回退到
     父 AIMessage）。注意：profile 分支不再用 fraction 0.10 的 token 比例保留窗
     ——保留窗形态统一为消息条数（issue #360 规格）。
+    #360：truncate_args_settings 一律 None——摘要输入不再截断工具调用参数
+    （文件路径/命令完整保留，摘要才能准确写出「改动过的文件」）；超长工具
+    *输出* 改走 _trim_one_tool_results 头尾修剪 + dump_dir 落盘（替代关系）。
     """
     from langchain_core.messages.utils import count_tokens_approximately
 
@@ -373,6 +423,8 @@ def build_compaction_middleware(
             trigger=("tokens", int(auto_compaction)),
             keep=("messages", keep_recent),
             keep_first=keep_first,
+            truncate_args_settings=None,
+            dump_dir=dump_dir,
             token_counter=token_counter,
         )
         if trim_tokens_to_summarize is not None:
@@ -384,8 +436,9 @@ def build_compaction_middleware(
         backend=backend,
         trigger=defaults["trigger"],
         keep=("messages", keep_recent),
-        truncate_args_settings=defaults["truncate_args_settings"],
+        truncate_args_settings=None,
         keep_first=keep_first,
+        dump_dir=dump_dir,
         trim_tokens_to_summarize=trim_tokens_to_summarize,
         token_counter=token_counter,
     )

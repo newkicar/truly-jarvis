@@ -912,13 +912,17 @@ def _build_compaction_middleware(model, backend, config):
     if _keep_first > 0 or _auto_compaction > 0:
         try:
             from src.context_compaction import build_compaction_middleware
+            from src.tool_output import tool_output_dir
 
+            # #360: 超长工具输出修剪的落盘目录（复用 #348 .jarvis/tool-output/；
+            # 落盘失败/目录缺失时标记行降级，不阻塞压缩）
             return build_compaction_middleware(
                 model,
                 backend,
                 keep_first=_keep_first,
                 auto_compaction=_auto_compaction,
                 keep_recent=_keep_recent,
+                dump_dir=str(tool_output_dir(config.project_root)),
             )
         except Exception as exc:  # noqa: BLE001 环境不可用时跳过压缩，不影响启动
             logging.warning("上下文压缩中间件不可用，跳过: %s", exc)
