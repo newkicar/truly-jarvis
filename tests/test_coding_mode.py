@@ -41,12 +41,14 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 # ---- AC1 快照锁常量（#346 开工基线 4a4a49a；助手模式提示词/纪律/描述逐字冻结。
 # 有意修改助手模式时须同步更新本组哈希并在 PR 说明——锁测试的职责所在）----
 # #348：execute 描述增 workdir/timeout/落盘三句 + harness 路径约定句同步（两哈希）；
-# 第三件再增 read_file/edit_file/grep/glob 四键（OVERRIDES 哈希二次更新）
+# 第三件再增 read_file/edit_file/grep/glob 四键（OVERRIDES 哈希二次更新）；
+# #355：edit_file/grep 描述改写为容差匹配 + 正则语义（OVERRIDES 哈希三次更新；
+# prompt/suffix 未动，两哈希不变）
 # #356：主代理工具清单增 question（助手/编码两模式注入，issue 要求）——
 # 仅 _ASSISTANT_MAIN_TOOLS 快照更新；提示词/纪律/描述三哈希不受影响。
 _ASSISTANT_PROMPT_SHA = "bb7c12490cf22258a86e8094eef3d45f3c12464eec485fc5d990941946e85421"
 _ASSISTANT_SUFFIX_SHA = "1a38132b332eccfe2722283b2a2ba82701287250183a65392a40185930d5476d"
-_ASSISTANT_OVERRIDES_SHA = "911ecb24919917f7e54cb7bd0c11deb583464a837ec4660b95fce80efbf2398b"
+_ASSISTANT_OVERRIDES_SHA = "80b78581567825354f71a4f2af344f57e84da83c3fd3aef5ae537469daa040a1"
 _ASSISTANT_MAIN_TOOLS = [
     "complete_goal",
     "create_goal",

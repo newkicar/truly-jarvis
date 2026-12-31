@@ -121,12 +121,16 @@ TOOL_DESCRIPTION_OVERRIDES = {
         "大文件先用 grep 定位行号，再用 read_file 读相关片段——不要整读。"
     ),
     "edit_file": (
-        "对文件做精确字符串替换：oldString 必须在文件中唯一匹配，否则拒绝执行。"
-        "匹配失败或不唯一时，扩大 oldString 上下文（多带几行相邻代码）再重试，不要盲目重试同一参数。"
+        "对文件做字符串替换：old_string 必须唯一匹配——先精确匹配，失败后容差匹配"
+        "（弯/直引号、全角横线与空格、行尾空白、Tab/空格缩进等价）。"
+        "0 命中返回最相近候选行（行号+相似度），多命中逐处给行号与上下文，均不自动选择——"
+        "请 read_file 核对原文后扩大上下文重试，或 replace_all=true 全量替换。"
+        "成功时返回改动行号范围与 diff 摘要。"
     ),
     "grep": (
-        "按字面量搜索文件内容（不是正则）——pattern 原样匹配，正则元字符（如 |、.* 等）都是普通字符。"
-        "要匹配多个词就每个词各跑一次 grep；确实需要正则时改用 execute 调 rg。"
+        "按正则搜索文件内容（Python re 语法），结果为 文件路径:行号:匹配行。"
+        "literal=true 时按纯文本匹配；非法正则返回明确错误而非静默无匹配。"
+        "无匹配回显 pattern；结果截断时附总命中数（可用 glob/path/max_count 收窄）。"
     ),
     "glob": (
         "按 glob 模式列出文件路径，可用 path 参数限定搜索目录。"
@@ -886,6 +890,25 @@ def _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox):
     return backend, skills
 
 
+def _apply_profile_tool_filter(tools: list, profile_spec) -> list:
+    """profile tool allow/deny 过滤（ticket 02 语义：空 allow 清单 = 不受限，deny 永远移除）。
+
+    #355: 抽出供 main_tools 与 file_tools（edit_file/grep 同名替换）共享同一治理面——
+    file_tools 若在过滤之后才拼接进 tools=，会绕过 profile（restrictive allow 清单下
+    edit_file/grep 漏进主代理清单）；两清单必须经过同一过滤，治理语义与 question 一致。
+    """
+    if profile_spec is None:
+        return tools
+    _tool_allow = profile_spec.tool_allow
+    _tool_deny = set(profile_spec.tool_deny)
+    return [
+        t
+        for t in tools
+        if (not _tool_allow or getattr(t, "name", "") in _tool_allow)
+        and getattr(t, "name", "") not in _tool_deny
+    ]
+
+
 def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant"):
     """构造主代理工具清单（快搜 + MCP + /goal；ticket 02 allow/deny 过滤）。
 
@@ -912,17 +935,8 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
     from src.question_tool import build_question_tool
 
     main_tools.append(build_question_tool())
-    # ticket 02: profile tool allow/deny filter on the main agent's
-    # extra tools; an empty allow-list means unrestricted, deny always removes.
-    if profile_spec is not None:
-        _tool_allow = profile_spec.tool_allow
-        _tool_deny = set(profile_spec.tool_deny)
-        main_tools = [
-            t
-            for t in main_tools
-            if (not _tool_allow or getattr(t, "name", "") in _tool_allow)
-            and getattr(t, "name", "") not in _tool_deny
-        ]
+    # ticket 02: profile tool allow/deny filter（#355: 与 file_tools 共享 _apply_profile_tool_filter）。
+    main_tools = _apply_profile_tool_filter(main_tools, profile_spec)
     return main_tools
 
 
@@ -1202,7 +1216,18 @@ def build_agent(
         memory_index_text = build_memory_index_text(config, memory_files)
     soft_sandbox, hard_sandbox = _build_sandboxes(config, permission_state)
     backend, skills = _build_backend_and_skills(config, profile_spec, soft_sandbox, hard_sandbox)
+    # 工具面冻结面清单：改此处工具装配必跑 tests/test_agent.py /
+    # test_coding_mode.py / test_agent_profile_runtime.py / test_question_tool.py /
+    # test_file_tools.py（RULES.md: agent-tool-surface-frozen）；历史教训：
+    # #346 slash_policy / #348 middleware 注册表 / #355 工具清单三次同犯。
     main_tools = _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode)
+    # #355: edit_file/grep 同名替换（容错匹配 + 正则），仅注入主代理 tools=——
+    # file_tools 不进 default_tools（subagent_default_tools），子代理维持上游
+    # FilesystemMiddleware 工具面，零泄漏。治理面：与 main_tools 同过 profile
+    # allow/deny 过滤（_apply_profile_tool_filter），杜绝过滤后拼接绕过 profile。
+    from src.file_tools import build_file_tools
+
+    file_tools = _apply_profile_tool_filter(build_file_tools(backend), profile_spec)
     middleware = _build_middleware_stack(
         config,
         model,
@@ -1235,7 +1260,9 @@ def build_agent(
             include_default_gp=mode != "coding",  # #346: coding 子代理面 = explore/general
         ),  # #98 ② 子代理共享 checkpointer 包装（审批可挂起/恢复）
         system_prompt=system_prompt,
-        tools=main_tools,
+        # #355: 同名替换上游 edit_file/grep（ToolNode 按名 dict 后注册者胜，
+        # 模型清单与分发同时生效；名字不变 → 按名守卫链照常）。
+        tools=[*main_tools, *file_tools],
         middleware=middleware,  # type: ignore[list-item]
         memory=memory_arg,
         interrupt_on=interrupt_on,  # HITL 审批（javis.json permissions）
