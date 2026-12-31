@@ -984,8 +984,8 @@ def _apply_profile_tool_filter(tools: list, profile_spec) -> list:
     ]
 
 
-def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant", worktree_occupancy=None):
-    """构造主代理工具清单（快搜 + MCP + /goal + worktree；ticket 02 allow/deny 过滤）。
+def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant", worktree_occupancy=None, jump_in_registry=None):
+    """构造主代理工具清单（快搜 + MCP + /goal + worktree + 合并队列；ticket 02 allow/deny 过滤）。
 
     #346: coding 模式裁剪——quick_search 与 goal×4 不注入（编码任务干扰项），
     MCP 保留（用户自配可能与编码相关）；文件工具/execute/write_todos/task 由
@@ -995,6 +995,9 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
     default_tools 滤出，GP 不继承）。
     #377: worktree×3（create/list/remove）两模式都注入（并行开发隔离层；issue
     # 硬要求「主代理不受影响」由绑定语义保证，非工具面差异），同过 allow/deny。
+    #379: 合并队列 + PR/CI 状态工具 ×5 两模式都注入（verify-SHA 绑定 / CI 全绿 /
+    # HITL 确认红线全在 runner 内部；auto 档位与合并方法只读 config，工具面不
+    # 暴露参数——档位只能用户显式写 jarvis.json）；ci_wait 通知走 jump_in 通道。
     """
     main_tools: list = []
     if mode != "coding":
@@ -1021,6 +1024,25 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
             permission_state,
             config.project_root,
             occupancy=worktree_occupancy,
+        )
+    )
+    # #379: 合并队列 + PR/CI 状态工具 ×5（pr_status/ci_wait/enqueue/list/run）——
+    # assistant/coding 两模式都注入；auto 档位/合并方法/跳过策略只读 config
+    # （jarvis.json merge_queue 段），工具面不暴露；ci_wait 通知走 jump_in 通道。
+    from src.merge_queue import build_merge_queue_tools
+
+    main_tools.extend(
+        build_merge_queue_tools(
+            permission_state,
+            config.project_root,
+            jump_in=jump_in_registry,
+            auto=bool(getattr(config, "mq_auto", False)),
+            merge_method=str(getattr(config, "mq_merge_method", "squash")),
+            skip_independent=bool(getattr(config, "mq_skip_independent", False)),
+            ci_timeout=float(getattr(config, "mq_ci_timeout", 3600.0)),
+            verify_main_cmd=str(getattr(config, "mq_verify_main_cmd", "python scripts/check.py --fast")),
+            poll_interval=float(getattr(config, "mq_poll_interval", 30.0)),
+            poll_max_interval=float(getattr(config, "mq_poll_max_interval", 120.0)),
         )
     )
     # ticket 02: profile tool allow/deny filter（#355: 与 file_tools 共享 _apply_profile_tool_filter）。
@@ -1362,6 +1384,7 @@ def build_agent(
     main_tools = _build_main_tools(
         config, mcp_tools, permission_state, profile_spec, mode,
         worktree_occupancy=_wt_occupancy,
+        jump_in_registry=jump_in_registry,
     )
     # #355: edit_file/grep 同名替换（容错匹配 + 正则），仅注入主代理 tools=——
     # file_tools 不进 default_tools（subagent_default_tools），子代理维持上游

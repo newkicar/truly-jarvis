@@ -342,6 +342,16 @@ class Config:
     goals_max_turns: int = 200
     # #24: /goal token 预算；jarvis.json goals.token_budget，缺省 None=不限（0=不限档）
     goals_token_budget: int | None = None
+    # #379: 合并队列（jarvis.json merge_queue 段）。红线：mq_auto 缺省 False =
+    # 每次实际合并前弹卡人工确认；auto=True 仅限 verify PASS + CI 全绿 + 无冲突，
+    # 且档位只能用户显式写 jarvis.json 开启（工具面不暴露 auto 参数，模型开不了）。
+    mq_auto: bool = False
+    mq_merge_method: str = "squash"  # squash | rebase | merge（缺省 squash+删分支）
+    mq_skip_independent: bool = False  # 失败跳过独立 PR 继续；缺省 False = 暂停全部
+    mq_verify_main_cmd: str = "python scripts/check.py --fast"  # 合并后验证 main（"" = 跳过）
+    mq_poll_interval: float = 30.0  # ci_wait 轮询起步间隔（秒）
+    mq_poll_max_interval: float = 120.0  # ci_wait 轮询退避封顶（秒）
+    mq_ci_timeout: float = 3600.0  # ci_wait / 队列 CI 等待默认超时（秒）
     # issue-12: ~/.agents/skills 共享 skill 层开关（默认 True；非布尔值回落 True 并告警）
     share_agent_skills: bool = True
     # #160: GUI MCP 注入开关（jarvis.json 顶层 mcp_enabled，项目级；缺省 True，切项目自动重解析）
@@ -870,6 +880,47 @@ def load_config(  # noqa: C901
         else:
             goals_token_budget = max(0, min(goals_token_budget, 9999999999))
 
+    # #379: merge_queue 段（auto 档位缺省 False = 红线：合并前必弹卡；坏值回落
+    # 默认 + warning；非 dict 段 → 全缺省不崩。档位只能用户显式写这里开启）
+    mq_cfg = data.get("merge_queue", {})
+    if not isinstance(mq_cfg, dict):
+        if mq_cfg is not None:
+            logging.warning("merge_queue 段非对象，忽略: %r", mq_cfg)
+        mq_cfg = {}
+
+    def _mq_bool(key: str, default: bool) -> bool:
+        value = mq_cfg.get(key, default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() not in ("", "false", "0", "no", "off")
+        if value is None:
+            return default
+        return bool(value)
+
+    def _mq_float(key: str, default: float) -> float:
+        try:
+            return float(mq_cfg.get(key, default))
+        except (TypeError, ValueError):
+            logging.warning(
+                "merge_queue.%s 非数字，回落默认 %s: %r", key, default, mq_cfg.get(key)
+            )
+            return default
+
+    mq_auto = _mq_bool("auto", False)
+    mq_skip_independent = _mq_bool("skip_independent", False)
+    mq_merge_method = str(mq_cfg.get("merge_method", "squash"))
+    if mq_merge_method not in ("squash", "rebase", "merge"):
+        logging.warning("merge_queue.merge_method 非法，回落默认 squash: %r", mq_merge_method)
+        mq_merge_method = "squash"
+    mq_verify_main_cmd = mq_cfg.get("verify_main_cmd", "python scripts/check.py --fast")
+    if not isinstance(mq_verify_main_cmd, str):
+        logging.warning("merge_queue.verify_main_cmd 非字符串，回落默认: %r", mq_verify_main_cmd)
+        mq_verify_main_cmd = "python scripts/check.py --fast"
+    mq_poll_interval = _mq_float("poll_interval", 30.0)
+    mq_poll_max_interval = _mq_float("poll_max_interval", 120.0)
+    mq_ci_timeout = _mq_float("ci_timeout", 3600.0)
+
     # #364: subagent.max_background 缺省 2；非整数回落默认 + warning；钳 [0, 50]
     subagent_cfg = data.get("subagent", {})
     if not isinstance(subagent_cfg, dict):
@@ -979,6 +1030,13 @@ def load_config(  # noqa: C901
         compaction_keep_recent=compaction_keep_recent,
         goals_max_turns=goals_max_turns,
         goals_token_budget=goals_token_budget,
+        mq_auto=mq_auto,
+        mq_merge_method=mq_merge_method,
+        mq_skip_independent=mq_skip_independent,
+        mq_verify_main_cmd=mq_verify_main_cmd,
+        mq_poll_interval=mq_poll_interval,
+        mq_poll_max_interval=mq_poll_max_interval,
+        mq_ci_timeout=mq_ci_timeout,
         share_agent_skills=share_agent_skills,
         mcp_enabled=mcp_enabled,
         proxy_review=proxy_review,
