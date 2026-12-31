@@ -7,8 +7,10 @@
 
 | Worktree | 泳道 | Issue | 依赖（前置，均已合入） | 状态 |
 |---|---|---|---|---|
-| `wt-376-roles` | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🔵 验证 **PASS @ 5f0f3e6** + CI 全绿 → **rebase 至含 #377 的 main 解冲突中**（共享文件：src/agent.py、docs/agent-mistakes.md、tests/test_coding_mode.py）→ 复验 → 合并待确认 |
+| `wt-376-roles` | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🔵 rebase 完成（head `6056d98`，真冲突仅台账 1 处、双侧语义已核验）→ 复验中 + CI run 52978760863 → 门禁齐即合（用户指令授权） |
 | ~~`wt-377-isolation`~~ | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🟢 **#377 已合并**（squash `58ed9a0`，Issue CLOSED），main 验证过（check 绿 + test_worktrees 53 过），worktree/分支已清理 → #378 待开工 |
+| `wt-378-approval` | B：审批 | #378 并发审批队列 | #350、#362、#377（均已合入） | 🔵 开发 Agent 运行中（分支 `feat/concurrent-approval-queue` @ main `08b162f`；AC 5 条；强制前置=开源参考 + deepagents HITL 语法核实） |
+| `wt-391-race` | A2：竞态修复 | #391 capture_subagent_middleware 并发竞态 | #364（后台子代理） | 🔵 开发 Agent 运行中（分支 `fix/issue-391` @ main `08b162f`；AC 5 条含红/绿灯实证） |
 | 无（队列管理） | C：合并 | #379 合并队列 + PR/CI 状态工具 | #376 + #377 + #378 + #364 | ⬜（最后做） |
 
 ## 执行顺序
@@ -40,7 +42,15 @@
 |---|---|---|---|---|---|
 | #376 | [#390](https://github.com/newkicar/truly-jarvis/pull/390)（head `5f0f3e6`，rebase 自 fb9bb22） | — | **PASS @ 5f0f3e6**（复验重绑；range-diff 证逐字节等价）；CI 三 job 全绿（test 3.12 pass 20m47s，#391 竞态未触发） | 新套件 23 过；AC 抽查 41/41；全量 4505 过/0 失败 | 待 rebase 至含 #377 的 main（3 共享文件解冲突）+ 复验 + 合并确认；subagent_hitl/config_agents 无 SURFACE_MANIFEST 条目 |
 | #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `e28468e`，修复自 22f2153） | **`58ed9a0`**（squash，2026-12-31） | FAIL @ 22f2153 → 修复 → **PASS+NOTES @ e28468e**（复验 9 项全过；报告 pull/389#issuecomment-8255371549） | test_worktrees 53 过；冻结 44 过；CI 三 job 全绿；合并后 main 复验 check 绿 + 53 过 | NOTES：生产 validate_path 盘符路径跳 `..` 复检为 #10 已知边界（防线在 worktree 层）；未来新增包含性判定须按 `path-compare-normalize` 规则收口 |
-| #378 | — | — | — | — | — |
-| #379 | — | — | — | — | — |
+| #378 | — | — | — | — | 开发中（wt-378-approval） |
+| #379 | — | — | — | — | 排队（等 #376/#377/#378 合并；分支约定 `feature/issue-379`） |
+| #391 | — | — | — | — | 开发中（wt-391-race，分支 `fix/issue-391`） |
 
 > 新发现预存缺陷：**#391** capture_subagent_middleware 并发 patch/restore 竞态（#364 族，needs-triage，含复现脚本）——阻塞 evals CI 的无关 PR，不属本批引入。
+
+## 用户指令（2026-12-31）：关闭当前所有开放 issue
+
+- **范围**：#376/#378/#379 全流程（开发→独立验证→合并→关闭）+ #391 修复后关闭 + #375 map 最后关（4 子任务全合并 + 交付报告后）。#342/#352 旧 map 已核实子任务全 CLOSED 并补关（2026-12-31，评论见 issue）。
+- **合并授权**：门禁齐备（独立验证 PASS/PASS+NOTES + CI 全绿 + MERGEABLE）即合并（squash + 删分支），事后呈报证据；安全/隐私/数据删除/权限/资金类高风险事项仍升级人确认。
+- **分支命名**（新开工任务）：`fix/issue-{编号}` / `feature/issue-{编号}`；既有 `feat/*` 分支按 Issue 正文约定保留不改名。
+- **收尾**：每单合并后清理 worktree + 本地/远端分支；全部完成后输出交付报告（Issue → PR → 状态 → 测试 → 证据 → 遗留）。
