@@ -950,28 +950,41 @@ def build_task_tool(
     )
 
 
+#: #391：类级 monkeypatch 窗口（patch → create_call → restore）是**进程级临界区**。
+#: 无锁时并发 build_agent 交错：A patch → B patch（叠在 A_cap 上）→ A 构造 + finally
+#: 还原 ``__init__=real``（把 B_cap 覆盖掉）→ B 构造走 real init → captured 为空 →
+#: RuntimeError（后构建线程必炸，CI test_evals 间歇红签名）。全局锁把整个窗口串行化：
+#: patch 永不叠加、restore 永不互相覆盖；代价 = 并发 build_agent 的构造串行（构造轻量，
+#: evals/任务的并行在回合层不受影响）。不可重入：create_call 不得递归调用本函数
+#: （当前唯一调用方 build_agent → create_deep_agent 无递归路径）。
+_capture_lock = threading.Lock()
+
+
 def capture_subagent_middleware(create_call: Callable[[], Any]) -> tuple[Any, Any]:
     """在 ``create_call()``（create_deep_agent）窗口内捕获 SubAgentMiddleware 实例。
 
-    线程局部捕获（并发重建安全）+ try/finally 还原；返回 ``(compiled, middleware)``，
+    全局锁（:data:`_capture_lock`）把整个 patch → create_call → restore 窗口包成临界区
+    （issue #391：无锁并发双线程 patch/restore 互相覆盖，后构建线程 captured 必空）；
+    线程局部过滤捕获 + try/finally 还原；返回 ``(compiled, middleware)``，
     捕获失败抛 :class:`RuntimeError`（宁可构建期响亮失败，不静默行为漂移）。
     """
     from deepagents.middleware.subagents import SubAgentMiddleware
 
     captured: list[Any] = []
     me = threading.current_thread()
-    orig_init = SubAgentMiddleware.__init__
+    with _capture_lock:
+        orig_init = SubAgentMiddleware.__init__
 
-    def _capture_init(self, *args: Any, **kwargs: Any) -> None:
-        orig_init(self, *args, **kwargs)
-        if threading.current_thread() is me:
-            captured.append(self)
+        def _capture_init(self, *args: Any, **kwargs: Any) -> None:
+            orig_init(self, *args, **kwargs)
+            if threading.current_thread() is me:
+                captured.append(self)
 
-    SubAgentMiddleware.__init__ = _capture_init  # type: ignore[method-assign]
-    try:
-        compiled = create_call()
-    finally:
-        SubAgentMiddleware.__init__ = orig_init  # type: ignore[method-assign]
+        SubAgentMiddleware.__init__ = _capture_init  # type: ignore[method-assign]
+        try:
+            compiled = create_call()
+        finally:
+            SubAgentMiddleware.__init__ = orig_init  # type: ignore[method-assign]
     if not captured:
         raise RuntimeError(
             "#364 装配失败：未捕获 SubAgentMiddleware 实例"
