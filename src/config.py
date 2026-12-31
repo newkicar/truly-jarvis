@@ -328,6 +328,10 @@ class Config:
     # #346: 工作模式（jarvis.json 顶层 mode：assistant 缺省 / coding 编码模式——
     # 短提示词 + 工具裁剪 + explore/general 子代理）；/mode 运行时切换不写盘
     mode: str = "assistant"
+    # #358: 模型家族档案用户覆盖（jarvis.json model.profiles；同名覆盖内置、
+    # 新名新增；条目 {match, prompt_suffix, tool_description_overrides, defaults}，
+    # 解析与合并见 src/model_profiles.build_registry）；缺省 {} = 纯内置表
+    model_profiles: dict = field(default_factory=dict)
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -568,6 +572,14 @@ def load_config(  # noqa: C901
         reasoning_effort = "high"
     else:
         reasoning_effort = reasoning_effort.strip().lower()
+
+    # #358: model.profiles 用户档案覆盖（同名覆盖内置、新名新增；条目结构
+    # 校验与合并统一在 src/model_profiles.build_registry fail-soft，此处只做
+    # 非对象 fail-soft + 原样透传——非法条目在 registry 构建期告警丢弃）
+    model_profiles_raw = model_cfg.get("profiles", {})
+    if not isinstance(model_profiles_raw, dict):
+        logging.warning("model.profiles 应为对象，回落空配置: %r", model_profiles_raw)
+        model_profiles_raw = {}
 
     # 知识库（可选）：javis.json `knowledge_base` 优先，兼容旧键 `obsidian_vault`；
     # 空字符串 / null / 两键均缺省 → None（本次会话没有 /vault/）。
@@ -826,6 +838,7 @@ def load_config(  # noqa: C901
         temperature=temperature,
         reasoning_effort=reasoning_effort,
         mode=mode_raw,
+        model_profiles=model_profiles_raw,
         dream=dream_cfg,
         auto_compaction=auto_compaction,
         notifications=notifications_cfg,

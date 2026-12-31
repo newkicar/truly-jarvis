@@ -1076,6 +1076,10 @@ def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int |
         f"quick_search {tavily_label}"
     )
     lines.append(f"HarnessProfile: {profile_label} ({config.model_id})")
+    # #358: 当前模型档案（名称 + 来源：内置/用户覆盖）
+    from src.model_profiles import profile_doctor_line
+
+    lines.append(profile_doctor_line(config.model_id, config))
     lines.append(f"步数预算:   {getattr(config, 'execution_max_steps', 200)}（execution.max_steps）")
     lines.append(f"  {hook_summary}")
     lines.append(f"  {skill_lines[0]}")

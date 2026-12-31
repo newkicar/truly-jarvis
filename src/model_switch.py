@@ -109,10 +109,29 @@ def _apply_reasoning(model: Any, reasoning: str | None, notes: list[str]) -> Non
         notes.append(f"模型不支持 reasoning 档位（已忽略 {reasoning}）")
 
 
-def live_switch(agent: Any, name: str, reasoning: str | None = None) -> tuple[bool, list[str]]:
+def _profile_note(model_id: str, config: Any) -> str | None:
+    """#358: /model 切换后档案重匹配说明（无档案/无后缀/解析失败 = None）。"""
+    try:
+        from src.model_profiles import resolve_model_profile
+
+        prof, _source = resolve_model_profile(model_id, config)
+        if prof.prompt_suffix:
+            return f"模型档案 {prof.name} 已生效"
+        return None
+    except Exception:  # noqa: BLE001 - 档案解析失败不阻断切换
+        return None
+
+
+def live_switch(
+    agent: Any,
+    name: str,
+    reasoning: str | None = None,
+    config: Any | None = None,
+) -> tuple[bool, list[str]]:
     """a. live 切换：原地改 agent 挂的 _jarvis_model。
 
-    返回 (成功, notes)；notes 为非致命说明（档位被忽略 / harness 注册跳过等）。
+    返回 (成功, notes)；notes 为非致命说明（档位被忽略 / harness 注册跳过 /
+    档案生效提示等）。config 供 #358 档案解析（缺省 = 无用户覆盖上下文）。
     """
     m = getattr(agent, "_jarvis_model", None)
     if m is None:
@@ -126,11 +145,16 @@ def live_switch(agent: Any, name: str, reasoning: str | None = None) -> tuple[bo
     try:
         # 惰性 import：agent.py 模块级 import 本模块，不能在模块加载时反 import。
         # harness 注册幂等（agent._HARNESS_REGISTERED），为新模型补注册。
+        # #358: 单参调用（冻结 seam `_fake(name)`）——live 路径只重匹配内置家族；
+        # 用户档案（model.profiles）在 build/rebuild 时经 config 生效（见 switch_model）。
         from src.agent import _register_jarvis_harness
 
         _register_jarvis_harness(name)
     except Exception as exc:  # noqa: BLE001
         notes.append(f"新模型 harness 注册跳过（{exc}）")
+    note = _profile_note(name, config)
+    if note:
+        notes.append(note)
     return True, notes
 
 
@@ -147,7 +171,7 @@ def switch_model(
     - live 失败且重建成功 -> (回落文案, 新 agent)
     - live 失败且无 ctx / 重建异常 -> (None 或错误文案, None)
     """
-    ok, notes = live_switch(agent, name, reasoning)
+    ok, notes = live_switch(agent, name, reasoning, config=getattr(rebuild_ctx, "config", None))
     tier_note = f"（reasoning 档位 {reasoning}）" if reasoning else ""
     if ok:
         text = f"模型已 live 切换至 {name}{tier_note}，会话内立即生效、无需重启"
@@ -173,6 +197,8 @@ def switch_model(
             jump_in_registry=rebuild_ctx.jump_in_registry,
             profile_spec=rebuild_ctx.profile_spec,
         )
+        # build_agent 内部已经 _register_harness(config, ...) 注册过新模型（含用户档案）；
+        # 此处单参补注册保持冻结 seam `_fake(name)` 兼容（dedup 幂等，无重复注册）。
         _register_jarvis_harness(name)
         text = f"live 切换不可用，已重建 agent 并切换模型至 {name}{tier_note}，会话内生效"
         if rnotes:
@@ -203,6 +229,33 @@ def _list_candidates(agent: Any, config: Any) -> str:
     return "\n".join(lines)
 
 
+def _resolve_tier(name: str, config: Any, tier_arg: str | None) -> str | None:
+    """档位三级回落：显式参数 > 候选默认档位 > 家族档案默认 > 配置默认（#344/#358）。
+
+    任一级缺失/非法 = None（不挂档位，保持旧行为）；档案解析失败 fail-safe。
+    """
+    if tier_arg is not None:
+        return tier_arg
+    for c in resolve_model_candidates(config):
+        if c.name == name:
+            return c.reasoning
+    # #358: 家族档案默认档位（候选默认之后、配置默认之前）；解析失败不阻断切换。
+    try:
+        from src.model_profiles import resolve_model_profile
+
+        _prof, _source = resolve_model_profile(name, config)
+        _tier = _prof.defaults.get("reasoning_effort")
+        if isinstance(_tier, str) and _tier in _VALID_TIERS:
+            return _tier
+    except Exception:  # noqa: BLE001 - 档案解析失败 fail-safe 落配置默认
+        pass
+    # #344: 配置默认（Config.reasoning_effort）；无属性/值域外 = None（旧行为）。
+    cfg_effort = getattr(config, "reasoning_effort", None)
+    if isinstance(cfg_effort, str) and cfg_effort in _VALID_TIERS:
+        return cfg_effort
+    return None
+
+
 def model_command(
     agent: Any,
     config: Any,
@@ -224,19 +277,7 @@ def model_command(
         return _list_candidates(agent, config), None
     name = parts[1].strip()
     tier_arg = parts[2].strip().lower() if len(parts) == 3 else None
-    reasoning: str | None = tier_arg
-    if reasoning is None:
-        for c in resolve_model_candidates(config):
-            if c.name == name:
-                reasoning = c.reasoning
-                break
-    # #344: 切换一致性——显式档位 > 候选默认档位 > 配置默认（Config.reasoning_effort，
-    # 缺省 high）。getattr 回落 None = 测试 fake / 无该属性的对象，保持旧「不挂档位」
-    # 行为；非法配置值（值域外）不挂档位（config 解析期已 warning，此处 fail-safe）。
-    if reasoning is None:
-        cfg_effort = getattr(config, "reasoning_effort", None)
-        if isinstance(cfg_effort, str) and cfg_effort in _VALID_TIERS:
-            reasoning = cfg_effort
+    reasoning = _resolve_tier(name, config, tier_arg)
     if reasoning is not None and reasoning not in _VALID_TIERS:
         return f"未知档位 {reasoning}（支持 low/medium/high）", None
     text, new_agent = switch_model(agent, name, reasoning=reasoning, rebuild_ctx=rebuild_ctx)
