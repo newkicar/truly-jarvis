@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import shlex
 from pathlib import Path
 
@@ -212,3 +213,35 @@ def validate_pattern_edit(tool: str, pattern: str, original_value: str) -> bool:
         return bool(body) and original_value.lower().startswith(body.lower())
     body = pat[: -len("/**")] if pat.endswith("/**") else pat
     return bool(body) and _norm_case(original_value).startswith(_norm_case(body))
+
+
+def deny_conflict(pattern: str, rules: object) -> bool:
+    """#362 打磨（裁定 3）：待存模式与既有 deny 规则是否相交（fail-safe 检出即拒存）。
+
+    背景：fnmatch「最后匹配胜出」下，先 deny ``git status --short`` 再经
+    ``git status -s`` 学会 ``git status *`` 会把 deny 翻成 allow（deny 中间件与
+    when 谓词同 resolver 同步翻转）——持久化前扫 deny 交集堵死该翻转面。
+
+    ``rules`` 为某工具的规则集（``state["tools"][tool]`` 或 default，str 或 dict）：
+    - str ``"deny"`` → 整工具 deny → 与任何模式相交（fail-safe）；
+    - dict → 对每条值为 ``"deny"`` 的规则 D 做**双向** fnmatch：
+      ``fnmatch(D, pattern)``（新模式吞掉 deny 目标）或
+      ``fnmatch(pattern, D)``（deny 目标被新模式形态覆盖）任一为真 → 相交。
+    两侧皆 glob 时交集空判定不可行，偏 fail-safe：检出即拒存
+    （用户可 /permissions 手动处理或调整 deny 规则）；「全」整工具回落是
+    显式逃生门（等价 /permissions 手动操作），**不走**本扫描（与存量
+    approve_prefix 语义一致）。文件工具模式对称适用。
+    """
+    if not isinstance(pattern, str):
+        return False
+    pat = pattern.strip()
+    if not pat:
+        return False
+    if isinstance(rules, str):
+        return rules == "deny"
+    if isinstance(rules, dict):
+        for d, act in rules.items():
+            if isinstance(act, str) and act == "deny" and isinstance(d, str) and d:
+                if fnmatch.fnmatch(d, pat) or fnmatch.fnmatch(pat, d):
+                    return True
+    return False

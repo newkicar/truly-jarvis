@@ -9,6 +9,7 @@ import uuid
 from contextlib import contextmanager
 
 from src.approval_patterns import (
+    deny_conflict,
     file_pattern_for,
     is_dangerous_command,
     suggest_pattern,
@@ -156,3 +157,46 @@ def test_validate_file_edit():
     assert validate_pattern_edit("write_file", "/a/**", "/a/b/c.txt") is True     # 覆盖（含父目录）
     assert validate_pattern_edit("write_file", "/z/**", "/a/b/c.txt") is False    # 不覆盖 → 拒
     assert validate_pattern_edit("write_file", "", "/a/b/c.txt") is False
+
+
+# --- #362 打磨（裁定 3）：deny_conflict——待存模式与既有 deny 规则相交判定 ---
+# 双向 fnmatch 偏 fail-safe（两侧皆 glob 的完全判定不可行，检出即拒存）。
+
+def test_deny_conflict_direction_denysqlaw_swallowed_by_pattern():
+    """方向 1：fnmatch(D, pattern)——新模式吞掉 deny 目标（复现面核心例）。"""
+    # "git status --short"（deny 目标）被 "git status *" 覆盖 → 冲突
+    assert deny_conflict("git status *", {"git status --short": "deny"}) is True
+    # 文件工具对称：deny 目标在待存模式目录内
+    assert deny_conflict("src/**", {"src/secret.md": "deny"}) is True
+
+
+def test_deny_conflict_direction_pattern_covers_denyslaw_as_glob():
+    """方向 2：fnmatch(pattern, D)——deny 目标被新模式形态覆盖（反向例）。
+
+    D="x?z" 作 glob 命中 name="xyz"；反向 fnmatch("x?z", "xyz") 为 False——
+    仅方向 2 成立仍检出（双向覆盖两个方向）。
+    """
+    assert deny_conflict("xyz", {"x?z": "deny"}) is True
+    assert deny_conflict("a*c", {"abc": "deny"}) is True  # 方向 1 例对照
+
+
+def test_deny_conflict_no_deny_rules():
+    """规则集无 deny 值（ask/allow 键）→ 不冲突（正常保存面）。"""
+    assert deny_conflict("git status *", {"*": "ask", "git log *": "allow"}) is False
+    assert deny_conflict("src/**", {"*": "ask"}) is False
+
+
+def test_deny_conflict_string_rules():
+    """字符串规则：整工具 "deny" → 与任何模式冲突（fail-safe）；其余不冲突。"""
+    assert deny_conflict("git status *", "deny") is True
+    assert deny_conflict("git status *", "allow") is False
+    assert deny_conflict("git status *", "ask") is False
+
+
+def test_deny_conflict_edge_inputs():
+    """边界：空模式 / 非字符串 / None 规则集 / deny 键为空 → 不冲突或安全拒绝。"""
+    assert deny_conflict("", {"x": "deny"}) is False
+    assert deny_conflict(None, {"x": "deny"}) is False  # type: ignore[arg-type]
+    assert deny_conflict("git *", None) is False
+    assert deny_conflict("git *", {"": "deny"}) is False  # 空 deny 键无判定意义
+    assert deny_conflict("git *", {"git *": "deny"}) is True  # 同串精确冲突

@@ -23,6 +23,8 @@ from src.project_paths import (
     user_home,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def thread_config(thread_id: str, checkpoint_id: str | None = None) -> dict:
     """LangGraph checkpoint 配置字面量的唯一出处（消掉散落各处的重复）。"""
@@ -2422,10 +2424,12 @@ def always_approve(
       （前缀未显式给定时由 args 的 command 提取，shell 包装两级剥离）；
     - 其余（含 args=None 的旧调用）：整工具 allow，行为与旧版一致。
 
-    返回 True 表示已持久化；False 表示该工具不在 gated 列表、无法持久化。
+    返回 True 表示已持久化；False 表示未持久化——工具不在 gated 列表、
+    或 #362 打磨（裁定 3）模式与既有 deny 规则相交被拒存（回落仅本次放行，
+    不落任何规则，见下方 deny_conflict 注释）。
     仅改 state + 写回 jarvis.json，无需重建 agent（运行时即生效）。
     """
-    from src.approval_patterns import validate_pattern_edit
+    from src.approval_patterns import deny_conflict, validate_pattern_edit
     from src.permissions import (
         GATED_TOOLS,
         apply_permission_override,
@@ -2445,6 +2449,22 @@ def always_approve(
             "file_path", (args or {}).get("path", "")
         )
         if validate_pattern_edit(tool, pattern, str(original or "")):
+            # #362 打磨（裁定 3）：deny 交集扫描（fail-safe 检出即拒存）——
+            # fnmatch「最后匹配胜出」下，后存的 allow 模式会翻转先存的 deny
+            # （deny 中间件与 when 谓词同 resolver 同步翻转）。冲突 → 不存该
+            # 模式、回落仅本次放行（不落任何规则）+ 日志留痕；「全」整工具
+            # 回落（prefix="*"/无 pattern）是显式逃生门，不走本扫描。
+            rule = (permission_state.get("tools") or {}).get(
+                tool, permission_state.get("default")
+            )
+            if deny_conflict(pattern, rule):
+                logger.info(
+                    "[permissions] deny 冲突拒存模式: %s %r ↔ 既有 deny 规则；"
+                    "本次已放行（仅本次），未写入规则",
+                    tool,
+                    pattern,
+                )
+                return False
             approve_pattern(permission_state, tool, pattern)
         else:
             apply_permission_override(permission_state, tool, "allow")

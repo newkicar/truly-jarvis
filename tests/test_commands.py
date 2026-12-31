@@ -513,6 +513,66 @@ def test_always_approve_pattern_invalid_falls_back_whole_tool(monkeypatch):
     assert state["tools"]["execute"] == "allow"
 
 
+def test_always_approve_pattern_deny_conflict_refuses_save(monkeypatch, caplog):
+    """#362 打磨（裁定 3）：模式与既有 deny 相交 → 拒存（回落仅本次放行），日志留痕。
+
+    复现面：deny "git status --short" + 经 "git status -s" 学 "git status *"，
+    fnmatch 最后匹配胜出会翻 allow（deny 中间件与 when 同 resolver 同步翻转）——
+    持久化前 deny_conflict 扫描堵死。拒存 → 规则集原样、不落盘、返回 False。
+    """
+    import logging
+
+    import src.commands as cmds
+    import src.permissions as perms
+
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status --short": "deny"}}}
+    dumped: list = []
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: dumped.append(p))
+    with caplog.at_level(logging.INFO, logger="src.commands"):
+        assert commands.always_approve(
+            state, "execute", args={"command": "git status -s"}, pattern="git status *"
+        ) is False
+    # 仅本次放行 = 不落任何规则：deny 保留、无新模式键、无 jarvis.json 写回
+    assert state["tools"]["execute"] == {"*": "ask", "git status --short": "deny"}
+    assert dumped == []
+    assert "deny 冲突拒存模式" in caplog.text
+    assert "git status *" in caplog.text
+
+
+def test_always_approve_pattern_no_deny_saves_normally(monkeypatch):
+    """#362 打磨（裁定 3）对照：规则集无 deny（仅 ask/allow 键）→ 模式照常保存。"""
+    import src.commands as cmds
+    import src.permissions as perms
+
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git log --oneline": "allow"}}}
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, pattern="git status *"
+    ) is True
+    assert state["tools"]["execute"]["git status *"] == "allow"
+
+
+def test_always_approve_whole_tool_escape_skips_deny_scan(monkeypatch):
+    """#362 打磨（裁定 3）：「全」整工具回落 = 显式逃生门，不走 deny 扫描
+    （等价 /permissions 手动操作，与存量 approve_prefix 语义一致）。"""
+    import src.commands as cmds
+    import src.permissions as perms
+
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status --short": "deny"}}}
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    monkeypatch.setattr(
+        perms, "apply_permission_override",
+        lambda st, tool, action, value="*": st["tools"].__setitem__(tool, action),
+    )
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, prefix="*"
+    ) is True
+    assert state["tools"]["execute"] == "allow"  # 整工具 allow（逃生门生效）
+
+
 def test_permissions_command_lists_patterns(monkeypatch):
     """#362: /permissions 无参 = 清单（工具 + 模式 + 删除用法）。"""
     state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status *": "allow"}}}
