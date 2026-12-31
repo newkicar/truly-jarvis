@@ -176,6 +176,13 @@ _SLOTS: tuple[_Slot, ...] = (
         "有状态 fresh 由调用方构造；仅主代理",
     ),
     _Slot(
+        "edit_feedback", _MAIN, "prepared", None,
+        "编辑反馈（#357）：edit_file/write_file 成功结果尾附「[自动检查]」小节"
+        "（ruff format/check 单文件管线）；放 truncation 之外——反馈行须经截断"
+        "边界完整放行，放 doom-loop 之内——被拦截结果不经本层；"
+        "execution.edit_feedback=false = 缺键跳过",
+    ),
+    _Slot(
         "truncation", _ALL, "singleton", TruncationGuardMiddleware,
         "截断占位符护栏：最终工具执行边界，DoomLoop/NoProgress 之后（#193）",
     ),

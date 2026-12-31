@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +130,13 @@ def _build_session(task: TaskSpec, out_root: Path, thread_id: str, ws: Path, ctx
         project_root=ws,
         env_overrides=dict(fixtures.SENTINEL_ENV),
     )
+    # #357 回归修复：edit_feedback 缺省开 → ruff format 会改写被编辑的 Python 文件
+    # （单引号→双引号），污染本 harness 的磁盘精确等值断言（code_edit disk_write，
+    # CI run 52907091554 红）。评估评的是任务行为而非格式化反馈链，整体关闭；
+    # 产品缺省语义不变（主代理仍缺省开）。Config frozen → dataclasses.replace
+    # （gui/main_window.py 同款先例）；standard/conc/effectiveness 全任务路径共用
+    # 本函数，一处关闭全部免疫。
+    cfg = replace(cfg, execution_edit_feedback=False)
     _, state = build_permission_interrupts(task.permissions, hooks=cfg.hooks, project_root=ws)
     agent = build_agent(cfg, model=ctx.model, checkpointer=InMemorySaver(), permission_state=state)
     return cfg, state, agent
