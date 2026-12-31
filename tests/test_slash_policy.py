@@ -7,8 +7,9 @@ from src import slash_policy
 from src.slash_completion import SLASH_COMMANDS
 
 # 转录基线（冻结）：TUI 旧内联 gate 六命令集 / GUI 旧 IMMEDIATE_SLASH 八命令集
-# （Issue #70）——#300 统一前集合不得漂移。
-_TUI_GATE_LEGACY = {"/replay", "/undo", "/use", "/compact", "/dream", "/model", "/mode"}
+# （Issue #70）——#300 统一前集合不得漂移。/redo 为 #361 有意扩员（撤销族与 /undo
+# 同路由），显式加入冻结集（test_tui_gate_set_frozen 消费）。
+_TUI_GATE_LEGACY = {"/replay", "/undo", "/redo", "/use", "/compact", "/dream", "/model", "/mode"}
 _GUI_IMMEDIATE_LEGACY = {
     "/skills", "/history", "/snapshots", "/sessions", "/diff",
     "/yolo", "/proxy", "/usage",
@@ -24,9 +25,9 @@ def test_every_completion_command_has_explicit_policy_row():
     assert not extra, f"POLICY 出现补全表外命令（须显式决策）: {extra}"
 
 
-def test_policy_table_covers_exactly_40_rows():
-    """行数契约：39 条补全命令 + /approve-for-me = 40 行（防漏行/重复决策；#346 +/mode）。"""
-    assert len(slash_policy.POLICY) == 40
+def test_policy_table_covers_exactly_41_rows():
+    """行数契约：40 条补全命令 + /approve-for-me = 41 行（防漏行/重复决策；#361 +/redo）。"""
+    assert len(slash_policy.POLICY) == 41
 
 
 def test_deliberate_fork_rows_encoded():
@@ -73,7 +74,7 @@ def test_gui_immediate_property_and_issue70_set_frozen():
 
 
 def test_tui_gate_set_frozen():
-    """tui == gate 的行集合 = TUI 旧内联六命令集 + /mode（#346 有意扩员；防漂移冻结）。"""
+    """tui == gate 的行集合 = TUI 旧内联六命令集 + /mode（#346）+ /redo（#361 有意扩员；防漂移冻结）。"""
     gate = {n for n, p in slash_policy.POLICY.items() if p.tui == slash_policy.TUI_GATE}
     assert gate == _TUI_GATE_LEGACY
 

@@ -66,7 +66,7 @@ def test_list_snapshots(tmp_path):
     (tmp_path / "a.txt").write_text("x", encoding="utf-8")
     time_travel.snapshot(tmp_path, "t9", "c9")
     rows = time_travel.list_snapshots(tmp_path)
-    assert any(cid == "c9" and tid == "t9" for cid, tid, _, _ in rows)
+    assert any(cid == "c9" and tid == "t9" for cid, tid, _, _, _ in rows)
 
 
 def test_list_snapshots_orders_oldest_first(tmp_path):

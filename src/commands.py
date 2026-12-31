@@ -50,6 +50,32 @@ def checkpoint_keep() -> int:
         _CHECKPOINT_KEEP_CACHE = 50
     return _CHECKPOINT_KEEP_CACHE
 
+
+def snapshot_auto_enabled() -> bool:
+    """#361: 回合边界自动快照开关（jarvis.json snapshot.auto，缺省 True）。
+
+    不缓存（undo/回合入口低频调用；缓存会毒化测试）。配置读取失败（缺 .env 等）
+    → False（保守回落消息层撤回语义，不在诊断不可用时做文件回退）。
+    """
+    try:
+        from src.config import load_config
+
+        return bool(load_config().snapshot_auto)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# #361: undo/redo 单层栈（线程级，纯内存）——backup = /undo 前状态备份行，
+# target = 回退目标行。新回合开始（streaming 钩子）/ 手动 /snapshot / 删除会话
+# 作废（用户继续前进，redo 语义失效）；/redo 成功即弹出。重启不保留（/snapshots
+# 仍可见备份行，但 /redo 仅在本进程内 undo 后可用——见 redo docstring）。
+_UNDO_LAYERS: dict[str, dict] = {}
+
+
+def invalidate_undo_layer(thread_id: str) -> None:
+    """作废该线程的 undo/redo 栈（无栈 no-op）。"""
+    _UNDO_LAYERS.pop(thread_id, None)
+
 _HELP_COMMANDS = """\
 命令：
   /exit           退出
@@ -64,7 +90,8 @@ _HELP_COMMANDS = """\
   /history        查看当前会话时间线（带序号，可用于回退；GC 仅保留最近 50 个边界点；input 边界=该轮提问瞬间，末轮未完成时标签回落上一轮）
   /replay <id>    从指定 checkpoint 重跑（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
   /fork <id>      从指定 checkpoint 分叉出新分支（序号 / 短 id / 完整 id；GC 仅保留最近 50 个边界点）
-  /undo       撤回最近 1 条用户消息（仅消息层；文件不动；多轮请反复调用；GC 仅保留最近 50 个边界点）
+  /undo       一键回退：自动快照可用时文件+会话对齐回退到上一快照（/redo 恢复）；否则撤回最近 1 条消息（仅消息层）
+  /redo       恢复上一次 /undo（文件+会话对齐回撤回前；仅 /undo 后、新回合开始前可用）
   /skills       列出可用 skills（manual 需 /use 手动触发）
   /plugins      插件管理：列 / 校验 / 启停 / marketplace 安装（写回 jarvis.json plugins 段，重启生效）
   /use <skill> [说明]  手动调用 manual-only skill（注入完整指令）
@@ -109,7 +136,7 @@ TUI_HELP = (
     + "退出：Ctrl+Q 立即；Ctrl+C 需 1.5s 内按两次（单次不退出）；"
      + "集成终端若 Ctrl+C 直接杀进程，请用 /exit。\n"
     + "Esc 三段（运行中）：Esc#1 提醒取消 → 1.5s 内 Esc#2 取消本轮 → 收尾后 1.5s 内 Esc#3 撤回上一轮。\n"
-    + "撤回：/undo 撤回最近 1 条用户消息（多轮请反复调用）；TUI 空闲时双 Esc（1.5s 内）撤回上一轮，单 Esc 不退出。\n"
+    + "撤回：/undo 一键回退（自动快照可用时文件+会话对齐回退到上一快照，/redo 恢复；无快照时撤回最近 1 条消息）；TUI 空闲时双 Esc（1.5s 内）撤回上一轮，单 Esc 不退出。\n"
     + "HITL 审批时: 点击按钮选择（放行/永久放行/拒绝/编辑参数），Esc 放弃。\n"
     + "proxy.review（LLM 替我审批）：transcript 放行显示 ⚡ 标记；回落人工审批时弹窗显示注记。\n"
 )
@@ -1025,6 +1052,16 @@ def _model_params_doctor_text(config, agent) -> str:
     return f"temperature={temp_label} / reasoning_effort={effort_label} / context_limit={ctx_label}"
 
 
+def _snapshot_doctor_line(config) -> str:
+    """#361: /doctor 自动快照状态行（开启 / 关闭 / 不可用（非 git 仓库））。"""
+    if not getattr(config, "snapshot_auto", True):
+        return "自动快照: 关闭（snapshot.auto=false；/undo 回落消息层撤回）"
+    root = Path(getattr(config, "project_root", ".") or ".")
+    if (root / ".git").exists():
+        return "自动快照: 开启（每回合边界快照；/undo 一键回退，/redo 恢复）"
+    return "自动快照: 不可用（项目目录非 git 仓库；自动快照跳过，/undo 回落消息层撤回）"
+
+
 def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int | None = None) -> str:
     """生成 /doctor 只读诊断报告（CLI/TUI 共用）。"""
     stuck = turn_needs_finalize(agent, thread_id)
@@ -1049,6 +1086,7 @@ def format_doctor_report(config, agent, thread_id: str, *, mcp_tool_count: int |
         mcp_tools_line,
         f"Checkpoint: {config.checkpoint_db}",
         *_checkpoint_highwater_doctor_lines(config, agent),
+        _snapshot_doctor_line(config),
         "",
         "配置来源:",
         *_config_layer_lines(config.project_root),
@@ -1146,6 +1184,7 @@ def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str
     root = project_root()
     inbox_count = inbox_snapshots.delete_writes_for_thread(root, resolved)
     snap_count = time_travel.delete_snapshots_for_thread(root, resolved)
+    invalidate_undo_layer(resolved)  # #361: 会话删除 → undo/redo 栈作废
     from src import usage as _usage
 
     _usage.reset(resolved)
@@ -1231,6 +1270,7 @@ def archive_session(
         root = project_root()
         inbox_count = inbox_snapshots.delete_writes_for_thread(root, resolved)
         snap_count = time_travel.delete_snapshots_for_thread(root, resolved)
+        invalidate_undo_layer(resolved)  # #361: 会话删除/归档 → undo/redo 栈作废
         extras: list[str] = []
         if inbox_count:
             extras.append(f"Inbox 快照 {inbox_count} 条")
@@ -1601,7 +1641,8 @@ def side_parent_status(agent, parent_tid: str, state: dict) -> str:
 
 
 # 2026-11-20（方向 A 用户决策）：undo 撤区段含文件写工具时，成功返回串追加
-# /snapshot + /rollback 回退指引行（纯提示，不自动回退文件——ADR-0005 语义不变；
+# /snapshot + /rollback 回退指引行（纯提示，不自动回退文件——消息层回落路径语义不变，
+# ADR-0005 经 #361 修订：自动快照可用时 /undo 主路径已含文件回退，不走本提示；
 # execute 改文件不可靠，不计入命中）
 _UNDO_FILE_TOOLS = {"write_file", "edit_file", "delete"}
 
@@ -1624,19 +1665,34 @@ def _undo_file_hint(messages, cut: int) -> str:
 
 
 def undo(agent, thread_id: str, n: int = 1) -> str:
-    """撤回最近 n 条用户消息（消息层 time travel；文件/Inbox 不动，HITL 悬挂随回退作废）。
+    """#361 语义合并：/undo 一键回退。
 
-    基于 live head 状态的外科式删除（不依赖 get_state_history 的 append-only 全日志——
-    那种做法在第一次 undo 之后日志尾部即失效、后续撤回永远停在同一个 checkpoint）：
-    读当前 head 的 messages，定位倒数第 n 条 HumanMessage，删除它及其后全部
+    - 自动快照可用（snapshot.auto 开 且 该线程有快照行）→ **文件+会话对齐**回退到
+      最近快照（= 上一回合初状态），并留下 undo 前备份（/redo 恢复；单层栈）。
+    - 否则回落旧消息层撤回（仅消息层；文件不动）——配置关 / 非 git 项目 / 线程
+      从无自动快照（老会话、sched-*、测试桩）时语义与 #361 前完全一致。
+
+    消息层撤回（n 参数仅作用于该回落路径）：基于 live head 状态的外科式删除
     （RemoveMessage 写回 head，不带 as_node——head 保持终态 next=()，否则下一轮
-    finalize_turn 见非空 next 会 fork 回 undo 前终态 checkpoint、被撤消息复活）。
-    反复调用每次再撤一轮，
-    撤到空白后继续调用返回「没有可撤回的消息」而非异常。
+    finalize_turn 会 fork 回 undo 前终态 checkpoint、被撤消息复活）。反复调用每次
+    再撤一轮，撤到空白后返回「没有可撤回的消息」而非异常。
 
-    返回契约（UI 判成败的唯一依据）：成功 ⇔ 以「已撤回」开头；「没有可撤回的消息」= 空白无目标；
-    其余文案（含「撤回失败」）= 失败。UI 仅在成功且 last_user_input 非空时回填输入框。
+    返回契约（UI 判成败的唯一依据，两条路径一致）：成功 ⇔ 以「已撤回」开头；
+    「没有可撤回的消息」= 空白无目标；其余文案（含「撤回失败」）= 失败。
+    UI 仅在成功且 last_user_input 非空时回填输入框。
     """
+    if snapshot_auto_enabled():
+        if thread_id in _UNDO_LAYERS:
+            return "本会话已回退到上一快照；/redo 恢复，或开始新回合后再 /undo"
+        text = _undo_snapshot(agent, thread_id)
+        if text is not None:
+            return text
+        # None = 无可用自动快照（非 git / 线程无记录 / 探测异常）→ 回落消息层
+    return _undo_messages(agent, thread_id, n)
+
+
+def _undo_messages(agent, thread_id: str, n: int = 1) -> str:
+    """消息层撤回（#361 前 undo 原语义；无快照线程的回落路径）。"""
     from langchain_core.messages import HumanMessage, RemoveMessage
 
     head = agent.get_state(thread_config(thread_id))
@@ -1657,6 +1713,142 @@ def undo(agent, thread_id: str, n: int = 1) -> str:
     agent.update_state(thread_config(thread_id), {"messages": removals})
     suffix = "（已超出，撤回至空白）" if clamped else ""
     return f"已撤回 {n} 条消息（仅消息层；文件未动；HITL 悬挂已作废）{suffix}{_undo_file_hint(messages, cut)}"
+
+
+def _checkpoint_in_history(agent, thread_id: str, cid: str) -> bool:
+    """#361: 目标 checkpoint 是否还在历史（GC 清理预检，防「文件回了、会话对不齐」）。
+
+    探测异常 → True（不挡回退；update_state 处仍有兜底诊断）。历史受 checkpoint GC
+    界限（execution.checkpoint_keep）约束，扫描有界。
+    """
+    try:
+        for st in agent.get_state_history(thread_config(thread_id)):
+            if ((st.config or {}).get("configurable") or {}).get("checkpoint_id") == cid:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _undo_backup_current(agent, thread_id: str, root: Path, head_cid: str) -> dict | str:
+    """#361: /undo 阶段 2a——备份当前状态（undo-pre 行，/redo 恢复源）。
+
+    返回行 dict = 成功；返回 str = 失败诊断（调用方直接作为结果返回，
+    此时未做任何文件回退、会话未动）。
+    """
+    try:
+        backup = time_travel.auto_snapshot(
+            root, thread_id, head_cid, marker=time_travel.MARKER_UNDO_PRE
+        )
+    except time_travel.TrackedRuntimeFilesError as exc:
+        return _tracked_runtime_text(exc, tail="未做文件回退；会话未动。")
+    except time_travel.GitCommandError as exc:
+        return (
+            f"撤回失败：备份当前状态出错（git {exc.op}）：{_git_failure_first_line(exc)}；"
+            "未做文件回退；会话未动。"
+        )
+    if backup is None:
+        return "撤回失败：无法备份当前状态（仓库状态异常）；未做文件回退；会话未动。"
+    return backup
+
+
+def _undo_snapshot(agent, thread_id: str) -> str | None:
+    """#361: 文件+会话对齐回退到最近快照行（/undo 主路径）。
+
+    返回 None = 无可用目标（调用方回落消息层）；否则返回以「已撤回」开头的文本
+    或失败诊断（失败时不做半套回退：备份/文件/会话三步任一步失败即停并说明状态）。
+
+    阶段 1（只读探测；fake agent / 无 config 属性等异常一律回落消息层）；
+    阶段 2（变更）：备份当前状态（undo-pre 行）→ git reset --hard 目标 commit →
+    update_state 把 head 移到目标 checkpoint 的 values（langgraph 1.2.16 实证：
+    新 head 终态 next=()、source=update，undo-terminal 不变量保持）。
+    """
+    root = project_root()
+    try:
+        head = agent.get_state(thread_config(thread_id))
+        head_cid = ((getattr(head, "config", None) or {}).get("configurable") or {}).get(
+            "checkpoint_id"
+        )
+        if not head_cid:
+            return None
+        target = time_travel.latest_snapshot_row(
+            root, thread_id, exclude_markers=(time_travel.MARKER_UNDO_PRE,)
+        )
+        if target is None or not target.get("commit_hash"):
+            return None
+        if not _checkpoint_in_history(agent, thread_id, target["checkpoint_id"]):
+            return (
+                f"撤回失败：目标快照 {checkpoint_short_id(target['checkpoint_id'])} 的 "
+                "checkpoint 已被 GC 清理，无法对齐会话（未做任何变更）；"
+                f"可用 /rollback {checkpoint_short_id(target['checkpoint_id'])} 仅回退文件，"
+                "或 /history 选更近的边界点"
+            )
+    except Exception:  # noqa: BLE001 — 探测阶段异常 = 无可用快照路径，回落消息层
+        return None
+
+    # 阶段 2a：备份当前状态（/redo 恢复源；脏树 → commit，干净 → HEAD 边界行）
+    backup = _undo_backup_current(agent, thread_id, root, head_cid)
+    if isinstance(backup, str):
+        return backup
+
+    # 阶段 2b：文件回退（复用 /rollback 通道：git reset --hard，只 commit 不 push）
+    try:
+        time_travel.rollback_commit(root, target["commit_hash"])
+    except time_travel.TrackedRuntimeFilesError as exc:
+        return _tracked_runtime_text(exc, tail="未做文件回退；会话未动。")
+    except time_travel.GitCommandError as exc:
+        return (
+            _rollback_git_failure_text(exc, target["checkpoint_id"], target["commit_hash"])
+            + "\n会话未动；确认工作区后可重试 /undo。"
+        )
+
+    # 阶段 2c：会话对齐（head 移到目标 checkpoint 的 values；终态 next=()）
+    try:
+        agent.update_state(thread_config(thread_id, target["checkpoint_id"]), None)
+    except Exception as exc:  # noqa: BLE001
+        return (
+            f"已回退文件到 {target['commit_hash'][:10]}，但会话对齐失败（{exc}）；"
+            "可用 /replay 对齐会话（/redo 栈未建立，备份行仍在 /snapshots）。"
+        )
+
+    _UNDO_LAYERS[thread_id] = {"backup": backup, "target": target}
+    return (
+        f"已撤回 1 轮到快照 {checkpoint_short_id(target['checkpoint_id'])}"
+        f"（commit {target['commit_hash'][:10]}）：文件+会话已对齐到该回合初状态，"
+        "悬挂 HITL 已作废；/redo 恢复到撤回前"
+    )
+
+
+def redo(agent, thread_id: str) -> str:
+    """#361: 恢复上一次 /undo（文件+会话对齐回备份状态）。
+
+    仅在本进程内 /undo 后、且该线程尚无新回合/手动快照时可用（_UNDO_LAYERS 单层
+    栈；新回合开始 / 手动 /snapshot / 删除会话作废——用户继续前进，redo 语义失效）。
+    重启不保留栈（备份行仍在 /snapshots 可查，但不可 /redo——深回退用 /rollback）。
+    """
+    layer = _UNDO_LAYERS.get(thread_id)
+    if layer is None:
+        return "没有可恢复的撤回（/redo 仅在 /undo 后、新回合开始前可用）"
+    root = project_root()
+    backup = layer["backup"]
+    try:
+        time_travel.rollback_commit(root, backup["commit_hash"])
+    except time_travel.TrackedRuntimeFilesError as exc:
+        return _tracked_runtime_text(exc, tail="未恢复文件；会话未动，可重试 /redo。")
+    except time_travel.GitCommandError as exc:
+        return (
+            _rollback_git_failure_text(exc, backup["checkpoint_id"], backup["commit_hash"])
+            + "\n会话未动；可重试 /redo。"
+        )
+    try:
+        agent.update_state(thread_config(thread_id, backup["checkpoint_id"]), None)
+    except Exception as exc:  # noqa: BLE001
+        return (
+            f"文件已恢复到 {backup['commit_hash'][:10]}，但会话对齐失败（{exc}）；"
+            "可用 /replay 对齐会话（/redo 栈保留，可重试）。"
+        )
+    _UNDO_LAYERS.pop(thread_id, None)
+    return f"已恢复到撤回前状态（commit {backup['commit_hash'][:10]}，文件+会话已对齐）"
 
 
 # ---- #169: compact token 预算防护（compact prompt 自身超模型上下文限时的二级裁剪阶梯）----
@@ -1968,6 +2160,8 @@ def _tracked_runtime_text(
 
 
 def snapshot(agent, thread_id: str) -> str:
+    # #361: 手动快照 = 用户新的主动作 → 作废 undo/redo 栈（redo 语义失效）
+    invalidate_undo_layer(thread_id)
     state = agent.get_state(thread_config(thread_id))
     cid = state.config.get("configurable", {}).get("checkpoint_id")
     if not cid:
@@ -1984,17 +2178,26 @@ def snapshot(agent, thread_id: str) -> str:
     return f"已记录文件快照: checkpoint {cid} -> {commit}"
 
 
+_MARKER_TAGS = {
+    time_travel.MARKER_AUTO: "[自动]",
+    time_travel.MARKER_UNDO_PRE: "[撤回前备份]",
+}
+
+
 def list_snapshots() -> str:
     rows = time_travel.list_snapshots(project_root())
     if not rows:
         return "（暂无文件快照）"
     existing = time_travel.commits_existing(
-        project_root(), [commit for _, _, commit, _ in rows]
+        project_root(), [row[2] for row in rows]
     )
     lines = ["文件快照 (从旧到新):"]
-    for i, (cid, tid, commit, ts) in enumerate(rows):
+    for i, (cid, tid, commit, ts, marker) in enumerate(rows):
         short_cid = checkpoint_short_id(cid)
+        tag = _MARKER_TAGS.get(marker, "")
         line = f"  {i}. [{ts}]  commit {commit[:10]}  thread: {tid}  {short_cid}"
+        if tag:
+            line += f"  {tag}"
         if existing is not None and commit not in existing:
             line += "  ⚠ 该 commit 已不在 git 历史（GC 清理，/rollback 不可用）"
         lines.append(line)
@@ -2002,14 +2205,22 @@ def list_snapshots() -> str:
         "   → 用短 cid（前 13 位）即可 /rollback，如 /rollback "
         + checkpoint_short_id(rows[-1][0])
     )
+    lines.append(
+        "   → [自动]=回合边界自动快照（snapshot.auto）；/undo 一键回退到最近快照，/redo 恢复"
+    )
     return "\n".join(lines)
 
 
 def diff_review(file: str | None = None) -> str:
-    """Issue #110: /diff 会话文件变更审查——工作区 vs 最近一次 /snapshot 基线。
+    """Issue #110: /diff 会话文件变更审查——工作区 vs 最近一条快照行基线。
+
+    基线 = 最新一条快照行（rows[-1]，从旧到新排序）：手动 /snapshot、回合边界
+    自动快照（jarvis-auto，#361）与撤回前备份（jarvis-undo-pre）行均会成为基线；
+    snapshot.auto 开启时回合边界自动建行，「无基线」态通常仅现于非 git 项目或
+    首次快照前——此时返回指路文案引导先 /snapshot 建立基线。
 
     无参 = 文件级 M/A/D 清单（含未跟踪）；带文件 = 单文件 diff
-    （复用 diff_view.aligned_diff 内核，零新 diff 逻辑）。无基线 → 指路 /snapshot。
+    （复用 diff_view.aligned_diff 内核，零新 diff 逻辑）。
     """
     root = project_root().resolve()
     rows = time_travel.list_snapshots(root)
@@ -2952,8 +3163,12 @@ def dispatch_command(  # noqa: C901
         return text, new_thread, None
     if cmd == "/undo":
         if len(parts) > 1:
-            return "用法: /undo（无参）；/undo 只撤回最近 1 条，多轮请反复调用", None, None
+            return "用法: /undo（无参）；自动快照可用时 = 文件+会话回退到上一快照（/redo 恢复）", None, None
         return undo(agent, thread_id, 1), None, None
+    if cmd == "/redo":
+        if len(parts) > 1:
+            return "用法: /redo（无参）；恢复上一次 /undo（文件+会话）", None, None
+        return redo(agent, thread_id), None, None
     if cmd == "/snapshot":
         return snapshot(agent, thread_id), None, None
     if cmd == "/snapshots":

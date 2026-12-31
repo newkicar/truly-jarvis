@@ -4,6 +4,8 @@
 本模块负责**文件状态回退**（设计文档 §10.3）：
 - snapshot：项目目录有变更时，git add -A + commit，并记录 {thread_id, checkpoint_id, commit_hash}。
 - rollback：按 checkpoint_id 找到对应 commit，git reset --hard 对齐会话回退。
+- #361 auto_snapshot：回合边界自动快照（脏树→commit 带 jarvis-auto 标记；干净树→
+  边界行不产生新提交）+ latest_snapshot_row / prune_auto_snapshots（/undo 一键回退支撑）。
 
 仅作用于项目根仓库；vault 不纳入（独立 git 仓库，且依赖 Obsidian 恢复兜底）。
 
@@ -25,6 +27,11 @@ from src.project_paths import (
 )
 
 DB_NAME = "git_mapping.sqlite"
+
+# #361: 快照行 marker（snapshots.marker 列）——区分自动快照 / 撤回前备份 / 手动快照。
+# 手动 /snapshot 行 marker=''（历史行为不变）；/undo 目标搜索排除 MARKER_UNDO_PRE。
+MARKER_AUTO = "jarvis-auto"
+MARKER_UNDO_PRE = "jarvis-undo-pre"
 
 # 快照排除项依赖 .gitignore（checkpoints/ / .env 等）。
 
@@ -128,6 +135,12 @@ def _init_db(root: Path):
         "checkpoint_id TEXT PRIMARY KEY, "
         "thread_id TEXT, commit_hash TEXT, ts TEXT)"
     )
+    # #361 迁移：marker 列（旧库缺列 → ALTER 补齐，存量行默认 '' = 手动快照语义）
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(snapshots)")}
+    if "marker" not in cols:
+        conn.execute(
+            "ALTER TABLE snapshots ADD COLUMN marker TEXT NOT NULL DEFAULT ''"
+        )
     conn.commit()
     return conn
 
@@ -199,6 +212,54 @@ def commits_existing(root: Path, commits: list[str]) -> Optional[set[str]]:
     return found
 
 
+def _git_run(root: Path, op: str, *args: str) -> str:
+    """执行一步 git；失败转 GitCommandError（携带 op/rc/原始 stderr）。"""
+    try:
+        return _git(root, *args)
+    except subprocess.CalledProcessError as exc:
+        raise GitCommandError(
+            op, exc.returncode, exc.stderr or "", root=str(root)
+        ) from exc
+
+
+def _git_commit_all(root: Path, message: str) -> Optional[str]:
+    """#361: add -A + commit(message)；add 后仍无实际变更返回 None。
+
+    手动 /snapshot 与自动快照共用；git 失败抛 GitCommandError（op 指明失败步骤）。
+    """
+    _git_run(root, "add -A", "add", "-A")
+    if not _has_changes(root):
+        return None
+    _git_run(root, "commit", "commit", "-m", message)
+    return _git_run(root, "rev-parse", "rev-parse", "HEAD")
+
+
+def _record_snapshot(
+    root: Path, checkpoint_id: str, thread_id: str, commit_hash: str, marker: str
+) -> dict:
+    """写入/替换快照行（INSERT OR REPLACE，PK=checkpoint_id），返回行 dict。"""
+    with _db(root) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO snapshots "
+            "(checkpoint_id, thread_id, commit_hash, ts, marker) "
+            "VALUES (?, ?, ?, datetime('now'), ?)",
+            (checkpoint_id, thread_id, commit_hash, marker),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT checkpoint_id, thread_id, commit_hash, ts, marker FROM snapshots "
+            "WHERE checkpoint_id = ?",
+            (checkpoint_id,),
+        ).fetchone()
+    return {
+        "checkpoint_id": row[0],
+        "thread_id": row[1],
+        "commit_hash": row[2],
+        "ts": row[3],
+        "marker": row[4],
+    }
+
+
 def snapshot(root: Path, thread_id: str, checkpoint_id: str) -> Optional[str]:
     """若项目目录有变更则 git 提交并记录映射，返回 commit_hash；无变更返回 None。
 
@@ -217,29 +278,135 @@ def snapshot(root: Path, thread_id: str, checkpoint_id: str) -> Optional[str]:
     if not _has_changes(root):
         return None
 
-    def _run(op: str, *args: str) -> str:
-        """执行一步 git；失败转 GitCommandError（携带 op/rc/原始 stderr）。"""
-        try:
-            return _git(root, *args)
-        except subprocess.CalledProcessError as exc:
-            raise GitCommandError(
-                op, exc.returncode, exc.stderr or "", root=str(root)
-            ) from exc
-
     # add 全部（.gitignore 已排除 sqlite/.env 等），再核对一次是否有实际变更
-    _run("add -A", "add", "-A")
-    if not _has_changes(root):
+    commit_hash = _git_commit_all(root, f"javis {checkpoint_id}")
+    if commit_hash is None:
         return None
-    _run("commit", "commit", "-m", f"javis {checkpoint_id}")
-    commit_hash = _run("rev-parse", "rev-parse", "HEAD")
+    _record_snapshot(root, checkpoint_id, thread_id, commit_hash, "")
+    return commit_hash
 
+
+def auto_snapshot(
+    root: Path,
+    thread_id: str,
+    checkpoint_id: str,
+    *,
+    marker: str = MARKER_AUTO,
+    keep: Optional[int] = None,
+) -> Optional[dict]:
+    """#361: 回合边界快照（自动快照与 /undo 前备份共用）。
+
+    - 脏树 → git add -A + commit（提交消息携带 marker，如 `jarvis-auto <cid>`）；
+    - 干净树且 HEAD 存在 → 只记边界行（commit=HEAD，**不产生新提交**）；
+    - 非 git 仓库 / 空仓库无 HEAD → None（静默跳过，调用方不阻断回合）。
+
+    git 失败抛 GitCommandError / TrackedRuntimeFilesError（调用方只告警不阻断）。
+    marker=MARKER_UNDO_PRE 时先删该线程旧备份行（undo/redo 单层栈）。
+    keep 非 None 时把该线程 MARKER_AUTO 行修剪到最近 keep 条（#361 GC 上限，
+    与 execution.checkpoint_keep 同源；手动行/备份行不动）。
+    返回行 dict（多一个 committed: bool 表示本次是否真产生了提交）。
+    """
+    root = Path(root).resolve()
+    if not (root / ".git").exists():
+        return None
+    ensure_gitignore(root)
+    tracked = tracked_runtime_files(root)
+    if tracked:
+        raise TrackedRuntimeFilesError(tracked, root=str(root), op="add -A")
+
+    committed = True
+    commit: Optional[str] = None
+    if _has_changes(root):
+        commit = _git_commit_all(root, f"{marker} {checkpoint_id}")
+    if commit is None:
+        # 干净树（或 add 后无实际变更）：边界行 commit=HEAD；空仓库无 HEAD → 不记录
+        try:
+            commit = _git(root, "rev-parse", "HEAD")
+        except subprocess.CalledProcessError:
+            return None
+        committed = False
+
+    if marker == MARKER_UNDO_PRE:
+        delete_snapshot_rows_by_marker(root, thread_id, MARKER_UNDO_PRE)
+    row = _record_snapshot(root, checkpoint_id, thread_id, commit, marker)
+    row["committed"] = committed
+    if marker == MARKER_AUTO and keep is not None:
+        prune_auto_snapshots(root, thread_id, keep)
+    return row
+
+
+def delete_snapshot_rows_by_marker(root: Path, thread_id: str, marker: str) -> int:
+    """删除某会话指定 marker 的快照行（不改动 git 历史）；#361 备份单层栈用。"""
+    if not _db_path(root).exists():
+        return 0
     with _db(root) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, datetime('now'))",
-            (checkpoint_id, thread_id, commit_hash),
+        cur = conn.execute(
+            "DELETE FROM snapshots WHERE thread_id = ? AND marker = ?",
+            (thread_id, marker),
         )
         conn.commit()
-    return commit_hash
+        return cur.rowcount
+
+
+def latest_snapshot_row(
+    root: Path, thread_id: str, *, exclude_markers: tuple[str, ...] = ()
+) -> Optional[dict]:
+    """#361: 某会话最新快照行（插入序 = 时间序；可排除指定 marker）。
+
+    映射库不存在 → None（**只读不建库**：消息层回落路径不得在任意目录创建
+    git_mapping.sqlite）。/undo 目标搜索排除 MARKER_UNDO_PRE（备份不是回退目标）。
+    """
+    root = Path(root).resolve()
+    if not _db_path(root).exists():
+        return None
+    query = (
+        "SELECT checkpoint_id, thread_id, commit_hash, ts, marker FROM snapshots "
+        "WHERE thread_id = ?"
+    )
+    params: list = [thread_id]
+    if exclude_markers:
+        query += " AND marker NOT IN (%s)" % ",".join("?" * len(exclude_markers))
+        params.extend(exclude_markers)
+    query += " ORDER BY rowid DESC LIMIT 1"
+    with _db(root) as conn:
+        row = conn.execute(query, params).fetchone()
+    if row is None:
+        return None
+    return {
+        "checkpoint_id": row[0],
+        "thread_id": row[1],
+        "commit_hash": row[2],
+        "ts": row[3],
+        "marker": row[4],
+    }
+
+
+def prune_auto_snapshots(root: Path, thread_id: str, keep: int) -> int:
+    """#361 GC：该线程 MARKER_AUTO 行只保留最近 keep 条（手动行/备份行不动）。
+
+    与 checkpoint GC（execution.checkpoint_keep）同上限：自动快照行随回合增长，
+    超限修剪最旧行（对应 git commit 仍在历史，仅不再作为 /undo 目标）。
+    返回删除行数；映射库不存在 → 0。
+    """
+    root = Path(root).resolve()
+    keep = max(1, int(keep))
+    if not _db_path(root).exists():
+        return 0
+    removed = 0
+    with _db(root) as conn:
+        rows = conn.execute(
+            "SELECT rowid FROM snapshots WHERE thread_id = ? AND marker = ? "
+            "ORDER BY rowid DESC",
+            (thread_id, MARKER_AUTO),
+        ).fetchall()
+        doomed = [r[0] for r in rows[keep:]]
+        for i in range(0, len(doomed), 500):
+            chunk = doomed[i : i + 500]
+            q = ", ".join("?" * len(chunk))
+            with conn:
+                conn.execute(f"DELETE FROM snapshots WHERE rowid IN ({q})", chunk)
+        removed = len(doomed)
+    return removed
 
 
 def get_commit(root: Path, checkpoint_id: str) -> Optional[str]:
@@ -252,12 +419,15 @@ def get_commit(root: Path, checkpoint_id: str) -> Optional[str]:
         return row[0] if row else None
 
 
-def list_snapshots(root: Path) -> list[tuple[str, str, str, str]]:
-    """列出全部快照 (checkpoint_id, thread_id, commit_hash, ts)，从旧到新。"""
+def list_snapshots(root: Path) -> list[tuple[str, str, str, str, str]]:
+    """列出全部快照 (checkpoint_id, thread_id, commit_hash, ts, marker)，从旧到新。
+
+    #361: 第 5 元素 marker（''=手动 /snapshot；jarvis-auto=自动；jarvis-undo-pre=撤回前备份）。
+    """
     with _db(root) as conn:
         return conn.execute(
-            "SELECT checkpoint_id, thread_id, commit_hash, ts FROM snapshots "
-            "ORDER BY ts ASC"
+            "SELECT checkpoint_id, thread_id, commit_hash, ts, marker FROM snapshots "
+            "ORDER BY ts ASC, rowid ASC"
         ).fetchall()
 
 

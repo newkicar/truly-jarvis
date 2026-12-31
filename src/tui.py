@@ -2541,14 +2541,25 @@ class JarvisApp(App):
                 return
             if parts[0] == "/undo":
                 if len(parts) > 1:
-                    log.write("用法: /undo（无参）；/undo 只撤回最近 1 条，多轮请反复调用")
+                    log.write("用法: /undo（无参）；自动快照可用时文件+会话回退到上一快照（/redo 恢复）")
                     return
-                log.write(system_message_markup("正在撤回 1 条消息…", info=True))
+                log.write(system_message_markup("正在撤回上一轮…", info=True))
                 self._show_spinner()
                 self._turn_gate.try_start(self.thread_id, text)
                 self._spawn_turn_worker(
                     partial(self._undo_worker, 1)
                 )
+                return
+            if parts[0] == "/redo":
+                # #361: /redo = 恢复上一次 /undo（文件+会话对齐回备份）。与 /undo 同门控
+                # （撤销族，回合中排队防交错）；成功重建 transcript（会话已对齐回备份）。
+                if len(parts) > 1:
+                    log.write("用法: /redo（无参）；恢复上一次 /undo（文件+会话）")
+                    return
+                log.write(system_message_markup("正在恢复到撤回前…", info=True))
+                self._show_spinner()
+                self._turn_gate.try_start(self.thread_id, text)
+                self._spawn_turn_worker(partial(self._redo_worker))
                 return
             if parts[0] == "/use":
                 # #09: 手动调用 manual-only skill → 完整指令作为本轮 user 消息投递
@@ -2729,6 +2740,18 @@ class JarvisApp(App):
         except Exception as exc:  # noqa: BLE001
             result = f"撤回失败: {exc}"
         self.call_from_thread(self._apply_undo_result, result, restored)
+        self.call_from_thread(self._release_turn_gate, self.thread_id)
+
+    def _redo_worker(self) -> None:
+        """#361: 后台线程跑 commands.redo（文件+会话对齐回备份；可能阻塞）。
+
+        不回填输入框——恢复的回合消息已随会话对齐回来，回填会重复。
+        """
+        try:
+            result = commands.redo(self.agent, self.thread_id)
+        except Exception as exc:  # noqa: BLE001
+            result = f"恢复失败: {exc}"
+        self.call_from_thread(self._apply_undo_result, result, "")
         self.call_from_thread(self._release_turn_gate, self.thread_id)
 
     def _apply_undo_result(self, result: str, restored: str = "") -> None:

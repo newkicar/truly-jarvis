@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -1045,6 +1046,49 @@ def _turn_outcome(
     return TurnOutcome(ok, why, state.tool_call_count["n"], usage, termination_source)
 
 
+def _auto_snapshot_turn(state: _TurnState) -> None:
+    """#361: 回合边界自动快照（fresh user turn 才拍；replay/HITL resume 轮不拍）。
+
+    触发时机 = 图 invoke 之前：agent.get_state 返回**上一回合终态 head**，
+    绑定该 checkpoint 的快照行 = 「上一回合结束状态」= /undo 的正确回退目标。
+    - 脏树 → commit（消息带 jarvis-auto 标记）+ 行；
+    - 干净树 → 只记边界行（commit=HEAD，不产生新提交——AC「下一轮无变更不新增 commit」）；
+    - 非 git / 空仓库 → 静默跳过；
+    - 配置关（snapshot.auto=false）/ 配置读取失败 → 跳过；
+    - git 失败 → 仅 on_status 告警（复用 GitCommandError 诊断通道），不阻断回合。
+
+    新回合开始同时作废该线程 undo/redo 栈（用户继续前进，/redo 语义失效）。
+    失败只 warn 不抛：自动快照是增强层，任何异常不得吞掉用户回合。
+    """
+    if state.user_input is None or state.checkpoint_id is not None:
+        return  # 非交互回合（HITL resume 复用入口）或 replay 轮：不拍
+    try:
+        if not commands.snapshot_auto_enabled():
+            return
+        from src import time_travel
+
+        root = commands.project_root()
+        head = state.agent.get_state(commands.thread_config(state.thread_id))
+        head_cid = (
+            (getattr(head, "config", None) or {}).get("configurable") or {}
+        ).get("checkpoint_id")
+        if not head_cid:
+            return
+        row = time_travel.auto_snapshot(
+            root,
+            state.thread_id,
+            head_cid,
+            marker=time_travel.MARKER_AUTO,
+            keep=commands.checkpoint_keep(),
+        )
+        commands.invalidate_undo_layer(state.thread_id)
+        status_cb = state.callbacks.get("on_status")
+        if row is not None and row.get("committed") and status_cb:
+            status_cb(f"已自动快照回合边界（commit {row['commit_hash'][:10]}）")
+    except Exception:  # noqa: BLE001 — 增强层异常绝不阻断用户回合（含配置/git/agent 探测失败）
+        logging.getLogger(__name__).warning("auto snapshot failed", exc_info=True)
+
+
 def _replay_fast_path(state: _TurnState) -> TurnOutcome | None:
     """replay 快路径：checkpoint 终态直接回放，不跑图；位于主 try 之前
     （与原实现一致：早退路径不触发 on_turn_incomplete / finalize）。"""
@@ -1440,6 +1484,8 @@ def _run_agent_turn_impl(
         **commands.thread_config(state.thread_id),
         "recursion_limit": state.max_steps,
     }
+    # #361: 回合边界自动快照——图 invoke 前绑定「上一回合终态 head」为 /undo 回退目标
+    _auto_snapshot_turn(state)
     state.usage_recorder = _make_usage_recorder(state)
 
     # #goal 01: 拷贝 callbacks 并包装 on_tool_call 计数（顶层 + 子代理嵌套全覆盖；

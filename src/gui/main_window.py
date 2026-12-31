@@ -561,6 +561,22 @@ class MainWindow(QMainWindow):
 
         self.presenter.run_command(_run, tid)
 
+    def _on_redo_for(self, tid: str | None) -> None:
+        # #361：/redo = 恢复上一次 /undo（文件+会话对齐回备份状态）。与 _on_undo_for
+        # 同走 run_command worker + pane 重建；不回填输入框（恢复的回合消息已随会话
+        # 对齐回来，回填会重复）。
+        if not tid:
+            return
+        b = self.presenter.bridge
+        agent = self.presenter.runtime.agent
+
+        def _run() -> str:
+            msg = commands.redo(agent, tid)
+            b.rebuild_pane.emit(tid)  # 主线程重建 pane 记录（worker 不碰 widget）
+            return msg
+
+        self.presenter.run_command(_run, tid)
+
     def _on_set_auto_compaction(self) -> None:
         """高级菜单: auto_compaction 上下文自动压缩阈值（写**全局** jarvis.json，agent 重建后生效）"""
         if self.presenter is None:
@@ -2330,10 +2346,18 @@ class MainWindow(QMainWindow):
             # 重建 + 输入框回填一体；不再落入 _execute_slash（该路径只 notify 不重建 pane）
             if len(stripped.split(None, 1)) > 1:
                 self._slot_set_persistent(
-                    slot, "用法: /undo（无参）；/undo 只撤回最近 1 条，多轮请反复调用"
+                    slot, "用法: /undo（无参）；自动快照可用时文件+会话回退到上一快照（/redo 恢复）"
                 )
                 return True
             self._on_undo_for(tid)  # gui-ux22 工单 03：按槽 tid（侧槽 /undo 作用于 side tid）
+            return True
+        if first == '/redo':
+            # #361：/redo 与 /undo 同走按槽 worker + pane 重建（不回填输入框——恢复的
+            # 回合消息已随会话对齐回来，回填会重复）
+            if len(stripped.split(None, 1)) > 1:
+                self._slot_set_persistent(slot, "用法: /redo（无参）；恢复上一次 /undo（文件+会话）")
+                return True
+            self._on_redo_for(tid)
             return True
         if first == '/side':
             # gui-ux22 双槽路由修复：/side close 走主线程直调 presenter
