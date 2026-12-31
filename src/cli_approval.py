@@ -53,6 +53,24 @@ def note_noninteractive_approvals() -> None:
         "    [非交互 stdin] 审批不可用，本次及后续 gated 操作将全部安全拒绝（不放行）。"
         "需交互审批请在终端运行，或使用 /yolo on 免审批。"
     )
+def _cli_source_line(req: dict | None) -> str | None:
+    """#378: 子代理来源标记行（名称 + 任务描述 + worktree 绑定）；无请求方 → None。
+
+    提取为纯函数：_cli_prompt_header 复杂度控制（C901 门禁）+ 可单测。
+    """
+    if not req:
+        return None
+    name = str(req.get("subagent_name") or "子代理")
+    desc = str(req.get("task_desc") or "")
+    wt = str(req.get("worktree") or "")
+    line = f"    [来源] 子代理 {name}"
+    if desc:
+        line += f"（{desc}）"
+    if wt:
+        line += f" @ {wt}"
+    return line
+
+
 def _cli_prompt_header(
     inv: commands.ToolInvocation,
     *,
@@ -60,11 +78,24 @@ def _cli_prompt_header(
     vault_path,
     workspace_root,
     review_note: str | None,
+    queue_pos: int = 0,
+    queue_total: int = 0,
 ) -> dict | None:
-    """打印 [审批] 头 + 预览/参数；非交互 stdin 直接返回安全拒绝，否则返回 None。"""
+    """打印 [审批] 头 + 预览/参数；非交互 stdin 直接返回安全拒绝，否则返回 None。
+
+    #378: queue_pos/queue_total > 0 时打印「审批请求 k/N」队列位置行；
+    子代理审批（requester 非空）打印来源行（名称 + 任务 + worktree）。
+    """
     from src.tui_format import permission_preview
 
     print(f"\n  [审批] {inv.name}")
+    # #378: 队列位置标记（并发审批排队呈现；无队列上下文不显示）
+    if queue_total >= 1:
+        print(f"    [审批请求 {queue_pos}/{queue_total}]")
+    # #378: 来源标记——子代理审批显示请求方（名称 + 任务描述 + worktree 绑定）
+    src_line = _cli_source_line(getattr(inv, "requester", None))
+    if src_line:
+        print(src_line)
     # #20: proxy-review 回落注记（裁决 ask 时说明为何未自动放行）
     if review_note:
         print(f"    [proxy-review] {review_note}")
@@ -208,13 +239,20 @@ def _cli_edit_choice(inv, _read) -> dict:
 _CLI_RETRY = object()
 
 
-def _cli_prompt_choice(choice: str, inv, permission_state: dict | None, _read):
+def _cli_prompt_choice(choice: str, inv, permission_state: dict | None, _read, *, batch_ok: bool = False):
     if choice == "y":
         return {"decision": "approve"}
     if choice == "n":
         return {"decision": "reject"}
     if choice == "q":
         return None
+    if choice == "b":
+        # #378: 本批全部允许一次——仅 eligible 卡提供（batch_ok）；
+        # 内核另有防御（非 eligible 的 approve_batch 按单次放行处理）
+        if batch_ok:
+            return {"decision": "approve_batch"}
+        print("    当前审批不可批量允许（仅只读 execute 且本批 ≥2 张可入批）")
+        return _CLI_RETRY
     if choice == "a":
         return _cli_always_approve(inv, permission_state, _read)
     if choice == "e":
@@ -232,8 +270,15 @@ def cli_prompt_action(
     vault_path=None,
     workspace_root=None,
     review_note: str | None = None,
+    queue_pos: int = 0,
+    queue_total: int = 0,
+    batch_n: int = 0,
 ) -> dict | None:
-    """CLI 终端逐条审批，返回 modal 同构结果 dict。"""
+    """CLI 终端逐条审批，返回 modal 同构结果 dict。
+
+    #378: queue_pos/queue_total/batch_n = 并发审批队列上下文（位置标记 +
+    [b] 批量选项显隐；缺省 0 = 旧版选项行不变）。
+    """
     read = input_fn or input
 
     def _read(prompt: str) -> str | None:
@@ -249,18 +294,30 @@ def cli_prompt_action(
         vault_path=vault_path,
         workspace_root=workspace_root,
         review_note=review_note,
+        queue_pos=queue_pos,
+        queue_total=queue_total,
     )
     if header is not None:
         return header
+    # #378: [b] 选项仅当本卡 eligible 且本批 ≥2 张 eligible 卡时出现
+    batch_ok = False
+    if batch_n >= 2:
+        from src.approval_queue import is_batch_eligible
+
+        batch_ok = is_batch_eligible(inv)
+    choice_line = "    操作: [y]本次放行 [n]拒绝 [e]编辑参数 [a]始终允许(模式)"
+    if batch_ok:
+        choice_line += " [b]本批全部允许一次"
+    choice_line += "(q 放弃本轮) > "
     while True:
-        raw = _read(
-            "    操作: [y]本次放行 [n]拒绝 [e]编辑参数 [a]始终允许(模式)(q 放弃本轮) > "
-        )
+        raw = _read(choice_line)
         if raw is None:
             # #199: stdin 已耗尽 —— 安全拒绝，不裸抛 EOFError 杀回合（goal 不误 blocked）。
             print("    [安全拒绝] stdin 已结束，审批不可用，本操作未放行。")
             return {"decision": "reject"}
-        outcome = _cli_prompt_choice(raw.strip().lower(), inv, permission_state, _read)
+        outcome = _cli_prompt_choice(
+            raw.strip().lower(), inv, permission_state, _read, batch_ok=batch_ok
+        )
         if outcome is not _CLI_RETRY:
             return outcome
 
@@ -286,6 +343,13 @@ def cli_handle_interrupts(
       单向依赖：本模块 → streaming）。
     """
 
+    # #378 并发审批队列：本轮队列统计（总卡数 + 可批量允许卡数）→ 逐卡透传
+    # 位置标记与 [b] 选项显隐；seen 计数按弹卡序递增（collect 单线程串行调用）。
+    from src.approval_queue import queue_stats
+
+    stats = queue_stats(interrupts)
+    seen = {"n": 0}
+
     def prompt_with_note(inv):
         # #20/#21: proxy-review 注记（ask→说明；deny→一次性覆盖提示）
         if note is None:
@@ -296,6 +360,7 @@ def cli_handle_interrupts(
             )
         else:
             resolved_note = note
+        seen["n"] += 1
         return cli_prompt_action(
             inv,
             permission_state=permission_state,
@@ -303,6 +368,9 @@ def cli_handle_interrupts(
             vault_path=vault_path,
             workspace_root=workspace_root,
             review_note=resolved_note,
+            queue_pos=seen["n"],
+            queue_total=stats["total"],
+            batch_n=stats["batch"],
         )
 
     return streaming.collect_interrupt_decisions(

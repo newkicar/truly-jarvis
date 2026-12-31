@@ -65,6 +65,8 @@ JARVIS_JSON_TEMPLATE: dict = {
         "write_file": "ask",
         "edit_file": "ask",
         "delete": "ask",
+        # #378: 审批卡等待超时（秒）——超时自动拒绝并通知；≤0 = 禁用超时
+        "approval_timeout_seconds": 600,
     },
     "hooks": {"permission": []},
     # #376: 工作流角色子代理 dev/verify/merge 内置注册（assistant 模式子代理面），

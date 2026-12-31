@@ -213,10 +213,23 @@ class TurnPresenter:
             for interrupt in filtered
             for action in (getattr(interrupt, "value", None) or {}).get("action_requests", [])
         }
+        # #378 并发审批队列：本轮队列统计（总卡数 + 可批量允许卡数）→ 逐卡
+        # 透传位置标记与批量按钮显隐；seen 计数按弹卡序递增（collect 单 worker
+        # 线程串行调用，无竞态）。
+        from src.approval_queue import queue_stats
+
+        stats = queue_stats(filtered)
+        seen = {"n": 0}
 
         def ask_action(inv):
+            seen["n"] += 1
             return self.app.call_from_thread(
-                self.app._wait_modal_dismiss, inv, thread_id=self.thread_id
+                self.app._wait_modal_dismiss,
+                inv,
+                thread_id=self.thread_id,
+                queue_pos=seen["n"],
+                queue_total=stats["total"],
+                batch_n=stats["batch"],
             )
 
         return streaming.collect_interrupt_decisions(

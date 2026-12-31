@@ -556,6 +556,24 @@ class GuiPresenter:
         )
         return {"decision": "reject"}
 
+    def _queue_aware_ask(self, its, tid: str):
+        """#378: GUI 队列呈现包装——本轮 ≥2 张审批卡时逐卡前置「审批请求 k/N」
+        位置标记（瞬态 notify；排队呈现）；单卡静默（旧单卡路径不变，AC4）。
+        卡片来源标记（子代理名称/任务/worktree）由 ApprovalCard requester 行承载。"""
+        from src.approval_queue import queue_stats
+
+        stats = queue_stats(its)
+        seen = {"n": 0}
+        ask = self._ask_action or self._default_ask
+
+        def _ask(inv: Any) -> dict | None:
+            seen["n"] += 1
+            if stats["total"] >= 2:
+                self.bridge.notify.emit(f"审批请求 {seen['n']}/{stats['total']}", tid)
+            return ask(inv, tid)
+
+        return _ask
+
     def wake_parked(self, tid: str) -> int:
         """唤醒该线程停车中的审批卡片（= CardAsk 卡片「放弃」），
         使停止/重建路径能释放回合门；默认 _default_ask 无此属性 = no-op 返回 0。
@@ -722,7 +740,7 @@ class GuiPresenter:
                     user_input if user_input is not None else user_text,
                     handle_interrupts=lambda its: streaming.collect_interrupt_decisions(
                         its,
-                        lambda inv: (self._ask_action or self._default_ask)(inv, tid),
+                        self._queue_aware_ask(its, tid),
                         permission_state=rt.permission_state,
                         thread_id=tid,
                         on_always_approve=lambda n: b.notify.emit(
@@ -839,7 +857,7 @@ class GuiPresenter:
                     checkpoint_id=checkpoint_id,
                     handle_interrupts=lambda its: streaming.collect_interrupt_decisions(
                         its,
-                        lambda inv: (self._ask_action or self._default_ask)(inv, tid),
+                        self._queue_aware_ask(its, tid),
                         permission_state=rt.permission_state,
                         thread_id=tid,
                     ),

@@ -123,12 +123,17 @@ SIDE_THREADS_KEY = "side_threads"
 SIDE_PARENTS_KEY = "side_parents"
 
 # 子代理 HITL 审批三件套（#98 ①）：线程级子代理 pending 审批账本。
-# state["subagent_pending"] = 主线 tid -> 登记 dict
-# {"subagent_name", "task_desc", "payload", "ts"}：payload 为携带
+# state["subagent_pending"] = 主线 tid -> {sub_key: 登记 dict}（#378: 按子代理 id 索引，
+# 并发子代理并存不互相覆盖；旧扁平形状读侧兼容）
+# 登记 dict 形如 {"subagent_name", "task_desc", "payload", "ts"}：payload 为携带
 # requester 扩展的完整 interrupt payload，再水合（#41 对齐）时据此重建卡片，
 # 不必重跑子代理图。与 yolo/proxy/side 同惯例：纯内存、不落盘、重启即清；
 # 键缺失（旧 state 引用）时各查询函数安全回落，零行为变化。
 SUBAGENT_PENDING_KEY = "subagent_pending"
+
+# #378: 审批超时秒数（jarvis.json permissions.approval_timeout_seconds，缺省 600；
+# 显式 ≤0 = 禁用）。三前端等待审批时读取，超时按拒绝处理并通知主代理。
+APPROVAL_TIMEOUT_KEY = "approval_timeout_seconds"
 
 
 def _match_pattern(pattern: str, value: str) -> bool:
@@ -422,26 +427,76 @@ def side_child(state: dict, main_tid: str) -> str | None:
                 return side
     return None
 
-def subagent_pending_set(state: dict, thread_id: str, entry: dict) -> None:
-    """在主线线程登记一条 pending 子代理审批（幂等，同 tid 覆盖）。
+def _pending_bucket(state: dict, thread_id: str) -> dict:
+    """#378: 取主线线程的 pending 桶（{sub_key: entry} 嵌套形状）。
+
+    旧扁平形状（迁移前 state：{tid: entry}）读侧兼容——识别为单条目桶
+    （键 ""）；脏值 → 空桶（不炸调用方）。
+    """
+    pending = state.get(SUBAGENT_PENDING_KEY)
+    if not isinstance(pending, dict):
+        return {}
+    bucket = pending.get(str(thread_id or ""))
+    if not isinstance(bucket, dict):
+        return {}
+    # 嵌套桶：值皆 entry dict（含 subagent_name/payload 键）；旧扁平：值皆标量/payload
+    if bucket and all(
+        isinstance(v, dict) and ("subagent_name" in v or "payload" in v)
+        for v in bucket.values()
+    ):
+        return bucket
+    if bucket:
+        return {"": bucket}
+    return {}
+
+
+def _approval_timeout_seconds(permissions: dict | None) -> float:
+    """#378: 超时配置解析（委托 approval_queue 单一真源；导入失败回落缺省）。"""
+    try:
+        from src.approval_queue import approval_timeout_seconds
+
+        return approval_timeout_seconds(permissions)
+    except Exception:  # noqa: BLE001 — 配置解析故障不得阻断 agent 构建
+        return 600.0
+
+
+def subagent_pending_set(
+    state: dict, thread_id: str, entry: dict, sub_key: str | None = None
+) -> None:
+    """在主线线程登记一条 pending 子代理审批（#378: 按子代理 id 索引）。
 
     entry 形如 {"subagent_name", "task_desc", "payload", "ts"}；payload 是
     完整 interrupt payload（含 requester），供再水合重建卡片。空 id 为 no-op。
+    sub_key 缺省取 entry 的 subagent_name（旧调用方兼容）；同 sub_key 幂等覆盖，
+    不同子代理并存不互相覆盖（并发审批队列的地基）。
     """
     tid = str(thread_id or "")
     if not tid:
         return
-    state.setdefault(SUBAGENT_PENDING_KEY, {})[tid] = dict(entry or {})
+    entry = dict(entry or {})
+    key = str(sub_key) if sub_key is not None else str(entry.get("subagent_name") or "")
+    state.setdefault(SUBAGENT_PENDING_KEY, {}).setdefault(tid, {})[key] = entry
 
 
-def subagent_pending_clear(state: dict, thread_id: str) -> None:
-    """注销主线线程的 pending 子代理审批（幂等，缺失不报错）。空 id 为 no-op。"""
+def subagent_pending_clear(state: dict, thread_id: str, sub_key: str | None = None) -> None:
+    """注销 pending 子代理审批（幂等，缺失不报错）。空 id 为 no-op。
+
+    sub_key 给出 → 只清该子代理条目；None → 全清该线程（旧语义）。
+    """
     tid = str(thread_id or "")
     if not tid:
         return
     pending = state.get(SUBAGENT_PENDING_KEY)
-    if isinstance(pending, dict):
+    if not isinstance(pending, dict):
+        return
+    if sub_key is None:
         pending.pop(tid, None)
+        return
+    bucket = pending.get(tid)
+    if isinstance(bucket, dict):
+        bucket.pop(str(sub_key), None)
+        if not bucket:
+            pending.pop(tid, None)
 
 
 def subagent_pending_active(state: dict, thread_id: str) -> bool:
@@ -450,18 +505,45 @@ def subagent_pending_active(state: dict, thread_id: str) -> bool:
     if not tid:
         return False
     pending = state.get(SUBAGENT_PENDING_KEY)
-    return bool(isinstance(pending, dict) and tid in pending)
+    if not isinstance(pending, dict) or tid not in pending:
+        return False
+    return bool(_pending_bucket(state, tid))
 
 
-def subagent_pending_entry(state: dict, thread_id: str) -> dict | None:
-    """主线线程的 pending 登记条目；无登记 -> None。"""
+def subagent_pending_entries(state: dict, thread_id: str) -> dict[str, dict]:
+    """#378: 主线线程全部 pending 条目（{sub_key: entry}；无登记 -> {}）。"""
+    tid = str(thread_id or "")
+    if not tid:
+        return {}
+    return dict(_pending_bucket(state, tid))
+
+
+def subagent_pending_entry(
+    state: dict, thread_id: str, sub_key: str | None = None
+) -> dict | None:
+    """主线线程的 pending 登记条目；无登记 -> None。
+
+    sub_key 给出 → 该子代理条目；None → ts 最新一条（proxy_reviewer 单数消费面，
+    并发多卡时取最近登记者）。
+    """
     tid = str(thread_id or "")
     if not tid:
         return None
-    pending = state.get(SUBAGENT_PENDING_KEY)
-    if isinstance(pending, dict):
-        return pending.get(tid)
-    return None
+    bucket = _pending_bucket(state, tid)
+    if not bucket:
+        return None
+    if sub_key is not None:
+        return bucket.get(str(sub_key))
+    newest: dict | None = None
+    newest_ts = float("-inf")
+    for entry in bucket.values():
+        try:
+            ts = float(entry.get("ts", 0) or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts >= newest_ts:
+            newest, newest_ts = entry, ts
+    return newest
 
 
 def current_turn_tid(state: dict) -> str:
@@ -882,6 +964,7 @@ def build_permission_interrupts(
         SIDE_THREADS_KEY: set(),
         SIDE_PARENTS_KEY: {},
         SUBAGENT_PENDING_KEY: {},
+        APPROVAL_TIMEOUT_KEY: _approval_timeout_seconds(permissions),
         EXTRA_RULE_TOOLS_KEY: (),
         DYNAMIC_TOOLS_KEY: (),
         PROXY_REVIEW_KEY: proxy_review if isinstance(proxy_review, dict) else {},

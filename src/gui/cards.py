@@ -101,12 +101,15 @@ class ApprovalCard(QFrame):
 
         if requester:
             # ①c: 子代理请求方行（卡片显示请求来源，不只是工具名）；主线请求无此行
+            # #378: 追加 worktree 绑定标记（@ 路径；无绑定不显示）
             rn = str(requester.get("subagent_name") or "子代理")
             rd = str(requester.get("task_desc") or "")
+            rw = str(requester.get("worktree") or "")
             rlab = QLabel(
-                "请求方: {}（子代理）{}".format(
+                "请求方: {}（子代理）{}{}".format(
                     _soft_break(rn[:40], 48),
                     (" · " + _soft_break(rd[:40], 48)) if rd else "",
+                    (" @ " + _soft_break(rw[:60], 60)) if rw else "",
                 )
             )
             rlab.setObjectName("card-label")
@@ -444,12 +447,23 @@ class CardAsk:
         self._cards[card_id] = cs
         self._bridge.notify.emit(f"等待审批 {inv.name}…", tid)
 
+        # #378: first-settled-wins 守卫——超时自动拒绝后，旧卡片的迟到点击被忽略
+        # （worker 已消费结果；无守卫时 cs.result 会被陈旧决策覆写，且
+        # on_decision 与 wake_parked 的既有竞态窗口一并消除）
+        settled = {"done": False}
+
         def on_decision(result: dict) -> None:
+            if settled["done"]:
+                return
+            settled["done"] = True
             cs.result = result
             self._bridge.focus_input.emit(tid)
             cs.event.set()
 
         def on_abandon() -> None:
+            if settled["done"]:
+                return
+            settled["done"] = True
             cs.result = None
             self._bridge.focus_input.emit(tid)
             cs.event.set()
@@ -472,9 +486,31 @@ class CardAsk:
         )
         with self._park_lock:
             self._parked.setdefault(tid, []).append((cs, on_abandon, payload))
+        # #378 AC3: 审批超时（permissions.approval_timeout_seconds，缺省 600s、
+        # ≤0 禁用；permission_state 已由 build_permission_interrupts 注入解析值）
+        # ——超时自动拒绝 + 通知（主代理收到 reject 标记、子代理任务以失败
+        # 结果回主会话；通知面向用户）。
+        from src.approval_queue import approval_timeout_seconds
+
+        timeout_s = approval_timeout_seconds(
+            getattr(self._runtime, "permission_state", None)
+        )
         try:
             self._bridge.create_card.emit(tid, payload, card_id)
-            cs.event.wait()
+            expired = False
+            if timeout_s > 0:
+                expired = not cs.event.wait(timeout=timeout_s)
+            else:
+                cs.event.wait()
+            if expired:
+                settled["done"] = True
+                cs.result = {"decision": "reject"}
+                try:
+                    self._bridge.notify.emit(
+                        f"审批超时（{timeout_s:.0f}s），已自动拒绝：{inv.name}", tid
+                    )
+                except Exception:  # noqa: BLE001 — 通知失败不影响拒绝决策
+                    pass
         finally:
             with self._park_lock:
                 entries = self._parked.get(tid)
