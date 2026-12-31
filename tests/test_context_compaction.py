@@ -13,6 +13,29 @@ from src.context_compaction import (
     build_compaction_middleware,
 )
 
+# #360: nudge 校验要求七节 + Work State 三子节标题齐全；fake 模型返回固定
+# 合模板摘要，使既有行为测试不被 nudge 重试干扰（nudge 本身由
+# tests/test_issue360_compaction_shape.py 单独覆盖）。
+VALID_SUMMARY = """## Objective
+- （none）
+## Requirements
+- （none）
+## Decisions
+- （none）
+## Work State
+### Completed
+- （none）
+### Active
+- （none）
+### Blocked
+- （none）
+## Next Move
+1. （none）
+## Relevant Files
+- （none）
+## Important Context
+- （none）"""
+
 
 class _FakeModel:
     def __init__(self, profile=None):
@@ -28,11 +51,11 @@ class _FakeModel:
 
     def invoke(self, prompt, config=None, **kwargs):
         self.calls.append(prompt)
-        return SimpleNamespace(text="SUMMARY-%d" % len(self.calls))
+        return SimpleNamespace(text="SUMMARY-%d\n%s" % (len(self.calls), VALID_SUMMARY))
 
     async def ainvoke(self, prompt, config=None, **kwargs):
         self.acalls.append(prompt)
-        return SimpleNamespace(text="ASYM-%d" % len(self.acalls))
+        return SimpleNamespace(text="ASYM-%d\n%s" % (len(self.acalls), VALID_SUMMARY))
 
 
 class _FakeBackend:
@@ -134,12 +157,13 @@ def test_factory_default():
     assert mw._lc_helper.keep == ("messages", 6)
 
 
-# ---- 工厂：profile 带 int max_input_tokens → fraction 0.85/0.10
+# ---- 工厂：profile 带 int max_input_tokens → trigger fraction 0.85；
+# #360 起 keep 不再用 fraction 0.10 比例窗，统一 ("messages", keep_recent 默认 6)
 def test_factory_profile_fraction():
     model = _FakeModel(profile={"max_input_tokens": 131072})
     mw = build_compaction_middleware(model, _FakeBackend())
     assert mw._lc_helper.trigger == ("fraction", 0.85)
-    assert mw._lc_helper.keep == ("fraction", 0.10)
+    assert mw._lc_helper.keep == ("messages", 6)
 
 
 # ---- 工厂：auto>0 → trigger=("tokens", N)
