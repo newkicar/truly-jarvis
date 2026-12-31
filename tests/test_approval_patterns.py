@@ -162,7 +162,7 @@ def test_validate_file_edit():
 # --- #362 打磨（裁定 3）：deny_conflict——待存模式与既有 deny 规则相交判定 ---
 # 双向 fnmatch 偏 fail-safe（两侧皆 glob 的完全判定不可行，检出即拒存）。
 
-def test_deny_conflict_direction_denysqlaw_swallowed_by_pattern():
+def test_deny_conflict_new_pattern_swallows_deny_target():
     """方向 1：fnmatch(D, pattern)——新模式吞掉 deny 目标（复现面核心例）。"""
     # "git status --short"（deny 目标）被 "git status *" 覆盖 → 冲突
     assert deny_conflict("git status *", {"git status --short": "deny"}) is True
@@ -170,7 +170,7 @@ def test_deny_conflict_direction_denysqlaw_swallowed_by_pattern():
     assert deny_conflict("src/**", {"src/secret.md": "deny"}) is True
 
 
-def test_deny_conflict_direction_pattern_covers_denyslaw_as_glob():
+def test_deny_conflict_pattern_glob_covers_deny_target():
     """方向 2：fnmatch(pattern, D)——deny 目标被新模式形态覆盖（反向例）。
 
     D="x?z" 作 glob 命中 name="xyz"；反向 fnmatch("x?z", "xyz") 为 False——
