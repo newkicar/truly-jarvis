@@ -45,6 +45,9 @@ JARVIS_JSON_TEMPLATE: dict = {
         #   "qwen": {"match": "qwen*", "prompt_suffix": "- 家族微调一行",
         #            "defaults": {"reasoning_effort": "low"}}
         # }
+        # 已知边界：defaults 的 reasoning_effort / context_limit 会被配置解析
+        # 默认值遮蔽（load_config 恒填 high / 131072），temperature 可达；
+        # 详见 src/model_profiles.py「已知边界」。
     },
     # 知识库（可选）：填路径启用 /vault/；留空 "" 或删除本键 = 无知识库。
     # 兼容旧键 obsidian_vault（knowledge_base 优先）。

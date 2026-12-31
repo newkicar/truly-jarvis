@@ -110,14 +110,22 @@ def _apply_reasoning(model: Any, reasoning: str | None, notes: list[str]) -> Non
 
 
 def _profile_note(model_id: str, config: Any) -> str | None:
-    """#358: /model 切换后档案重匹配说明（无档案/无后缀/解析失败 = None）。"""
+    """#358: /model 切换后档案重匹配说明（无档案/无后缀/解析失败 = None）。
+
+    #358 打磨（N3）：live/rebuild 切换的 harness 注册内容仅内置家族（冻结单参
+    seam，传不了 config）——用户覆盖档案的后缀不进本次注册，故用户覆盖态加
+    「重启后完整生效」限定；内置家族态（注册内容即内置后缀，如 mimo）措辞
+    「已生效」本就属实，保持不变。
+    """
     try:
         from src.model_profiles import resolve_model_profile
 
-        prof, _source = resolve_model_profile(model_id, config)
-        if prof.prompt_suffix:
-            return f"模型档案 {prof.name} 已生效"
-        return None
+        prof, source = resolve_model_profile(model_id, config)
+        if not prof.prompt_suffix:
+            return None
+        if source == "用户覆盖":
+            return f"模型档案 {prof.name}（用户覆盖）已匹配，重启后完整生效"
+        return f"模型档案 {prof.name} 已生效"
     except Exception:  # noqa: BLE001 - 档案解析失败不阻断切换
         return None
 
@@ -145,8 +153,10 @@ def live_switch(
     try:
         # 惰性 import：agent.py 模块级 import 本模块，不能在模块加载时反 import。
         # harness 注册幂等（agent._HARNESS_REGISTERED），为新模型补注册。
-        # #358: 单参调用（冻结 seam `_fake(name)`）——live 路径只重匹配内置家族；
-        # 用户档案（model.profiles）在 build/rebuild 时经 config 生效（见 switch_model）。
+        # #358（N2 如实）：单参调用（冻结 seam `_fake(name)` 所限）——live 切换的
+        # 注册内容 = 新模型的**内置家族**重匹配；用户档案（model.profiles）后缀
+        # 不进本次注册，需该模型成为 jarvis.json 配置模型并重启（build_agent 带
+        # config 注册）后才完整生效。
         from src.agent import _register_jarvis_harness
 
         _register_jarvis_harness(name)
@@ -197,8 +207,11 @@ def switch_model(
             jump_in_registry=rebuild_ctx.jump_in_registry,
             profile_spec=rebuild_ctx.profile_spec,
         )
-        # build_agent 内部已经 _register_harness(config, ...) 注册过新模型（含用户档案）；
-        # 此处单参补注册保持冻结 seam `_fake(name)` 兼容（dedup 幂等，无重复注册）。
+        # #358（N2 如实）：build_agent 内部 _register_harness(config, ...) 注册的
+        # 是 config.model_id（切换前的**旧**模型，含用户档案）；新模型键由此处单参
+        # 补注册（冻结 seam `_fake(name)` 所限，传不了 config）= 仅内置家族内容
+        # （dedup 幂等，无重复注册）。新模型的用户档案同样要等其成为配置模型并
+        # 重启后才完整生效。
         _register_jarvis_harness(name)
         text = f"live 切换不可用，已重建 agent 并切换模型至 {name}{tier_note}，会话内生效"
         if rnotes:

@@ -230,6 +230,68 @@ def test_make_model_profile_key_uses_resolved_context_limit():
     assert m.profile.get("max_input_tokens") == 65536
 
 
+def test_make_model_known_boundary_profile_defaults_shadowed_by_load_config():
+    """已知边界钉死测试（N1，shadow）：load_config 恒填默认值遮蔽档案 defaults。
+
+    档案 defaults = {reasoning_effort: low, context_limit: 50000, temperature: 0.3}
+    时，经 load_config 构建的 Config：reasoning_effort 恒 "high"（config.py 模型段
+    缺省）、context_limit 恒 131072（config.py 顶层缺省）→ 二者进入
+    resolve_param_defaults 的 explicit 层，档案同名两项被遮蔽；temperature 无全局
+    默认（None = 不传）→ 档案 0.3 可达。本测试钉死现状（已知边界，非 bug 宣称）；
+    根治 = Config 字段「未设置」哨兵语义（product decision，follow-up，见
+    src/model_profiles.py docstring「已知边界」与 README 档案段）。
+    """
+    import json
+    import os
+    from pathlib import Path
+
+    from src.agent import _make_model
+    from src.config import load_config
+
+    base = Path(os.getcwd()) / ".scratch" / "test_mp_profiles" / "shadow_boundary"
+    os.makedirs(base, exist_ok=True)
+    (base / "jarvis.json").write_text(
+        json.dumps(
+            {
+                "model": {
+                    "profiles": {
+                        "qwen": {
+                            "match": "qwen*",
+                            "defaults": {
+                                "reasoning_effort": "low",
+                                "context_limit": 50000,
+                                "temperature": 0.3,
+                            },
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (base / ".env").write_text(
+        "BASE_URL: https://fake/v1\nAPI_KEY: sk\nMODEL_ID: qwen3.8-27b\nTAVILY_KEY: tvly\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(
+        project_root=base,
+        env_overrides={
+            "BASE_URL": "https://fake/v1",
+            "API_KEY": "sk",
+            "MODEL_ID": "qwen3.8-27b",
+            "TAVILY_KEY": "tvly",
+        },
+    )
+    # 前提：档案确实解析到（match 命中 qwen 家族）
+    assert cfg.model_profiles.get("qwen", {}).get("match") == "qwen*"
+    model = _make_model(cfg)
+    # reasoning_effort / context_limit：被 load_config 恒填默认遮蔽（档案 low / 50000 不可达）
+    assert model.reasoning_effort == "high"
+    assert model.profile["max_input_tokens"] == 131072
+    # temperature：无全局默认，档案 0.3 可达
+    assert model.temperature == 0.3
+
+
 # ---------------------------------------------------------------- 注册表内省
 
 
@@ -373,12 +435,14 @@ def test_register_jarvis_harness_config_kwarg_default_none():
 
 
 def test_model_switch_profile_note_for_mimo():
-    """/model 切到 mimo → 档案说明提示已生效（有后缀）。"""
+    """/model 切到 mimo → 内置家族态：「已生效」属实（N3：无「重启」限定词）。"""
     from src.model_switch import _profile_note
 
     note = _profile_note("mimo-v2.5", None)
     assert note is not None
     assert "mimo" in note
+    assert "已生效" in note
+    assert "重启" not in note  # 内置家族：注册内容即内置后缀，即时生效
 
 
 def test_model_switch_profile_note_none_for_generic():
@@ -388,12 +452,15 @@ def test_model_switch_profile_note_none_for_generic():
 
 
 def test_model_switch_profile_note_user_override():
+    """用户覆盖态（N3）：live 注册内容仅内置 → note 带「重启后完整生效」限定。"""
     from src.model_switch import _profile_note
 
     cfg = _Cfg({"qwen": {"match": ["qwen*"], "prompt_suffix": "U"}})
     note = _profile_note("qwen3.8-27b", cfg)
     assert note is not None
     assert "qwen" in note
+    assert "用户覆盖" in note
+    assert "重启后完整生效" in note
 
 
 def test_live_switch_re_registers_new_model(monkeypatch):

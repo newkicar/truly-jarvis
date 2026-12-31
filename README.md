@@ -121,7 +121,9 @@ jarvis -n
 （generic 兜底 = 行为与旧版一致）。切换模型（`/model`）自动重匹配；启动日志与
 `/doctor` 显示当前档案。用户可在 `jarvis.json` 的 `model.profiles` 覆盖同名内置或
 新增档案（条目 `{match, prompt_suffix, tool_description_overrides, defaults}`）；
-参数优先级：用户显式 > 档案 defaults > 全局默认。
+参数优先级：用户显式 > 档案 defaults > 全局默认。已知边界：档案 `defaults` 的
+reasoning_effort / context_limit 两项会被配置解析默认值遮蔽（temperature 可达），
+详见 `src/model_profiles.py`「已知边界」。
 
 ---
 

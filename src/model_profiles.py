@@ -27,6 +27,16 @@ src.agent MUSE_HARNESS_EXTRA 特例承载（冻结面），本档案不重复收
   用户显式（jarvis.json model 段 / /model 档位参数 / Config 字段）
   > 家族档案 defaults（本模块）
   > 全局默认（DEFAULT_REASONING_EFFORT / DEFAULT_CONTEXT_LIMIT / 温度不传）
+
+已知边界（钉死测试 test_make_model_known_boundary_profile_defaults_shadowed_by_load_config）：
+  load_config 对 reasoning_effort / context_limit 恒填默认值（high / 131072，
+  config.py 模型段与顶层解析），二者经 Config 字段进入 resolve_param_defaults
+  的 explicit 层 → 档案 defaults 的同名两项在 _make_model 构建路径被遮蔽；
+  temperature 无全局默认（None = 不传）→ 档案值可达。
+  对照：/model 档位的 _resolve_tier 回落链（显式参数 > 候选默认 > 档案默认 >
+  配置默认）中档案 reasoning_effort 默认可达——重启后 /model 切到档案模型时
+  档案档位生效（_make_model 构建路径仍遮蔽）。
+  根治方向 = Config 字段「未设置」哨兵语义（product decision，follow-up）。
 """
 
 from __future__ import annotations
