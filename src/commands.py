@@ -2208,10 +2208,15 @@ def list_snapshots() -> str:
 
 
 def diff_review(file: str | None = None) -> str:
-    """Issue #110: /diff 会话文件变更审查——工作区 vs 最近一次 /snapshot 基线。
+    """Issue #110: /diff 会话文件变更审查——工作区 vs 最近一条快照行基线。
+
+    基线 = 最新一条快照行（rows[-1]，从旧到新排序）：手动 /snapshot、回合边界
+    自动快照（jarvis-auto，#361）与撤回前备份（jarvis-undo-pre）行均会成为基线；
+    snapshot.auto 开启时回合边界自动建行，「无基线」态通常仅现于非 git 项目或
+    首次快照前——此时返回指路文案引导先 /snapshot 建立基线。
 
     无参 = 文件级 M/A/D 清单（含未跟踪）；带文件 = 单文件 diff
-    （复用 diff_view.aligned_diff 内核，零新 diff 逻辑）。无基线 → 指路 /snapshot。
+    （复用 diff_view.aligned_diff 内核，零新 diff 逻辑）。
     """
     root = project_root().resolve()
     rows = time_travel.list_snapshots(root)
