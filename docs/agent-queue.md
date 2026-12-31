@@ -7,8 +7,8 @@
 
 | Worktree | 泳道 | Issue | 依赖（前置，均已合入） | 状态 |
 |---|---|---|---|---|
-| `wt-376-roles` | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🟡 PR #390（head `fb9bb22`），独立验证中 |
-| `wt-377-isolation` | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🔴 #377 验证 FAIL（`..` 穿越安全缺陷 + ubuntu CI），开发 Agent 修复中；修后复验 |
+| `wt-376-roles` | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🟢 验证 **PASS @ 5f0f3e6**（rebase 后重绑），CI lint/test-windows ✓、test(3.12) pending → 合并待确认 |
+| `wt-377-isolation` | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🔵 修复完成（head `e28468e`：`..` 穿越收口 + ubuntu 夹具中立 + RULES `path-compare-normalize`）→ 复验中 |
 | 无（队列管理） | C：合并 | #379 合并队列 + PR/CI 状态工具 | #376 + #377 + #378 + #364 | ⬜（最后做） |
 
 ## 执行顺序
@@ -38,7 +38,9 @@
 
 | Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
 |---|---|---|---|---|---|
-| #376 | [#390](https://github.com/newkicar/truly-jarvis/pull/390)（head `fb9bb22`） | — | 验证中 | 新套件 23 过；全量 4505 过/0 失败（2 个 GUI 退出期 native 崩为预存族） | subagent_hitl/config_agents 无 SURFACE_MANIFEST 条目（预存缺口）；`gh pr merge` 命令级拦截归 #379 |
-| #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `22f2153`） | — | **FAIL @ 22f2153**（`..` 路径穿越绕过隔离 + ubuntu 夹具盘符硬编码）→ 修复中 | AC①③④⑤ 冒烟过；test_worktrees 46 过；ubuntu CI 6 failed | 修复后复跑穿越探针复核 |
+| #376 | [#390](https://github.com/newkicar/truly-jarvis/pull/390)（head `5f0f3e6`，rebase 自 fb9bb22） | — | **PASS @ 5f0f3e6**（复验重绑；range-diff 证逐字节等价） | 新套件 23 过；AC 抽查 41/41；全量 4505 过/0 失败 | CI test(3.12) pending（预存 #391 竞态族）；subagent_hitl/config_agents 无 SURFACE_MANIFEST 条目 |
+| #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `e28468e`，修复自 22f2153） | — | 上轮 FAIL @ 22f2153（`..` 穿越 + ubuntu CI）→ 修复完成，**复验中** | test_worktrees 53 过（Windows）/49 过（WSL Linux 实测）；冻结 51 过 | 复验确认穿越三形态全拒 + 不误伤 + 台账落地 |
 | #378 | — | — | — | — | — |
 | #379 | — | — | — | — | — |
+
+> 新发现预存缺陷：**#391** capture_subagent_middleware 并发 patch/restore 竞态（#364 族，needs-triage，含复现脚本）——阻塞 evals CI 的无关 PR，不属本批引入。
