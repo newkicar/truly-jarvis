@@ -55,6 +55,8 @@ GLOBAL_DEFAULTS: dict = {
         "tool_result_limit_kb": 64,
         "read_file_block_above_mb": 10,
         "checkpoint_warn_gb": 1,
+        "edit_feedback": True,
+        "edit_feedback_max": 10,
     },
     "goals": {"max_turns": 200},
     "tui": {"copy_on_select": True},
@@ -321,6 +323,10 @@ class Config:
     execution_read_file_block_above_mb: int = 10
     # #144 P0 护栏套件模块 D：checkpoint 库高水位报警阈值（GB；finalize_turn 每步只读 stat + /doctor 展示；只报警不 GC）
     execution_checkpoint_warn_gb: int = 1
+    # #357: 编辑后自动格式化 + 单文件检查反馈（jarvis.json execution 段；
+    # edit_file/write_file 成功结果尾附「[自动检查]」小节）；off = 不挂中间件 = 行为与现状一致
+    execution_edit_feedback: bool = True
+    execution_edit_feedback_max: int = 10
     # #345 第二步：memory 注入模式（jarvis.json memory.inject）——index=缺省只常驻索引
     # （全文由模型 read_file /memories/ 按需读）；full=逃生门恢复旧行为（deepagents
     # memory= 全文常驻注入）
@@ -669,6 +675,17 @@ def load_config(  # noqa: C901
         logging.warning("execution.checkpoint_warn_gb 非整数，回落默认 1: %r", execution_cfg.get("checkpoint_warn_gb"))
         checkpoint_warn_gb = 1
     checkpoint_warn_gb = max(1, min(checkpoint_warn_gb, 4096))
+    # #357: 编辑后自动格式化 + 单文件检查反馈（两键均可 jarvis.json execution 段覆盖）
+    edit_feedback = execution_cfg.get("edit_feedback", True)
+    if not isinstance(edit_feedback, bool):
+        logging.warning("execution.edit_feedback 非布尔，回落默认 True: %r", edit_feedback)
+        edit_feedback = True
+    try:
+        edit_feedback_max = int(execution_cfg.get("edit_feedback_max", 10))
+    except (TypeError, ValueError):
+        logging.warning("execution.edit_feedback_max 非整数，回落默认 10: %r", execution_cfg.get("edit_feedback_max"))
+        edit_feedback_max = 10
+    edit_feedback_max = max(1, min(edit_feedback_max, 50))
 
     # #346: 工作模式（顶层 mode；非法值告警回落 assistant——不炸启动）
     mode_raw = data.get("mode", "assistant")
@@ -858,6 +875,8 @@ def load_config(  # noqa: C901
         execution_tool_result_limit_kb=tool_result_limit_kb,
         execution_read_file_block_above_mb=read_file_block_above_mb,
         execution_checkpoint_warn_gb=checkpoint_warn_gb,
+        execution_edit_feedback=edit_feedback,
+        execution_edit_feedback_max=edit_feedback_max,
         tui=tui_cfg,
         model_image_input=str(model_cfg.get("image_input", "auto")),
         reasoning_passthrough=reasoning_passthrough,

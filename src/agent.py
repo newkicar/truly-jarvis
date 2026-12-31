@@ -1053,6 +1053,10 @@ def _build_middleware_stack(
         **({} if not getattr(config, "instructions_nested", True) else {
             "nested_instructions": _build_nested_instructions_middleware(config, permission_state),
         }),
+        # #357: 编辑后自动格式化 + 单文件检查反馈（execution.edit_feedback 缺省开；off = 缺键 = 槽跳过 = 现状行为）
+        **({} if not getattr(config, "execution_edit_feedback", True) else {
+            "edit_feedback": _build_edit_feedback_middleware(config),
+        }),
         # guards dict 六件（#181 诚实 seam，_build_guard_middlewares 原样）：
         # result_guard / media_guard / inbox_snapshot / deprecated_guard /
         # system_context_enforcer / vault_guard（None 值 = 该槽跳过）
@@ -1092,6 +1096,13 @@ def _build_nested_instructions_middleware(config, permission_state):
     from src.nested_instructions import NestedInstructionsMiddleware
 
     return NestedInstructionsMiddleware(config, permission_state)
+
+
+def _build_edit_feedback_middleware(config):
+    """#357: 编辑反馈实例（仅主代理；无状态，config 构造后不变）。"""
+    from src.edit_feedback import EditFeedbackMiddleware
+
+    return EditFeedbackMiddleware(config)
 
 
 def _build_system_prompt(config, profile_spec, memory_index_text: str = "", mode: str = "assistant"):
