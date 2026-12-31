@@ -16,6 +16,7 @@ from src.tui import (
     EditParamsModal,
     GoalChangeModal,
     ModalTextArea,
+    PatternModal,
     PermissionModal,
     PrefixModal,
     ReportModal,
@@ -166,20 +167,38 @@ async def test_prefix_modal_layout_and_input() -> None:
 
 
 @pytest.mark.asyncio
-async def test_permission_modal_s_opens_prefix_modal_for_execute() -> None:
-    """execute 按 s → PrefixModal；Esc 取消回审批；文件工具 s → 直接完成。"""
+async def test_pattern_modal_layout_and_input() -> None:
+    """#362: PatternModal 预填建议模式 + 按钮行 + 聚焦输入框。"""
+    async def check(host, pilot) -> None:
+        inp = host.screen.query_one("#pattern_input", Input)
+        assert inp.value == "git status *"
+        assert inp.select_on_focus is False, "模式框须 select_on_focus=False（消灰选）"
+        assert host.screen.query_one("#btn_pattern_ok", Button).visible
+        assert host.screen.query_one("#btn_pattern_cancel", Button).visible
+
+    await _mount_and_check(PatternModal("git status *", "execute"), check)
+
+
+@pytest.mark.asyncio
+async def test_permission_modal_s_opens_pattern_modal_for_execute() -> None:
+    """#362: execute 按 s → PatternModal（模式确认）；Esc 取消回审批；
+    文件工具无 pattern_hint → 按 s 提示不可学习、不弹二级 Modal。"""
     host = _start()
     cm = host.run_test(size=(80, 24))
     pilot = await cm.__aenter__()
     try:
-        host.push_screen(PermissionModal(_inv("execute", "git log --oneline", {"command": "git log --oneline"})))
+        host.push_screen(
+            PermissionModal(
+                _inv("execute", "git log --oneline", {"command": "git log --oneline"}),
+                pattern_hint="git log *",
+            )
+        )
         await pilot.pause()
         await pilot.press("s")
         await pilot.pause()
-        assert isinstance(host.screen, PrefixModal), "execute 应按 s 弹 PrefixModal"
-        inp = host.screen.query_one("#prefix_input", Input)
-        assert pilot.app.focused is inp, f"PrefixModal 打开应聚焦 #prefix_input（got {pilot.app.focused!r}）"
-        assert inp.select_on_focus is False, "前缀框须 select_on_focus=False（消灰选）"
+        assert isinstance(host.screen, PatternModal), "execute 应按 s 弹 PatternModal"
+        inp = host.screen.query_one("#pattern_input", Input)
+        assert pilot.app.focused is inp, f"PatternModal 打开应聚焦 #pattern_input（got {pilot.app.focused!r}）"
         # 取消（Esc）→ 回到审批 Modal
         await pilot.press("escape")
         await pilot.pause()
@@ -187,11 +206,134 @@ async def test_permission_modal_s_opens_prefix_modal_for_execute() -> None:
 
         host.screen.dismiss()
         await pilot.pause()
+        # 文件工具无建议（危险/越界同路径）→ s 不弹二级 Modal、留在审批
         host.push_screen(PermissionModal(_inv("write_file", "/tmp/x.py", {"file_path": "/tmp/x.py"})))
         await pilot.pause()
         await pilot.press("s")
         await pilot.pause()
-        assert not isinstance(host.screen, PermissionModal), "文件工具 s 应直接完成（无二级 Modal）"
+        assert isinstance(host.screen, PermissionModal), "无模式建议时文件工具 s 不应弹二级 Modal"
+    finally:
+        host.exit()
+        await pilot.pause()
+        await cm.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_pattern_modal_quan_dismisses_star_sentinel() -> None:
+    """#362 打磨（裁定 1）：PatternModal 输入「全」→ dismiss("*") 哨兵
+    （镜像 CLI _cli_read_pattern / GUI _confirm_pattern 语义）；提示行须宣传「全」。"""
+    results: list = []
+    host = _start()
+    cm = host.run_test(size=(80, 24))
+    pilot = await cm.__aenter__()
+    try:
+        host.push_screen(PatternModal("git status *", "execute"), results.append)
+        await pilot.pause()
+        hint = host.screen.query_one("#pattern_hint", Label).content
+        assert "全" in hint, f"提示行须宣传「全」整工具逃生门：{hint!r}"
+        host.screen.query_one("#pattern_input", Input).value = "全"
+        host.screen.query_one("#btn_pattern_ok", Button).press()
+        await pilot.pause()
+        assert results == ["*"], "「全」应 dismiss \"*\" 哨兵"
+    finally:
+        host.exit()
+        await pilot.pause()
+        await cm.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_permission_modal_quan_whole_tool_decision_shape() -> None:
+    """#362 打磨（裁定 1）：审批卡 s → PatternModal 输入「全」→ 确认 →
+    决策形状 == {"decision": "always_approve", "prefix": "*"}（与 CLI/GUI 逐字一致）。"""
+    captured: list = []
+    host = _start()
+    cm = host.run_test(size=(80, 24))
+    pilot = await cm.__aenter__()
+    try:
+        host.push_screen(
+            PermissionModal(
+                _inv("execute", "git log --oneline", {"command": "git log --oneline"}),
+                pattern_hint="git log *",
+            ),
+            captured.append,
+        )
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        assert isinstance(host.screen, PatternModal)
+        host.screen.query_one("#pattern_input", Input).value = "全"
+        host.screen.query_one("#btn_pattern_ok", Button).press()
+        await pilot.pause()
+        await pilot.pause()
+        assert captured == [{"decision": "always_approve", "prefix": "*"}], (
+            "「全」决策形状须镜像 CLI（_cli_pattern_decision "*"→prefix）与 GUI（_confirm_pattern）"
+        )
+    finally:
+        host.exit()
+        await pilot.pause()
+        await cm.__aexit__(None, None, None)
+
+
+def test_quan_decision_persists_whole_tool_allow(monkeypatch) -> None:
+    """#362 打磨（裁定 1）端到端：「全」决策形状 → commands.always_approve 持久化
+    内核 → 整工具 allow 落 state + dump 载荷（与 CLI/GUI「全」同一存储形状）。"""
+    from pathlib import Path
+
+    import src.commands as cmds
+    import src.permissions as perms
+
+    state = {"default": "ask", "tools": {"execute": {"*": "ask"}}}
+    dumped: list = []
+    monkeypatch.setattr(cmds, "project_root", lambda: Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: dumped.append(p))
+    monkeypatch.setattr(
+        perms, "apply_permission_override",
+        lambda st, tool, action, value="*": st["tools"].__setitem__(tool, action),
+    )
+    # TUI「全」决策形状（与 CLI/GUI 同）走持久化内核 → 整工具 allow
+    decision = {"decision": "always_approve", "prefix": "*"}
+    assert cmds.always_approve(
+        state, "execute", args={"command": "git status"}, prefix=decision["prefix"]
+    ) is True
+    assert state["tools"]["execute"] == "allow"
+    assert dumped and dumped[0]["execute"] == "allow"
+
+
+@pytest.mark.asyncio
+async def test_subagent_modal_always_keeps_legacy_semantics() -> None:
+    """#362 合规边界：子代理审批（requester）不学模式——「始终允许」恒可点，
+    execute → 旧 PrefixModal 前缀流；文件工具 → 旧整工具放行（决策形状 #362 前逐字）。"""
+    sub = {"subagent_name": "researcher", "task_desc": "查状态"}
+    host = _start()
+    cm = host.run_test(size=(80, 24))
+    pilot = await cm.__aenter__()
+    try:
+        # execute 子代理卡：按钮可点 + s → PrefixModal（默认前缀 git）
+        inv_exec = ToolInvocation(
+            name="execute", path="git status", args={"command": "git status"}, requester=sub
+        )
+        host.push_screen(PermissionModal(inv_exec))  # pattern_hint=None（CardAsk 侧不生成）
+        await pilot.pause()
+        btn = host.screen.query_one("#btn_always", Button)
+        assert not btn.disabled, "子代理卡「始终允许」恒可点（旧语义保留）"
+        await pilot.press("s")
+        await pilot.pause()
+        assert isinstance(host.screen, PrefixModal), "子代理 execute 应弹旧 PrefixModal"
+        assert host.screen.query_one("#prefix_input", Input).value == "git"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(host.screen, PermissionModal)
+
+        # 文件工具子代理卡：s → 直接整工具放行（无二级 Modal、无模式流）
+        captured: list = []
+        inv_file = ToolInvocation(
+            name="write_file", path="/tmp/x.py", args={"file_path": "/tmp/x.py"}, requester=sub
+        )
+        host.push_screen(PermissionModal(inv_file), captured.append)
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        assert captured == [{"decision": "always_approve"}], "子代理文件工具 = 旧整工具放行"
     finally:
         host.exit()
         await pilot.pause()

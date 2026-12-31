@@ -207,13 +207,13 @@ def test_decision_always_approve_no_state_skips_persist():
 def test_decision_always_approve_state_calls_commands(monkeypatch):
     seen = []
 
-    def fake(state, tool, args=None, prefix=None):
-        seen.append((tool, args, prefix))
+    def fake(state, tool, args=None, prefix=None, pattern=None):
+        seen.append((tool, args, prefix, pattern))
 
     monkeypatch.setattr(commands, "always_approve", fake)
     out = decision_from_choice("always_approve", name="execute", args={"command": "git"}, permission_state={"p": 1})
     assert out == {"type": "approve"}
-    assert seen == [("execute", None, None)]
+    assert seen == [("execute", None, None, None)]
 
 
 def test_decision_edit_with_edited_and_without():
@@ -580,8 +580,8 @@ def test_dispatch_always_approve_defers_persistence(monkeypatch):
     seen = []
     on_ao = []
 
-    def fake(state, tool, args=None, prefix=None):
-        seen.append((tool, args, prefix))
+    def fake(state, tool, args=None, prefix=None, pattern=None):
+        seen.append((tool, args, prefix, pattern))
 
     monkeypatch.setattr(commands, "always_approve", fake)
     inv = _exec_inv()
@@ -598,7 +598,7 @@ def test_dispatch_always_approve_defers_persistence(monkeypatch):
     assert on_ao == ["execute"]
     assert decisions == [{"type": "approve"}]
     assert intents == [
-        {"tool": "execute", "args": {"command": "git status"}, "prefix": "git"}
+        {"tool": "execute", "args": {"command": "git status"}, "prefix": "git", "pattern": None}
     ]
 
 
@@ -816,8 +816,17 @@ def test_cli_always_approve_non_gated_tool_no_persist(capsys):
 
 
 def test_cli_always_approve_execute_default_prefix():
+    # #362: execute 走模式流——回车采纳系统建议模式 "git status *"
     out = cli_approval.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a", ""]))
-    assert out == {"decision": "always_approve", "prefix": "git"}
+    assert out == {"decision": "always_approve", "pattern": "git status *"}
+
+
+def test_cli_always_approve_execute_edit_pattern():
+    # #362: 输入更短模式（覆盖本次调用）→ 采纳输入值
+    out = cli_approval.cli_prompt_action(
+        _exec_inv(), permission_state={}, input_fn=_read_seq(["a", "git *"])
+    )
+    assert out == {"decision": "always_approve", "pattern": "git *"}
 
 
 def test_cli_always_approve_execute_wildcard_prefix():
@@ -829,6 +838,81 @@ def test_cli_always_approve_execute_prefix_eof_reject(capsys):
     out = cli_approval.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a"]))
     assert out == {"decision": "reject"}
     assert "安全拒绝" in capsys.readouterr().out
+
+
+def test_cli_always_approve_subagent_execute_legacy_prefix():
+    """#362 合规边界：子代理审批（requester）不学模式——execute 走旧前缀流
+    （提示语为「命令前缀」而非模式流；回车=默认前缀 git）。"""
+    inv = commands.ToolInvocation(
+        "execute", "git status", {"command": "git status"},
+        {"subagent_name": "researcher", "task_desc": "查状态"},
+    )
+    prompts: list[str] = []
+    answers = iter(["a", ""])
+
+    def _read(p):
+        prompts.append(p)  # 提示语经 input_fn 参数传递（非 print），记录判别
+        try:
+            return next(answers)
+        except StopIteration:
+            raise EOFError
+
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read)
+    assert out == {"decision": "always_approve", "prefix": "git"}
+    joined = "\n".join(prompts)
+    # 旧前缀流提示在（「命令前缀」）；模式流专属提示不在（「将写回 jarvis.json」）
+    assert "命令前缀" in joined and "将写回 jarvis.json" not in joined
+
+
+def test_cli_always_approve_subagent_file_whole_tool():
+    """#362 合规边界：子代理文件工具 → 旧整工具放行（无模式询问，
+    输入序列只消耗 'a'；多读即 EOF 安全拒绝 → 断言失败）。"""
+    inv = commands.ToolInvocation(
+        "write_file", "/x", {"file_path": "/x", "content": "c"},
+        {"subagent_name": "researcher", "task_desc": "写文件"},
+    )
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read_seq(["a"]))
+    assert out == {"decision": "always_approve"}
+
+
+def test_cli_always_approve_dangerous_refuses_save(capsys):
+    """#362 打磨（裁定 4）：危险命令与 TUI/GUI 对齐（无建议档、按钮禁用）——
+    [a] 拒绝存任何前缀/模式（堵死旧前缀流回车默认仍可存 "rm *" 的洞），
+    提示后回主循环重选；仅 [y] 本次放行 / [n] 拒绝可用。"""
+    inv = commands.ToolInvocation("execute", "rm -rf x", {"command": "rm -rf x"}, None)
+    prompts: list[str] = []
+    answers = iter(["a", "y"])
+
+    def _read(p):
+        prompts.append(p)
+        try:
+            return next(answers)
+        except StopIteration:
+            raise EOFError
+
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read)
+    assert out == {"decision": "approve"}, "危险命令 [a] 拒存后重选，y = 仅本次放行"
+    assert "危险命令不支持持久放行" in capsys.readouterr().out
+    # 未进入前缀/模式持久化流（两类持久化提示均含「将写回」）
+    assert "将写回" not in "\n".join(prompts)
+
+
+def test_cli_always_approve_safe_command_saves_pattern_as_usual():
+    """#362 打磨（裁定 4）对照：安全命令 → 模式流照常（回车采纳建议模式）。"""
+    inv = commands.ToolInvocation("execute", "git status", {"command": "git status"}, None)
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read_seq(["a", ""]))
+    assert out == {"decision": "always_approve", "pattern": "git status *"}
+
+
+def test_cli_always_approve_dangerous_subagent_legacy_frozen():
+    """#362 合规边界对照：子代理（requester）危险命令仍走旧前缀流——
+    打磨的危险收敛仅主代理路径（子代理决策形状 #362 前逐字冻结）。"""
+    inv = commands.ToolInvocation(
+        "execute", "rm -rf x", {"command": "rm -rf x"},
+        {"subagent_name": "researcher", "task_desc": "清理"},
+    )
+    out = cli_approval.cli_prompt_action(inv, permission_state={}, input_fn=_read_seq(["a", ""]))
+    assert out == {"decision": "always_approve", "prefix": "rm"}
 
 
 def test_cli_edit_keeps_blank_and_replaces_set():

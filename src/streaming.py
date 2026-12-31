@@ -434,7 +434,13 @@ def _handle_always_approve(
     """
     if permission_state is not None:
         (intents if intents is not None else []).append(
-            {"tool": inv.name, "args": inv.args, "prefix": result.get("prefix")}
+            {
+                "tool": inv.name,
+                "args": inv.args,
+                "prefix": result.get("prefix"),
+                # #362: 用户确认的细粒度模式（无模式时 None，语义同旧版）
+                "pattern": result.get("pattern"),
+            }
         )
         if on_always_approve:
             on_always_approve(inv.name)
@@ -1261,6 +1267,7 @@ def _apply_deferred_approvals(state: _TurnState) -> None:
                 intent["tool"],
                 args=intent.get("args"),
                 prefix=intent.get("prefix"),
+                pattern=intent.get("pattern"),
             )
     except Exception as exc:
         cb = state.callbacks.get("on_status")

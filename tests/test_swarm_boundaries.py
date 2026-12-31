@@ -600,11 +600,12 @@ def test_approve_prefix_promotion_and_fnmatch_boundaries():
     approve_prefix(st, "git")
     assert st["tools"]["execute"] == {"*": "ask", "git *": "allow"}
     assert list(st["tools"]["execute"]) == ["*", "git *"], "升格先、前缀键后"
-    # fnmatch 最后匹配胜出边界："git *" 需要空格，裸命令 / 相似前缀不命中
+    # fnmatch 最后匹配胜出边界："git *" 命中带参命令；#362 起尾随空格模式
+    # 也命中裸命令（"git" 前缀 + 结尾），相似前缀（npm）仍不命中
     r = {"*": "ask", "git *": "allow"}
     assert resolve_tool_action(r, "git status") == "allow"
     assert resolve_tool_action(r, "git push origin main") == "allow"
-    assert resolve_tool_action(r, "git") == "ask", "裸 git 不含空格不命中 'git *'"
+    assert resolve_tool_action(r, "git") == "allow", "#362: 裸 git 命中 'git *'（尾随空格模式特例）"
     assert resolve_tool_action(r, "npm i") == "ask"
     # dict 规则原位追加（不重升格）
     st2 = _perm_state({"execute": {"*": "deny", "git *": "allow"}})

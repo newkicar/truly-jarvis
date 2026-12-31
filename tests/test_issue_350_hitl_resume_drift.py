@@ -230,7 +230,7 @@ def test_collect_defers_always_approve_intent(monkeypatch):
     assert hinted == ["execute"]
     # 意图入载荷（resume 被消费后由 _apply_deferred_approvals 持久化）
     assert payload["always_approve_intents"] == [
-        {"tool": "execute", "args": {"command": "git status"}, "prefix": "git"}
+        {"tool": "execute", "args": {"command": "git status"}, "prefix": "git", "pattern": None}
     ]
     assert payload["decisions"] == [{"type": "approve"}, {"type": "approve"}]
 
@@ -345,9 +345,9 @@ def test_deferred_approve_applies_after_resume_consumed(monkeypatch):
     monkeypatch.setattr("src.permissions.dump_permissions_json", lambda perms, path: None)
     real_always_approve = commands.always_approve
 
-    def spy(state, tool, args=None, prefix=None):
+    def spy(state, tool, args=None, prefix=None, pattern=None):
         events.append(("always_approve", tool, prefix))
-        return real_always_approve(state, tool, args=args, prefix=prefix)
+        return real_always_approve(state, tool, args=args, prefix=prefix, pattern=pattern)
 
     monkeypatch.setattr(commands, "always_approve", spy)
     agent = _wire_capture_agent(events, wires)

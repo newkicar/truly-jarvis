@@ -123,6 +123,10 @@ POLICY: dict[str, SlashPolicy] = {
         tui=TUI_IMMEDIATE, gui=GUI_IMMEDIATE, side=None,
         note="Issue #70 只读档（#109 内存 usage 聚合），两端一致",
     ),
+    "/permissions": SlashPolicy(
+        tui=TUI_IMMEDIATE, gui=GUI_IMMEDIATE, side=None,
+        note="#362 模式学习档：列已学模式/删除（permission_state 规则集读写 + jarvis.json 写回）；两端一致",
+    ),
     "/yolo": SlashPolicy(
         tui=TUI_IMMEDIATE, gui=GUI_IMMEDIATE, side=None,
         note="Issue #70 内存开关档（permission_state 单键写）；GUI tid 收敛主线（Issue #8）留前端",

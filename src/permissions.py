@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import shlex
 from datetime import datetime, timezone
@@ -23,6 +24,8 @@ from pathlib import Path
 
 from src.guard import GuardMiddleware
 from src.tool_call import ToolCallView, arg_value, command
+
+logger = logging.getLogger(__name__)
 
 # 需要审批的工具（deepagents 默认 gated tools）；read/glob/grep 只读工具不审批。
 GATED_TOOLS = ("execute", "write_file", "edit_file", "delete")
@@ -129,8 +132,21 @@ SUBAGENT_PENDING_KEY = "subagent_pending"
 
 
 def _match_pattern(pattern: str, value: str) -> bool:
-    """通配匹配：* 任意多字符，? 单字符；用 fnmatch 实现（opencode 同语义）。"""
-    return fnmatch.fnmatch(value, pattern)
+    """通配匹配：* 任意多字符，? 单字符；用 fnmatch 实现（opencode 同语义）。
+
+    #362 追加「尾随空格模式」特例：形如 "git status *" 的模式（fnmatch 字面
+    要求尾随空格，裸命令 "git status" 不命中）额外匹配「前缀 + 空白」形态的
+    裸命令（value 以 pattern 去掉尾随 " *" 的前缀开头，且其后紧跟空白或结尾）。
+    只增匹配面、不减（原 fnmatch 命中仍命中）；文件工具 "**" 模式无尾随
+    空格，不受影响；marketplace 复用 resolve_tool_action 同样受益。
+    """
+    if fnmatch.fnmatch(value, pattern):
+        return True
+    if pattern.endswith(" *"):
+        prefix = pattern[:-2]
+        if value == prefix or value.startswith(prefix + " "):
+            return True
+    return False
 
 
 def resolve_tool_action(rule: object, value: str) -> str:
@@ -752,6 +768,36 @@ def _extract_args_from_request(request) -> dict:
     return getattr(request, "args", None) or {}
 
 
+def _log_pattern_skip(state: dict, tool: str, args: dict) -> None:
+    """#362 日志留痕：调用命中具体模式规则（非整工具 "*"）免弹卡时记一行 info。
+
+    只读扫描当前规则集取**最后命中**的 allow 模式（与 resolve_tool_action
+    「最后匹配胜出」同口径）；整工具 allow / YOLO / 启发式免审批无具体模式
+    → 不留痕（留痕语义 = 「学过的模式在替你挡卡片」，可审计可排查）。
+    任何异常吞掉不影响裁决（留痕是旁路观测）。
+    """
+    try:
+        value = _arg_value(tool, args)
+        rule = (state.get("tools") or {}).get(tool)
+        if not isinstance(rule, dict) or not value:
+            return
+        matched = None
+        for pattern, act in rule.items():
+            if (
+                isinstance(act, str)
+                and act == "allow"
+                and pattern != "*"
+                and _match_pattern(pattern, str(value))
+            ):
+                matched = pattern
+        if matched is not None:
+            logger.info(
+                "[permissions] 模式命中免审批: %s(%r) → %r", tool, str(value)[:120], matched
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _build_when(state: dict, tool: str, rule: object):
     """构造 when 谓词：按 state 里该工具的当前规则 + 调用参数决定是否中断。
 
@@ -770,7 +816,11 @@ def _build_when(state: dict, tool: str, rule: object):
         args = _extract_args_from_request(request)
         # #244: 透传 request（用户意图上下文）进文件工具裁决 prompt；block 层
         # 保持 request=None——缓存键不含 request，同轮 when/block 模型只调一次。
-        return _action_for_args(state, tool, args, request) == "ask"
+        action = _action_for_args(state, tool, args, request)
+        if action == "allow":
+            # #362: 免弹卡留痕（命中具体模式规则时记日志；整工具/YOLO 不留）
+            _log_pattern_skip(state, tool, args)
+        return action == "ask"
     return when
 
 
@@ -1114,6 +1164,60 @@ def approve_prefix(state: dict, prefix: str, *, tool: str = "execute") -> None:
         target = {"*": base}
         state["tools"][tool] = target
     target[f"{prefix} *"] = "allow"
+
+
+def approve_pattern(state: dict, tool: str, pattern: str) -> None:
+    """#362 模式放行：把用户确认的细粒度模式（如 "git status *" / "src/**"）
+    原样写为规则键 {模式: "allow"}。
+
+    与 approve_prefix 的区别：prefix 形态固定追加 " *"（execute 专用语义），
+    pattern 是调用方已生成的完整模式文本（文件工具 "dir/**" 也走这里），
+    **不做任何改写**。字符串规则先升格 {"*": 原值} 再追加（同 approve_prefix）。
+    空 / 通配开头模式为无效输入，忽略（防御性，正常路径已被 validate_pattern_edit 拦截）。
+    """
+    pattern = (pattern or "").strip()
+    if not pattern or pattern.startswith("*"):
+        return
+    rule = state["tools"].get(tool, state["default"])
+    if isinstance(rule, dict):
+        target = rule
+    else:
+        base = rule if isinstance(rule, str) and rule in VALID_ACTIONS else "ask"
+        target = {"*": base}
+        state["tools"][tool] = target
+    target[pattern] = "allow"
+
+
+def revoke_pattern(state: dict, tool: str, pattern: str) -> bool:
+    """#362 撤销模式放行：从规则集删掉一条模式键（/permissions 删除入口）。
+
+    返回 True = 确实删掉了一条（state 即时生效，重启后若 jarvis.json 已
+    同步删除则不再恢复）；False = 规则集形态不符或键不存在（无操作）。
+    字符串规则（整工具 allow 等）不动——撤销只针对模式键。
+    """
+    pattern = (pattern or "").strip()
+    if not pattern:
+        return False
+    rule = state["tools"].get(tool, state["default"])
+    if not isinstance(rule, dict):
+        return False
+    return rule.pop(pattern, None) is not None
+
+
+def learned_patterns(state: dict) -> list[tuple[str, str]]:
+    """#362 列出现有模式规则（/permissions 清单）：[(tool, pattern), ...]。
+
+    只列 dict 规则集形态的键（工具级 "*" 键与字符串规则不算「学到的模式」；
+    手动整工具 allow 是字符串形态，天然被排除）。顺序 = 工具插入序 × 规则插入序。
+    """
+    out: list[tuple[str, str]] = []
+    tools = state.get("tools") or {}
+    for tool, rule in tools.items():
+        if isinstance(rule, dict):
+            for pattern in rule:
+                if pattern != "*":
+                    out.append((tool, str(pattern)))
+    return out
 
 
 def _proxy_danger_prefix(state: dict, tool: str, args: object) -> str:

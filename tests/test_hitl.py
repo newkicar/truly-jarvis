@@ -207,7 +207,7 @@ def test_cli_handle_interrupts_always_approve_defers_state_and_json(monkeypatch,
     assert written == {}
     # 意图入载荷（「全」→ prefix "*"，整工具放行的持久化语义由内核保留）
     assert resume["always_approve_intents"] == [
-        {"tool": "execute", "args": {"command": "git status"}, "prefix": "*"}
+        {"tool": "execute", "args": {"command": "git status"}, "prefix": "*", "pattern": None}
     ]
     # 工单 03 主路径（持久化内核直调，#350 不改内核）：带具体前缀 → dict 规则写回
     state2 = {"default": "ask", "tools": {"execute": "ask"}}

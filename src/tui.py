@@ -356,7 +356,7 @@ class JarvisTextArea(PasteTextArea):
 class PermissionModal(ModalScreen):
     """HITL 审批覆盖层（对标 opencode permission dialog）。
 
-    四按钮：放行(a) / 永久放行(s) / 拒绝(d) / 编辑参数(e)。
+    四按钮：放行(a) / 始终允许(s) / 拒绝(d) / 编辑参数(e)。
     dismiss 结果: dict{"decision": "approve"|"reject"|"always_approve"|"edit",
     "message": str?, "edited": {name, args}?}；"cancel" 表示放弃本轮。
     """
@@ -366,7 +366,7 @@ class PermissionModal(ModalScreen):
 
     BINDINGS = [
         Binding("a", "choose('approve')", "放行", show=False),
-        Binding("s", "always", "永久放行", show=False),
+        Binding("s", "always", "始终允许", show=False),
         Binding("d", "choose('reject')", "拒绝", show=False),
         Binding("e", "edit_params", "编辑参数", show=False),
         Binding("escape", "choose('cancel')", "放弃", show=False),
@@ -424,6 +424,8 @@ class PermissionModal(ModalScreen):
         note: str | None = None,
         override: bool = False,
         proxy_mark: bool = False,
+        pattern_hint: str | None = None,
+        pattern_tool: str | None = None,
     ):
         super().__init__()
         self.inv = inv
@@ -436,6 +438,9 @@ class PermissionModal(ModalScreen):
         self.note = note
         # #21: 一次性覆盖（模型 deny + 尚有余量：「放行」按钮改标「一次性覆盖」）
         self.override = override
+        # #362: 模式学习建议（None = 不可建议：危险前缀/项目外路径 → 隐藏「始终允许」档）
+        self.pattern_hint = pattern_hint
+        self.pattern_tool = pattern_tool or inv.name
         # issue-10：弹窗经异常路径销毁（Textual 丢弃 result callback）时的兜底回调
         self._on_lost = on_lost
         self._settled = False
@@ -479,11 +484,30 @@ class PermissionModal(ModalScreen):
                 workspace_root=self.workspace_root,
             )
             yield Static(preview, id="perm_preview", markup=False)
+            if self.pattern_hint:
+                # #362: 模式学习建议行（无建议时「始终允许」按钮禁用，见按钮行）
+                yield Label(
+                    f"始终允许将保存模式: {self.pattern_hint}",
+                    id="perm_pattern_hint",
+                    markup=False,
+                )
         with Horizontal(id="perm_buttons"):
             yield Button("一次性覆盖" if self.override else "放行", id="btn_approve", variant="success")
-            yield Button("永久放行", id="btn_always", variant="primary")
+            # #362: 无模式建议（危险前缀/项目外路径）→ 按钮保留但禁用
+            # （按钮行 4 个稳定 = 焦点/布局契约不变；「无档可点」= 不可学习）。
+            # 子代理审批（requester）例外：恒可点，走旧前缀/整工具流（不学模式）。
+            yield Button(
+                "始终允许",
+                id="btn_always",
+                variant="primary",
+                disabled=not self.pattern_hint and not self._is_subagent(),
+            )
             yield Button("拒绝", id="btn_reject", variant="error")
             yield Button("编辑参数", id="btn_edit", variant="default")
+
+    def _is_subagent(self) -> bool:
+        """#362 合规边界：requester 非空 = 子代理审批（subagent_hitl 挂起链）。"""
+        return bool(getattr(self.inv, "requester", None))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn_approve":
@@ -513,7 +537,49 @@ class PermissionModal(ModalScreen):
         self.dismiss({"decision": decision})
 
     def action_always(self) -> None:
-        """永久放行：execute → PrefixModal（工单 04，前缀可编辑）；文件工具 → 原整工具流程。"""
+        """#362 始终允许：展示模式建议（可改窄）→ 确认后 dismiss {"decision": "always_approve", "pattern"}。
+
+        无建议（危险前缀/项目外路径/不可学习工具）→ 提示并留在审批 Modal；
+        文件工具不再直接整工具放行（旧行为），与 execute 同走模式确认流。
+        子代理审批（requester）→ #362 合规边界：不学模式，走旧语义
+        （execute=PrefixModal 前缀可编辑 / 文件工具=整工具，#362 前行为逐字保留）。
+        """
+        if self._is_subagent():
+            self._legacy_always()
+            return
+        from src.approval_patterns import validate_pattern_edit
+        from src.tool_call import arg_value
+
+        if not self.pattern_hint:
+            self.app.notify("该调用无法生成放行模式（危险命令或路径越界），仅可单次放行/拒绝")
+            return
+        tool = self.pattern_tool
+        original = (
+            arg_value(self.inv.args or {}, "command", "cmd")
+            if tool == "execute"
+            else arg_value(self.inv.args or {}, "file_path", "path", "pattern", "command")
+        )
+
+        def got(pattern) -> None:
+            if not pattern:
+                return  # 取消：留在审批 Modal
+            pat = pattern.strip()
+            if pat == "*":
+                # #362 打磨（裁定 1）：「全」= 整工具旧逃生门——决策形状镜像
+                # CLI（_cli_read_pattern "全"→"*"）与 GUI（_confirm_pattern）：
+                # {"decision": "always_approve", "prefix": "*"}（整工具 allow）。
+                self.dismiss({"decision": "always_approve", "prefix": "*"})
+                return
+            if not validate_pattern_edit(tool, pat, str(original or "")):
+                self.app.notify("模式必须覆盖本次调用（只能改窄，不能改宽）；已留在审批弹窗")
+                return
+            self.dismiss({"decision": "always_approve", "pattern": pat})
+
+        self.app.push_screen(PatternModal(self.pattern_hint, tool), got)
+
+    def _legacy_always(self) -> None:
+        """旧「永久放行」语义（#362 前行为，子代理审批专用）：
+        execute → PrefixModal（前缀可编辑）；文件工具 → 整工具放行。"""
         from src.permissions import extract_command_prefix
         from src.tool_call import command
 
@@ -971,6 +1037,87 @@ class QuestionModal(ModalScreen):
             self._focus_cursor()
         else:
             self.dismiss(question_tool.QuestionOutcome(answers=list(self._answers)))
+
+
+class PatternModal(ModalScreen):
+    """#362 始终允许的模式确认：预填系统生成的建议模式，可编辑（只能改窄）。
+
+    确认后 dismiss(模式字符串)；输入「全」dismiss("*") 哨兵（#362 打磨裁定 1，
+    整工具旧逃生门，调用方映射 prefix="*" 决策）；取消/Esc dismiss(None) →
+    调用方留在审批 Modal。取代旧 PrefixModal 的「前缀」编辑面（旧类保留兼容
+    既有调用/测试，PermissionModal 不再使用）。布局遵循 Modal 规约（工单 01）。
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "取消")]
+
+    AUTO_FOCUS: ClassVar[str] = "#pattern_input"
+
+    CSS = """
+    PatternModal {
+        align: center middle;
+        background: $surface;
+    }
+    #pattern_box {
+        width: 80%;
+        height: auto;
+        max-height: 60%;
+        border: thick $primary;
+        background: $panel;
+        padding: 1 2;
+    }
+    #pattern_title {
+        color: $accent;
+        text-style: bold;
+    }
+    #pattern_hint {
+        color: $text-muted;
+    }
+    #pattern_input {
+        width: 100%;
+        height: 2;
+        margin: 1 0;
+    }
+    #pattern_buttons {
+        height: auto;
+        width: 80%;
+        margin-top: 1;
+        align-horizontal: center;
+    }
+    """
+
+    def __init__(self, suggested: str, tool: str = ""):
+        super().__init__()
+        self.suggested = (suggested or "").strip()
+        self.tool = tool
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="pattern_box", can_focus=False):
+            yield Label("始终允许（模式学习）", id="pattern_title")
+            yield Label(
+                f"将写回 jarvis.json: \"{self.suggested}\": allow"
+                "（可改窄，不可改宽；输入「全」= 整工具）",
+                id="pattern_hint",
+                markup=False,
+            )
+            yield Input(self.suggested, id="pattern_input", select_on_focus=False)
+        with Horizontal(id="pattern_buttons"):
+            yield Button("确认", id="btn_pattern_ok", variant="primary")
+            yield Button("取消", id="btn_pattern_cancel", variant="default")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn_pattern_cancel":
+            self.dismiss(None)
+            return
+        val = self.query_one("#pattern_input", Input).value.strip()
+        if val == "全":
+            # #362 打磨（裁定 1）：「全」= 整工具旧逃生门（镜像 CLI/GUI 语义，
+            # dismiss "*" 哨兵；调用方 PermissionModal 映射 prefix="*" 决策形状）
+            self.dismiss("*")
+            return
+        self.dismiss(val or None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 def modal_edit_result(args: dict, values: dict) -> dict:
@@ -3185,6 +3332,16 @@ class JarvisApp(App):
 
         proxy_mark = bool(proxy_active(self.permission_state, tid))
         self._maybe_warn_ime_drift()
+        # #362: 模式学习建议（危险前缀/项目外路径 → None → 审批卡禁用「始终允许」档）。
+        # 合规边界：子代理审批（requester 非空）不学模式 → None，弹窗按钮恒可点、
+        # 走旧前缀/整工具流（action_always 的 requester 分支）。
+        from src.approval_patterns import suggest_pattern
+
+        pattern_hint = (
+            None
+            if getattr(inv, "requester", None)
+            else suggest_pattern(inv.name, inv.args, project_root=self._workspace_root())
+        )
         self.push_screen(
             PermissionModal(
                 inv,
@@ -3194,6 +3351,7 @@ class JarvisApp(App):
                 note=note,
                 override=override,
                 proxy_mark=proxy_mark,
+                pattern_hint=pattern_hint,
             ),
             resolve,
         )

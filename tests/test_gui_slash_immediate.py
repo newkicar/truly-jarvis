@@ -27,9 +27,10 @@ from src.permissions import yolo_active
 from tests.test_gui_presenter import _fake_runtime, wait_until
 
 # Issue #70 路由口径：即时族恰为 8 条只读/内存开关命令（#110 /diff + #109 /usage）
+# #362 +/permissions（模式清单/删除，permission_state 规则集读写 + jarvis.json 写回）
 _IMMEDIATE_EXPECTED = frozenset({
     "/skills", "/history", "/snapshots", "/sessions", "/diff", "/yolo", "/proxy",
-    "/usage",
+    "/usage", "/permissions",
 })
 # 锁敏感样例：首 token 必须都不在即时族表内
 _LOCKED_SAMPLES = [

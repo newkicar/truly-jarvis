@@ -467,12 +467,170 @@ def test_always_approve_persists_gated_tool(monkeypatch, tmp_path):
     assert written["permissions"] == {"execute": "allow"}
 
 
+# --- #362 模式学习：always_approve(pattern=...) + /permissions 命令 ---
+
+def test_always_approve_pattern_writes_pattern_key(monkeypatch):
+    """#362: pattern 参数直通写规则键（validate 通过时），不改写前缀。"""
+    state = {"default": "ask", "tools": {"execute": "ask"}}
+
+    import src.commands as cmds
+    import src.permissions as perms
+
+    written = {}
+
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: written.update(p))
+    monkeypatch.setattr(
+        perms, "apply_permission_override",
+        lambda st, tool, action, value="*": st["tools"].__setitem__(tool, action),
+    )
+
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, pattern="git status *"
+    ) is True
+    assert state["tools"]["execute"] == {"*": "ask", "git status *": "allow"}
+    assert written["execute"] == {"*": "ask", "git status *": "allow"}
+
+
+def test_always_approve_pattern_invalid_falls_back_whole_tool(monkeypatch):
+    """#362: 无效模式（不覆盖本次调用）→ 回落整工具 allow（防御性）。"""
+    state = {"default": "ask", "tools": {"execute": "ask"}}
+
+    import src.commands as cmds
+    import src.permissions as perms
+
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    monkeypatch.setattr(
+        perms, "apply_permission_override",
+        lambda st, tool, action, value="*": st["tools"].__setitem__(tool, action),
+    )
+
+    # "git log *" 不覆盖 "git status" → 回落整工具
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, pattern="git log *"
+    ) is True
+    assert state["tools"]["execute"] == "allow"
+
+
+def test_always_approve_pattern_deny_conflict_refuses_save(monkeypatch, caplog):
+    """#362 打磨（裁定 3）：模式与既有 deny 相交 → 拒存（回落仅本次放行），日志留痕。
+
+    复现面：deny "git status --short" + 经 "git status -s" 学 "git status *"，
+    fnmatch 最后匹配胜出会翻 allow（deny 中间件与 when 同 resolver 同步翻转）——
+    持久化前 deny_conflict 扫描堵死。拒存 → 规则集原样、不落盘、返回 False。
+    """
+    import logging
+
+    import src.commands as cmds
+    import src.permissions as perms
+
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status --short": "deny"}}}
+    dumped: list = []
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: dumped.append(p))
+    with caplog.at_level(logging.INFO, logger="src.commands"):
+        assert commands.always_approve(
+            state, "execute", args={"command": "git status -s"}, pattern="git status *"
+        ) is False
+    # 仅本次放行 = 不落任何规则：deny 保留、无新模式键、无 jarvis.json 写回
+    assert state["tools"]["execute"] == {"*": "ask", "git status --short": "deny"}
+    assert dumped == []
+    assert "deny 冲突拒存模式" in caplog.text
+    assert "git status *" in caplog.text
+
+
+def test_always_approve_pattern_no_deny_saves_normally(monkeypatch):
+    """#362 打磨（裁定 3）对照：规则集无 deny（仅 ask/allow 键）→ 模式照常保存。"""
+    import src.commands as cmds
+    import src.permissions as perms
+
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git log --oneline": "allow"}}}
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, pattern="git status *"
+    ) is True
+    assert state["tools"]["execute"]["git status *"] == "allow"
+
+
+def test_always_approve_whole_tool_escape_skips_deny_scan(monkeypatch):
+    """#362 打磨（裁定 3）：「全」整工具回落 = 显式逃生门，不走 deny 扫描
+    （等价 /permissions 手动操作，与存量 approve_prefix 语义一致）。"""
+    import src.commands as cmds
+    import src.permissions as perms
+
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status --short": "deny"}}}
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    monkeypatch.setattr(
+        perms, "apply_permission_override",
+        lambda st, tool, action, value="*": st["tools"].__setitem__(tool, action),
+    )
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, prefix="*"
+    ) is True
+    assert state["tools"]["execute"] == "allow"  # 整工具 allow（逃生门生效）
+
+
+def test_permissions_command_lists_patterns(monkeypatch):
+    """#362: /permissions 无参 = 清单（工具 + 模式 + 删除用法）。"""
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status *": "allow"}}}
+    out = commands.permissions_command_text(state, "/permissions")
+    assert "execute" in out
+    assert "git status *" in out
+    assert "/permissions del" in out
+
+
+def test_permissions_command_empty_state():
+    state = {"default": "ask", "tools": {}}
+    out = commands.permissions_command_text(state, "/permissions")
+    assert "还没有" in out
+
+
+def test_permissions_command_delete_persists(monkeypatch):
+    """#362: /permissions del <tool> <pattern> 删除规则键 + 写回 jarvis.json。"""
+    import src.permissions as perms
+
+    written = {}
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: written.update(p))
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status *": "allow"}}}
+    out = commands.permissions_command_text(state, '/permissions del execute "git status *"')
+    assert "已删除" in out
+    assert "git status *" not in state["tools"]["execute"]
+    assert written["execute"] == {"*": "ask"}
+
+
+def test_permissions_command_delete_missing(monkeypatch):
+    """#362: 删除不存在的模式 → 指路清单，state 不变、不写盘。"""
+    import src.permissions as perms
+
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git *": "allow"}}}
+    out = commands.permissions_command_text(state, '/permissions del execute "npm *"')
+    assert "未找到" in out
+    assert state["tools"]["execute"] == {"*": "ask", "git *": "allow"}
+
+
+def test_permissions_command_usage_for_bad_args():
+    state = {"default": "ask", "tools": {}}
+    out = commands.permissions_command_text(state, "/permissions del")
+    assert "用法" in out
+    out2 = commands.permissions_command_text(state, "/permissions bogus")
+    assert "用法" in out2
+
+
+def test_permissions_command_none_state():
+    assert "未初始化" in commands.permissions_command_text(None, "/permissions")
+
+
 def test_cli_help_and_tui_help_share_commands():
     assert "/exit" in commands.CLI_HELP
     assert "/exit" in commands.TUI_HELP
     assert "/delete-session" in commands.CLI_HELP
     assert "Ctrl+Insert" in commands.TUI_HELP
     assert "[y]本次放行" in commands.CLI_HELP
+    assert "[a]始终允许(模式)" in commands.CLI_HELP
     assert "按钮" in commands.TUI_HELP
     assert "[y]本次放行" not in commands.TUI_HELP
 

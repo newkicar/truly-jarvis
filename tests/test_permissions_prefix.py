@@ -187,3 +187,132 @@ def test_approve_prefix_quote_mismatch_writes_conservative_rule() -> None:
     # 真实 git 命令不匹配带引号键 → 保持 ask（不放大授权）
     assert resolve_tool_action(rule, "git status") == "ask"
     assert resolve_tool_action(rule, "git push origin") == "ask"
+
+
+# --- #362 模式学习（approve_pattern / revoke_pattern / learned_patterns） ---
+
+def test_approve_pattern_writes_pattern_key_verbatim() -> None:
+    """#362: 模式直通写入（不改写、不升格前缀）；字符串规则先升格再追加。"""
+    from src.permissions import approve_pattern
+
+    st = _state(tools={"execute": "ask"})
+    approve_pattern(st, "execute", "git status *")
+    assert st["tools"]["execute"] == {"*": "ask", "git status *": "allow"}
+
+
+def test_approve_pattern_dict_rule_appends() -> None:
+    from src.permissions import approve_pattern
+
+    st = _state(tools={"write_file": {"*": "ask", "src/**": "allow"}})
+    approve_pattern(st, "write_file", "tests/**")
+    assert st["tools"]["write_file"] == {"*": "ask", "src/**": "allow", "tests/**": "allow"}
+
+
+def test_approve_pattern_invalid_ignored() -> None:
+    """空 / 通配开头模式 = 无效输入，忽略（防御性，正常路径被 validate 拦截）。"""
+    from src.permissions import approve_pattern
+
+    st = _state(tools={"execute": "ask"})
+    approve_pattern(st, "execute", "")
+    approve_pattern(st, "execute", "  ")
+    approve_pattern(st, "execute", "*")
+    approve_pattern(st, "execute", "**")
+    assert st["tools"]["execute"] == "ask"
+
+
+def test_revoke_pattern_removes_key_and_returns_true() -> None:
+    from src.permissions import revoke_pattern
+
+    st = _state(tools={"execute": {"*": "ask", "git status *": "allow"}})
+    assert revoke_pattern(st, "execute", "git status *") is True
+    assert st["tools"]["execute"] == {"*": "ask"}
+    assert revoke_pattern(st, "execute", "git status *") is False
+
+
+def test_revoke_pattern_string_rule_untouched() -> None:
+    """字符串规则（整工具 allow）不动——撤销只针对模式键。"""
+    from src.permissions import revoke_pattern
+
+    st = _state(tools={"execute": "allow"})
+    assert revoke_pattern(st, "execute", "git *") is False
+    assert st["tools"]["execute"] == "allow"
+
+
+def test_learned_patterns_lists_dict_keys_only() -> None:
+    from src.permissions import learned_patterns
+
+    st = _state(tools={"execute": {"*": "ask", "git status *": "allow"}, "write_file": "allow"})
+    assert learned_patterns(st) == [("execute", "git status *")]
+
+
+def test_learned_patterns_empty() -> None:
+    from src.permissions import learned_patterns
+
+    assert learned_patterns(_state()) == []
+    assert learned_patterns(_state(tools={"execute": "allow"})) == []
+
+
+def test_trailing_space_pattern_matches_bare_command() -> None:
+    """#362 匹配器特例：尾随空格模式也命中裸命令（AC1 核心断言）。"""
+    from src.permissions import resolve_tool_action
+
+    r = {"*": "ask", "git status *": "allow"}
+    assert resolve_tool_action(r, "git status") == "allow"
+    assert resolve_tool_action(r, "git status --short") == "allow"
+    assert resolve_tool_action(r, "git") == "ask"
+    assert resolve_tool_action(r, "git statusfoo") == "ask"
+
+
+def test_bare_pattern_without_space_still_wildcard() -> None:
+    """不带尾随空格的通配模式语义不变（git* 仍匹配 git）。"""
+    from src.permissions import resolve_tool_action
+
+    r = {"*": "ask", "git*": "allow"}
+    assert resolve_tool_action(r, "git") == "allow"
+    assert resolve_tool_action(r, "git status") == "allow"
+
+
+# --- #362 日志留痕（命中模式免弹卡 → info 日志；整工具/YOLO/ask 不留）---
+
+def _fake_request(tool: str, args: dict):
+    return type("R", (), {"tool_call": {"name": tool, "args": args}})()
+
+
+def test_pattern_skip_leaves_log_trace(caplog) -> None:
+    """命中具体模式免弹卡 → when 返回 False 且留 info 痕（工具/值/模式）。"""
+    import logging
+
+    from src.permissions import _build_when
+
+    state = _state(tools={"execute": {"*": "ask", "git status *": "allow"}})
+    when = _build_when(state, "execute", state["tools"]["execute"])
+    with caplog.at_level(logging.INFO, logger="src.permissions"):
+        assert when(_fake_request("execute", {"command": "git status"})) is False
+    assert "模式命中免审批" in caplog.text
+    assert "git status *" in caplog.text
+
+
+def test_pattern_skip_no_trace_for_whole_tool(caplog) -> None:
+    """整工具 allow（无具体模式）→ 不留痕（留痕语义=学过的模式在挡卡片）。"""
+    import logging
+
+    from src.permissions import _build_when
+
+    state = _state(tools={"execute": {"*": "allow"}})
+    when = _build_when(state, "execute", state["tools"]["execute"])
+    with caplog.at_level(logging.INFO, logger="src.permissions"):
+        assert when(_fake_request("execute", {"command": "git status"})) is False
+    assert "模式命中免审批" not in caplog.text
+
+
+def test_pattern_skip_no_trace_for_ask(caplog) -> None:
+    """ask（弹卡）→ 不留痕。"""
+    import logging
+
+    from src.permissions import _build_when
+
+    state = _state(tools={"execute": {"*": "ask"}})
+    when = _build_when(state, "execute", state["tools"]["execute"])
+    with caplog.at_level(logging.INFO, logger="src.permissions"):
+        assert when(_fake_request("execute", {"command": "git status"})) is True
+    assert "模式命中免审批" not in caplog.text

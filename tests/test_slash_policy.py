@@ -25,9 +25,9 @@ def test_every_completion_command_has_explicit_policy_row():
     assert not extra, f"POLICY 出现补全表外命令（须显式决策）: {extra}"
 
 
-def test_policy_table_covers_exactly_41_rows():
-    """行数契约：40 条补全命令 + /approve-for-me = 41 行（防漏行/重复决策；#361 +/redo）。"""
-    assert len(slash_policy.POLICY) == 41
+def test_policy_table_covers_exactly_42_rows():
+    """行数契约：41 条补全命令 + /approve-for-me = 42 行（防漏行/重复决策；#361 +/redo，#362 +/permissions）。"""
+    assert len(slash_policy.POLICY) == 42
 
 
 def test_deliberate_fork_rows_encoded():
@@ -65,9 +65,9 @@ def test_unknown_command_returns_defaults():
 
 
 def test_gui_immediate_property_and_issue70_set_frozen():
-    """gui_immediate 成员判定 = Issue #70 八命令集（防漂移冻结）。"""
+    """gui_immediate 成员判定 = Issue #70 八命令集 + #362 /permissions（防漂移冻结）。"""
     immediate = {n for n, p in slash_policy.POLICY.items() if p.gui_immediate}
-    assert immediate == _GUI_IMMEDIATE_LEGACY
+    assert immediate == _GUI_IMMEDIATE_LEGACY | {"/permissions"}
     assert slash_policy.POLICY["/skills"].gui_immediate is True
     assert slash_policy.POLICY["/undo"].gui_immediate is False
     assert "/approve-for-me" not in immediate  # 锁敏感，不入即时表（#70 口径）
