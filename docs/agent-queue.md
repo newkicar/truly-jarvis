@@ -7,8 +7,8 @@
 
 | Worktree | 泳道 | Issue | 依赖（前置，均已合入） | 状态 |
 |---|---|---|---|---|
-| `wt-376-roles` | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🟢 验证 **PASS @ 5f0f3e6**（rebase 后重绑），CI lint/test-windows ✓、test(3.12) pending → 合并待确认 |
-| `wt-377-isolation` | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🔵 修复完成（head `e28468e`：`..` 穿越收口 + ubuntu 夹具中立 + RULES `path-compare-normalize`）→ 复验中 |
+| `wt-376-roles` | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🔵 验证 **PASS @ 5f0f3e6** + CI 全绿 → **rebase 至含 #377 的 main 解冲突中**（共享文件：src/agent.py、docs/agent-mistakes.md、tests/test_coding_mode.py）→ 复验 → 合并待确认 |
+| ~~`wt-377-isolation`~~ | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🟢 **#377 已合并**（squash `58ed9a0`，Issue CLOSED），main 验证过（check 绿 + test_worktrees 53 过），worktree/分支已清理 → #378 待开工 |
 | 无（队列管理） | C：合并 | #379 合并队列 + PR/CI 状态工具 | #376 + #377 + #378 + #364 | ⬜（最后做） |
 
 ## 执行顺序
@@ -38,8 +38,8 @@
 
 | Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
 |---|---|---|---|---|---|
-| #376 | [#390](https://github.com/newkicar/truly-jarvis/pull/390)（head `5f0f3e6`，rebase 自 fb9bb22） | — | **PASS @ 5f0f3e6**（复验重绑；range-diff 证逐字节等价） | 新套件 23 过；AC 抽查 41/41；全量 4505 过/0 失败 | CI test(3.12) pending（预存 #391 竞态族）；subagent_hitl/config_agents 无 SURFACE_MANIFEST 条目 |
-| #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `e28468e`，修复自 22f2153） | — | 上轮 FAIL @ 22f2153（`..` 穿越 + ubuntu CI）→ 修复完成，**复验中** | test_worktrees 53 过（Windows）/49 过（WSL Linux 实测）；冻结 51 过 | 复验确认穿越三形态全拒 + 不误伤 + 台账落地 |
+| #376 | [#390](https://github.com/newkicar/truly-jarvis/pull/390)（head `5f0f3e6`，rebase 自 fb9bb22） | — | **PASS @ 5f0f3e6**（复验重绑；range-diff 证逐字节等价）；CI 三 job 全绿（test 3.12 pass 20m47s，#391 竞态未触发） | 新套件 23 过；AC 抽查 41/41；全量 4505 过/0 失败 | 待 rebase 至含 #377 的 main（3 共享文件解冲突）+ 复验 + 合并确认；subagent_hitl/config_agents 无 SURFACE_MANIFEST 条目 |
+| #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `e28468e`，修复自 22f2153） | **`58ed9a0`**（squash，2026-12-31） | FAIL @ 22f2153 → 修复 → **PASS+NOTES @ e28468e**（复验 9 项全过；报告 pull/389#issuecomment-8255371549） | test_worktrees 53 过；冻结 44 过；CI 三 job 全绿；合并后 main 复验 check 绿 + 53 过 | NOTES：生产 validate_path 盘符路径跳 `..` 复检为 #10 已知边界（防线在 worktree 层）；未来新增包含性判定须按 `path-compare-normalize` 规则收口 |
 | #378 | — | — | — | — | — |
 | #379 | — | — | — | — | — |
 
