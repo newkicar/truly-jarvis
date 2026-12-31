@@ -11,7 +11,7 @@
 | ~~`wt-377-isolation`~~ | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🟢 **#377 已合并**（squash `58ed9a0`，Issue CLOSED），main 验证过（check 绿 + test_worktrees 53 过），worktree/分支已清理 → #378 待开工 |
 | ~~`wt-378-approval`~~ | B：审批 | #378 并发审批队列 | #350、#362、#377（均已合入） | 🟢 **已合并**（squash `8cf86fa`，Issue #378 经 `Fixes #378` 自动关闭），CI 三绿（test 3.12 13m10s），验证 PASS+NOTES @ 0525558，合并后 main 验证过（check 绿 + 378 套件 19 + 交界 185），worktree/分支已清理 |
 | ~~`wt-391-race`~~ | A2：竞态修复 | #391 capture_subagent_middleware 并发竞态 | #364（后台子代理） | 🟢 **已合并**（squash `dbebdd3`，Issue #391 经 `Fixes #391` 自动关闭），CI 三绿，验证 PASS+NOTES @ d8e86ab（10 项全过），worktree/分支已清理（含 `nul` 垃圾文件 `\\?\` 字面路径删除） |
-| `wt-379-queue` | C：合并 | #379 合并队列 + PR/CI 状态工具 | #376 + #377 + #378 + #364（**全部已合入**，2027-01-01 开工） | 🔵 **PR #394 已提**（head `5a58df1` @ main `8cf86fa`，11 文件 +2710/-6，+60 测试，AC 6/6 自证）→ **独立验证运行中** + CI 守望 |
+| ~~`wt-379-queue`~~ | C：合并 | #379 合并队列 + PR/CI 状态工具 | #376 + #377 + #378 + #364（**全部已合入**，2027-01-01 开工） | 🟢 **已合并**（squash `69f4150`，Issue #379 经 `Fixes #379` 自动关闭），CI 三绿（test 3.12 20m32s），验证 PASS+NOTES @ 5a58df1aa1a…（10 项全过 + 基线定谳），合并后 main 验证过（check 绿 + 新套件 60 + 冻结 87），worktree/分支已清理 |
 
 ## 执行顺序
 
@@ -43,7 +43,7 @@
 | #376 | [#390](https://github.com/newkicar/truly-jarvis/pull/390) | **`4c139a1`**（squash，2026-12-31T14:25Z） | 四轮验证：PASS+NOTES @ fb9bb22 → PASS @ 5f0f3e6 → **PASS @ 6056d98**（终版，证据 issuecomment-8256545208）；期间第四轮虚假前提指令被验证 Agent 拒执行（见异常事件登记） | 终版：check 绿 + workflow_agents 23 + coding_mode 19 + worktrees 53 + 冻结 51 + 冒烟 41/41；CI 三绿（test 3.12 16m59s）；合并后 main 复验全绿 | subagent_hitl/config_agents 无 SURFACE_MANIFEST 条目（预存缺口，建议回填）；全量期 .gitignore 泄漏归属未定位（PR 遗留项） |
 | #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `e28468e`，修复自 22f2153） | **`58ed9a0`**（squash，2026-12-31） | FAIL @ 22f2153 → 修复 → **PASS+NOTES @ e28468e**（复验 9 项全过；报告 pull/389#issuecomment-8255371549） | test_worktrees 53 过；冻结 44 过；CI 三 job 全绿；合并后 main 复验 check 绿 + 53 过 | NOTES：生产 validate_path 盘符路径跳 `..` 复检为 #10 已知边界（防线在 worktree 层）；未来新增包含性判定须按 `path-compare-normalize` 规则收口 |
 | #378 | [#393](https://github.com/newkicar/truly-jarvis/pull/393) | **`8cf86fa`**（squash，2026-12-31T17:22Z） | **PASS+NOTES @ 0525558**（9 项全过 + 8 安全审读点，报告 pull/393#issuecomment-8260659736 / CI 更新 8260830057） | #378 套件 19 + 交界回归 185 + #350 drift 11 + check 绿；排除集补跑 4757 过/0 失败（deselect 3 预存崩点，逐条单跑绿实证 + 排除理由分层如实）；CI 三绿（test 3.12 13m10s）；**合并后 main 复验全绿**（check + 19 + 185） | GUI 批量按钮（内核已支持）、同名并发冲突（ADR-0024）、CLI 无超时（input() 限制）、GUI 超时卡片无视觉标记（均已写 PR） |
-| #379 | [#394](https://github.com/newkicar/truly-jarvis/pull/394)（head `5a58df1`） | — | 独立验证运行中 | 开发自证：新套件 60（14+13+33）+ 冻结/新模块/config 272 + check 绿 + 全量 Run#3 4820 执行零失败（Run#4 唯一失败 = 预存 flaky `test_kill_active_scoped_preserves_other_thread`，验证 Agent 复核中）+ 三崩点排除集法（GC 族第三次整族复现取证） | 待独立验证 PASS + CI 绿 → 合并 → **交付报告 → 关 #375 map**；遗留（已写 PR）：3 预存崩点、1 预存 flaky、127 退出码、ci_wait daemon 生命周期 |
+| #379 | [#394](https://github.com/newkicar/truly-jarvis/pull/394) | **`69f4150`**（squash，2026-12-31T20:13Z） | **PASS+NOTES @ 5a58df1aa1a977158b5a797ce682746ac83c4531**（10 项全过 + 基线定谳，报告 pull/394#issuecomment-8264391558） | 新套件 60（14+13+33）+ 冻结 145 + check_surface 13 消费 + check 绿；全量四路证据（崩前 HEAD 3096/基线 3024 零失败 + 基线同点同签名定谳 + 开发完整跑唯一失败证预存 + CI 三绿 20m32s）；**合并后 main 复验全绿**（check + 60 + 87） | 遗留（已写 PR）：3+1 预存崩点（GC/shiboken 族，**建议单独立项追踪**）、1 预存 flaky（基线 11 轮 3 现）、127 退出码（预存退出期族）、`stop_ci_scheduler` 零调用点 |
 | #391 | [#392](https://github.com/newkicar/truly-jarvis/pull/392) | **`dbebdd3`**（squash，2026-12-31T16:43Z） | **PASS+NOTES @ d8e86ab**（10 项全过，报告 pull/392#issuecomment-8259929189） | 红→绿实证（还原修复 1 failed CI 签名逐字 / 修复 1 passed）；冻结 52 + evals 16 + check 绿；CI 三绿（test 3.12 16m53s）；**合并后 main 复验全绿**（check PASSED + 391 套件 1 passed + 冻结 52 passed） | 全量本机不可完成（#253/#256 native 崩族预存，对照实验证与本 diff 无因果）；锁持有期=create_call 全程（卡死连带等待，优于修复前静默污染）；工作树残留 `nul` 垃圾文件已 `\\?\` 删除 |
 
 > 新发现预存缺陷：**#391** capture_subagent_middleware 并发 patch/restore 竞态（#364 族，needs-triage，含复现脚本）——阻塞 evals CI 的无关 PR，不属本批引入。**已于 2026-12-31 修复合并（#392/`dbebdd3`），Issue 关闭。**
@@ -51,6 +51,8 @@
 > **`nul` 垃圾文件之谜（已解，2027-01-01）**：wt-391-race 与 verify-378 清理时各现一个名为 `nul` 的无法用标准 `del`/`rd` 删除的文件。第二例删除前取证：816 字节，内容为 **gh CLI 的 hint 文本**（短语在 gh 二进制内 grep 命中）。机制 = 某 Agent 命令在 bash 里用 cmd 习惯的 `> nul` 重定向——bash 无 NUL 设备语义，落成真实文件（捕获的是 gh stdout）；Win32 名称解析仍把 `nul` 当设备，故删除须走 `\\?\` 字面路径 API（Python `os.remove`）。**纪律：本环境 bash 重定向用 `> /dev/null`，禁用 `> nul`。** 两文件均已清除。
 
 ## 用户指令（2026-12-31）：关闭当前所有开放 issue
+
+> **✅ 已完成（2027-01-01）**：#376/#377/#378/#379/#391 全部合并关闭（`Fixes` 关键字自动关单逐票实证），#375 map 经交付报告关闭（报告 = issuecomment-8264463631，含整图验收诚实评估：项 1 实质达成 + 两点注记、项 2 evals 基线未达成 + 处置选项）。**仓库开放 issue 清零**；worktree/分支全清；main 终态 `69f4150` 复验全绿。
 
 - **范围**：#376/#378/#379 全流程（开发→独立验证→合并→关闭）+ #391 修复后关闭 + #375 map 最后关（4 子任务全合并 + 交付报告后）。#342/#352 旧 map 已核实子任务全 CLOSED 并补关（2026-12-31，评论见 issue）。
 - **合并授权**：门禁齐备（独立验证 PASS/PASS+NOTES + CI 全绿 + MERGEABLE）即合并（squash + 删分支），事后呈报证据；安全/隐私/数据删除/权限/资金类高风险事项仍升级人确认。
