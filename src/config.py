@@ -277,6 +277,9 @@ class Config:
     pricing: dict = field(default_factory=dict)
     # dotdir keep-first: 压缩时开头逐字保留进 summary 的消息条数（0 = 不钉头，纯上游行为）；默认 0
     keep_first_messages: int = 0
+    # #360: 压缩时最近逐字保留的消息条数（jarvis.json compaction.keep_recent，默认 6；
+    # 与钉头 keep_first 并存；工具调用/结果成对不拆由上游 _find_safe_cutoff_point 保证）
+    compaction_keep_recent: int = 6
     # goal: /goal 自动续跑预算（回合数）；jarvis.json goals.max_turns，缺省 200（0=不限）
     goals_max_turns: int = 200
     # #24: /goal token 预算；jarvis.json goals.token_budget，缺省 None=不限（0=不限档）
@@ -723,6 +726,21 @@ def load_config(  # noqa: C901
     if keep_first_messages < 0:
         keep_first_messages = 0
 
+    # #360: compaction.keep_recent（压缩时最近逐字保留的消息条数；默认 6；非法/非正值告警回落 6）
+    compaction_cfg = data.get("compaction")
+    if not isinstance(compaction_cfg, dict):
+        if compaction_cfg is not None:
+            logging.warning("compaction 段非对象，忽略: %r", compaction_cfg)
+        compaction_cfg = {}
+    try:
+        compaction_keep_recent = int(compaction_cfg.get("keep_recent", 6))
+    except (TypeError, ValueError):
+        logging.warning("compaction.keep_recent 非整数，回落默认 6: %r", compaction_cfg.get("keep_recent"))
+        compaction_keep_recent = 6
+    if compaction_keep_recent < 1:
+        logging.warning("compaction.keep_recent 应为正整数，回落默认 6: %r", compaction_cfg.get("keep_recent"))
+        compaction_keep_recent = 6
+
     goals_cfg = data.get("goals", {})
     if not isinstance(goals_cfg, dict):
         goals_cfg = {}
@@ -831,6 +849,7 @@ def load_config(  # noqa: C901
         notifications=notifications_cfg,
         context_limit=context_limit,
         keep_first_messages=keep_first_messages,
+        compaction_keep_recent=compaction_keep_recent,
         goals_max_turns=goals_max_turns,
         goals_token_budget=goals_token_budget,
         share_agent_skills=share_agent_skills,

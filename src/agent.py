@@ -901,6 +901,11 @@ def _build_compaction_middleware(model, backend, config):
         _keep_first = max(0, int(_kf_raw))
     except (TypeError, ValueError):
         _keep_first = 0
+    # #360: 最近逐字保留条数（compaction.keep_recent，默认 6；与钉头并存）
+    try:
+        _keep_recent = max(1, int(getattr(config, "compaction_keep_recent", 6) or 6))
+    except (TypeError, ValueError):
+        _keep_recent = 6
     # #194: 非默认配置才注入钉头版（keep_first>0 / auto_compaction>0）。
     # 默认配置不注入 → 复用 deepagents 原生 SummarizationMiddleware 层为唯一压缩层
     # （净代码减法）；非默认版经 name 同名原地替换原生层，不产生双层并存。
@@ -913,6 +918,7 @@ def _build_compaction_middleware(model, backend, config):
                 backend,
                 keep_first=_keep_first,
                 auto_compaction=_auto_compaction,
+                keep_recent=_keep_recent,
             )
         except Exception as exc:  # noqa: BLE001 环境不可用时跳过压缩，不影响启动
             logging.warning("上下文压缩中间件不可用，跳过: %s", exc)

@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 _EMPTY_HISTORY_PLACEHOLDER = "No previous conversation history."
 _TOO_LONG_PLACEHOLDER = "Previous conversation was too long to summarize."
 
+# #360: compaction.keep_recent 缺省值（最近逐字保留的消息条数）
+_DEFAULT_KEEP_RECENT = 6
+
 # ---------------------------------------------------------------------------
 # #360 七节结构化摘要模板。章节标题保留英文（与 OpenCode compaction.ts 一致，
 # 便于以后对照与解析），内容语言跟随会话。模板骨架与两套规则在首次压缩与
@@ -337,27 +340,38 @@ def build_compaction_middleware(
     *,
     keep_first: int = 0,
     auto_compaction: int = 0,
+    keep_recent: int = 6,
     trim_tokens_to_summarize: int | None = None,
     token_counter: Any | None = None,
 ) -> KeepFirstCompactionMiddleware:
     """构造 keep-first 压缩中间件（create_summarization_middleware 的钉头版）。
 
     - auto_compaction > 0：trigger 固定为 ("tokens", auto_compaction)，其余走上游默认；
-    - 否则：compute_summarization_defaults(model) 全量透传（profile 有
-      max_input_tokens 时 fraction 0.85/0.10，否则 tokens 170000 / messages 6 兜底），
-      复刻 deepagents 原生 create_summarization_middleware 行为。
+    - 否则：compute_summarization_defaults(model) 取 trigger（profile 有
+      max_input_tokens 时 fraction 0.85，否则 tokens 170000 兜底），
+      复刻 deepagents 原生 create_summarization_middleware 的触发语义。
 
     #360：summary prompt 不再是参数——摘要生成一律由本模块的七节模板接管
     （首次 JARVIS_COMPACT_PROMPT / 二次 JARVIS_COMPACT_UPDATE_PROMPT + nudge 校验）。
+    #360：keep 一律为 ("messages", keep_recent)（jarvis.json compaction.keep_recent，
+    默认 6 条最近消息逐字保留、不进摘要；与钉头 keep_first 并存）。工具调用/结果
+    成对不拆由上游 _find_safe_cutoff_point 保证（切点落在 ToolMessage 时回退到
+    父 AIMessage）。注意：profile 分支不再用 fraction 0.10 的 token 比例保留窗
+    ——保留窗形态统一为消息条数（issue #360 规格）。
     """
     from langchain_core.messages.utils import count_tokens_approximately
 
     if token_counter is None:
         token_counter = count_tokens_approximately
+    try:
+        keep_recent = max(1, int(keep_recent))
+    except (TypeError, ValueError):
+        keep_recent = _DEFAULT_KEEP_RECENT
     if auto_compaction > 0:
         kwargs: dict[str, Any] = dict(
             backend=backend,
             trigger=("tokens", int(auto_compaction)),
+            keep=("messages", keep_recent),
             keep_first=keep_first,
             token_counter=token_counter,
         )
@@ -369,7 +383,7 @@ def build_compaction_middleware(
         model,
         backend=backend,
         trigger=defaults["trigger"],
-        keep=defaults["keep"],
+        keep=("messages", keep_recent),
         truncate_args_settings=defaults["truncate_args_settings"],
         keep_first=keep_first,
         trim_tokens_to_summarize=trim_tokens_to_summarize,

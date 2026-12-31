@@ -23,8 +23,10 @@ from src.context_compaction import (
     JARVIS_COMPACT_UPDATE_PROMPT,
     NUDGE_PROMPT,
     KeepFirstCompactionMiddleware,
+    build_compaction_middleware,
     missing_sections,
 )
+from tests.conftest import make_fake_config
 from tests.test_context_compaction import VALID_SUMMARY, _FakeBackend
 
 
@@ -395,6 +397,124 @@ def test_identifiers_preserved_verbatim():
     # 摘要输入同样逐字保留（路径/编号/错误原文原样进 prompt）
     prompt = model.calls[0]
     assert "#352" in prompt and "be6d0da" in prompt and error_text in prompt
+
+
+# ---------------------------------------------------------------------------
+# 最近逐字保留 compaction.keep_recent（AC：最近 K 条逐字保留且工具调用/结果成对）
+# ---------------------------------------------------------------------------
+
+
+def test_factory_keep_recent_default_and_explicit():
+    mw = build_compaction_middleware(_ScriptedModel(), _FakeBackend())
+    assert mw._lc_helper.keep == ("messages", 6)  # 缺省 6
+    mw3 = build_compaction_middleware(_ScriptedModel(), _FakeBackend(), keep_recent=3)
+    assert mw3._lc_helper.keep == ("messages", 3)
+    # 非法值回落缺省；0/负值钳到 1（LC 校验 messages 阈值必须 > 0）
+    assert build_compaction_middleware(_ScriptedModel(), _FakeBackend(), keep_recent="abc")._lc_helper.keep == (
+        "messages",
+        6,
+    )
+    assert build_compaction_middleware(_ScriptedModel(), _FakeBackend(), keep_recent=0)._lc_helper.keep == (
+        "messages",
+        1,
+    )
+
+
+def test_keep_recent_pair_integrity():
+    """AC：切点落在 ToolMessage 时回退到父 AIMessage——工具调用/结果成对保留，不拆对。"""
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    model = _ScriptedModel([VALID_SUMMARY])
+    mw = KeepFirstCompactionMiddleware(
+        model,
+        backend=_FakeBackend(),
+        trigger=("messages", 7),
+        keep=("messages", 2),
+    )
+    # 朴素切点 = 7-2 = 5 落在 T3（ToolMessage）→ 上游回退到 A3（父 AIMessage）
+    msgs = [
+        HumanMessage(content="H0"),
+        AIMessage(content="A1", tool_calls=[{"name": "execute", "args": {"command": "ls"}, "id": "tc1"}]),
+        ToolMessage(content="out1", tool_call_id="tc1", name="execute"),
+        HumanMessage(content="H2"),
+        AIMessage(content="A3", tool_calls=[{"name": "execute", "args": {"command": "dir"}, "id": "tc2"}]),
+        ToolMessage(content="out3", tool_call_id="tc2", name="execute"),
+        HumanMessage(content="H3"),
+    ]
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return SimpleNamespace(model=model, messages=[])
+
+    mw.wrap_model_call(ModelRequest(model=model, messages=list(msgs), state={}), handler)
+    out_msgs = seen[0].messages
+    # summary + 3 条保留（A3/T3/H3）：成对回退使保留窗扩到 3 条
+    assert len(out_msgs) == 4
+    assert out_msgs[0].additional_kwargs["lc_source"] == "summarization"
+    kept_ai, kept_tool, kept_h = out_msgs[1], out_msgs[2], out_msgs[3]
+    assert isinstance(kept_ai, AIMessage) and kept_ai.content == "A3"
+    assert isinstance(kept_tool, ToolMessage) and kept_tool.tool_call_id == "tc2"
+    assert kept_h.content == "H3"
+    # 被摘要区间 = 切点前的 4 条（含 A1/tc1 对，不拆对）
+    prompt = model.calls[0]
+    assert "H0" in prompt and "A1" in prompt and "out1" in prompt
+    assert "A3" not in prompt
+
+
+def test_config_parses_keep_recent(workdir, monkeypatch):
+    """jarvis.json compaction.keep_recent 解析：缺省 6 / 显式值 / 非法回落 / 非正值回落。"""
+    import json
+
+    from src.config import load_config
+
+    home = workdir / "jh"
+    home.mkdir()
+    monkeypatch.setenv("JARVIS_HOME", str(home))
+    env_file = workdir / ".env"
+    env_file.write_text("base_url:https://x.com\napi_key:k\nmodel_id:m\ntavily_key:t\n", encoding="utf-8")
+
+    def _load(compaction_section):
+        json_file = workdir / f"jarvis-{uuid.uuid4().hex[:8]}.json"
+        payload = {
+            "model": {"base_url_env": "BASE_URL", "api_key_env": "API_KEY", "model_id_env": "MODEL_ID"},
+            "obsidian_vault": str(workdir / "vault"),
+            "memory_dir": "memory",
+            "skills": [],
+            "mcps": {"servers": {}},
+            "schedules": [],
+        }
+        if compaction_section is not None:
+            payload["compaction"] = compaction_section
+        json_file.write_text(json.dumps(payload), encoding="utf-8")
+        return load_config(env_file=env_file, json_file=json_file)
+
+    assert _load(None).compaction_keep_recent == 6  # 缺省
+    assert _load({}).compaction_keep_recent == 6
+    assert _load({"keep_recent": 9}).compaction_keep_recent == 9
+    assert _load({"keep_recent": "abc"}).compaction_keep_recent == 6  # 非整数回落
+    assert _load({"keep_recent": 0}).compaction_keep_recent == 6  # 非正值回落
+    assert _load({"keep_recent": -3}).compaction_keep_recent == 6
+    assert _load("not-a-dict").compaction_keep_recent == 6  # 段非对象回落
+
+
+def test_agent_wiring_passes_keep_recent(workdir):
+    """agent._build_compaction_middleware 把 config.compaction_keep_recent 传进工厂。"""
+    import dataclasses
+
+    from src.agent import _build_compaction_middleware
+
+    cfg = make_fake_config(workdir)
+    assert cfg.compaction_keep_recent == 6  # dataclass 缺省
+    # 门控：keep_first/auto_compaction 均 0 → 不注入（#194 契约不变）
+    assert _build_compaction_middleware(_ScriptedModel(), _FakeBackend(), cfg) is None
+    cfg_auto = dataclasses.replace(cfg, auto_compaction=50000)
+    mw = _build_compaction_middleware(_ScriptedModel(), _FakeBackend(), cfg_auto)
+    assert mw is not None and mw._lc_helper.keep == ("messages", 6)
+    cfg_k9 = dataclasses.replace(cfg_auto, compaction_keep_recent=9)
+    mw9 = _build_compaction_middleware(_ScriptedModel(), _FakeBackend(), cfg_k9)
+    assert mw9._lc_helper.keep == ("messages", 9)
 
 
 # ---------------------------------------------------------------------------
