@@ -69,6 +69,7 @@ from src.subagents import (
 from src.tools import make_deep_search_tool, make_quick_search_tool, make_search_tool
 from src.vault_guard import VaultWriteGuardMiddleware
 from src.wiki import make_wiki_tools
+from src.workflow_agents import build_workflow_specs
 
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
@@ -140,6 +141,13 @@ TOOL_DESCRIPTION_OVERRIDES = {
         "Delegate work to a subagent in an isolated context. "
         "Use subagentType researcher for web + /vault/ research, multi-source synthesis, or deep search; "
         "use knowledge_keeper when the user wants to save vetted knowledge to /vault/Inbox/. "
+        "Workflow roles (multi-agent delivery): use dev to implement one assigned issue inside its "
+        "assigned worktree (dev runs the unified checks and reports results verbatim); "
+        "use verify to independently check delivered code against the acceptance criteria "
+        "(read-only; conclusion PASS/PASS+NOTES/FAIL bound to head SHA); "
+        "use merge for merge-queue ordering, rebase requirements, CI status and post-merge main "
+        "verification (no file-write tools; merges need human confirmation). "
+        "Dev/verify/merge dispatch prompts must include the acceptance criteria and the worktree path. "
         "Pass the user's intent verbatim in the description."
     ),
     "write_todos": (
@@ -209,7 +217,8 @@ def build_tooling_block(config: Config) -> str:
             "## 工具与技能",
             "- 主代理工具: quick_search, execute, read/grep/glob/ls, task, write_todos"
             + (f", MCP×{mcp_n}" if mcp_n else ""),
-            "- 子代理: researcher（联网+vault）, knowledge_keeper（Inbox 沉淀）",
+            "- 子代理: researcher（联网+vault）, knowledge_keeper（Inbox 沉淀）, "
+            "dev/verify/merge（开发工作流：实现/独立验证/合并管理，详见 task 工具说明）",
             "- Skills: deepagents 已 discovery frontmatter；相关任务 read_file 对应 SKILL.md",
         ]
     )
@@ -1313,6 +1322,22 @@ def build_agent(
     researcher, knowledge_keeper, config_subagents = _build_subagent_specs(
         config, guards, deny_middleware, mode
     )
+    # #376: 工作流角色子代理（dev/verify/merge，src/workflow_agents.py）——仅
+    # assistant 模式；coding 子代理面冻结为 explore/general（#346 不混装硬约束）。
+    # 角色配置（agents.<role>.model/prompt_extra）与自定义子代理同命名空间但语义
+    # 不同：角色名保留（config_agents.RESERVED_AGENT_NAMES），build_config_subagents
+    # 拒收同名条目，本处经 role_config 专读。模型构造失败 → 告警回落主模型（#292 范式）。
+    workflow_specs = (
+        build_workflow_specs(
+            load_plugin_wiring(config).agents,
+            deny_middleware=deny_middleware,
+            media_guard=guards["media_guard"],
+            result_guard=guards["result_guard"],
+            model_factory=lambda model_id: _make_model(config, model_id=model_id),
+        )
+        if mode != "coding"
+        else []
+    )
     memory_files = _collect_memory_files(config, profile_spec)
     # #345 第二步：memory 注入模式——index（缺省：停用 memory= 全文注入，
     # 索引文本拼进 system prompt，全文由模型 read_file 按需读）；
@@ -1365,7 +1390,7 @@ def build_agent(
     subagent_default_tools = [t for t in main_tools if getattr(t, "name", "") != "question"]
     wrapped = wrap_subagents_with_hitl(
         model=model,
-        specs=[researcher, knowledge_keeper, *config_subagents],
+        specs=[researcher, knowledge_keeper, *config_subagents, *workflow_specs],
         interrupt_on=interrupt_on,
         checkpointer=checkpointer,
         permission_state=permission_state,

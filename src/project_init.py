@@ -67,6 +67,10 @@ JARVIS_JSON_TEMPLATE: dict = {
         "delete": "ask",
     },
     "hooks": {"permission": []},
+    # #376: 工作流角色子代理 dev/verify/merge 内置注册（assistant 模式子代理面），
+    # 可按角色配置："agents": {"verify": {"model": "<模型id>", "prompt_extra": "<追加说明>"}}
+    # —— model 缺省继承主模型；prompt_extra 为 append 语义（不覆盖内置红线段）。
+    # 角色名保留：同名自定义子代理会被拒收（config_agents.RESERVED_AGENT_NAMES）。
     "rag": {
         "ollama_base_url": "http://localhost:11434",
         "embed_model": "quentinz/bge-small-zh-v1.5",

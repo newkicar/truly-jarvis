@@ -112,3 +112,5 @@ _*.ps1
 evals-out/
 tests/_evals_runs/
 
+# #376 工作流角色套件自建目录（temp 中毒纪律）
+tests/.tmp_workflow_agents/
