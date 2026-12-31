@@ -115,6 +115,7 @@ _HELP_COMMANDS = """\
   /sched-pending [list|approve|reject|cancel <task_id>]  处置待审批定时运行（无参=列 pending；approve=断点恢复，reject/cancel=显式终结）
   /templates [名称]  列出/安装内置定时任务模板到 schedules/（热重载生效）
   /init        生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）
+  /permissions [del <tool> <pattern>]  列出已学放行模式 / 逐条删除（删除后恢复逐次审批）
   /profiles [id] [--validate]  诊断 Agent Profile（列/校验/记忆/skill/权限）
   /usage          查看上下文占用与会话 token/成本
 直接输入文字开始对话。
@@ -122,7 +123,7 @@ _HELP_COMMANDS = """\
 
 CLI_HELP = (
     _HELP_COMMANDS
-    + "审批操作时: [y]本次放行 [n]拒绝 [e]编辑参数 [a]always approve(q 放弃本轮)；\n"
+    + "审批操作时: [y]本次放行 [n]拒绝 [e]编辑参数 [a]始终允许(模式)(q 放弃本轮)；\n"
     + f"也可直接编辑 {JARVIS_JSON} 的 permissions 段（allow/ask/deny）。\n"
     + "proxy.review（LLM 替我审批）：放行显示 ⚡ 标记；回落人工审批时审批提示显示审查注记。\n"
 )
@@ -137,7 +138,7 @@ TUI_HELP = (
      + "集成终端若 Ctrl+C 直接杀进程，请用 /exit。\n"
     + "Esc 三段（运行中）：Esc#1 提醒取消 → 1.5s 内 Esc#2 取消本轮 → 收尾后 1.5s 内 Esc#3 撤回上一轮。\n"
     + "撤回：/undo 一键回退（自动快照可用时文件+会话对齐回退到上一快照，/redo 恢复；无快照时撤回最近 1 条消息）；TUI 空闲时双 Esc（1.5s 内）撤回上一轮，单 Esc 不退出。\n"
-    + "HITL 审批时: 点击按钮选择（放行/永久放行/拒绝/编辑参数），Esc 放弃。\n"
+    + "HITL 审批时: 点击按钮选择（放行/始终允许/拒绝/编辑参数），Esc 放弃。\n"
     + "proxy.review（LLM 替我审批）：transcript 放行显示 ⚡ 标记；回落人工审批时弹窗显示注记。\n"
 )
 
@@ -148,7 +149,7 @@ GUI_HELP = (
     + "命令：菜单栏「命令」直达（含全部 / 命令）；「筛选命令…」按名称快速定位。\n"
     + "复制：/copy-session 复制会话 ID；/copy 复制最近 AI 回复 / 代码块 / 整段会话。\n"
     + "自检：/doctor 以对话框展示（可滚动、可选中），不进状态栏。\n"
-    + "HITL 审批时: 审批卡片点击按钮选择（放行/永久放行/拒绝/编辑参数/放弃本轮）。\n"
+    + "HITL 审批时: 审批卡片点击按钮选择（放行/始终允许/拒绝/编辑参数/放弃本轮）。\n"
     + "退出：/exit 或关闭窗口。\n"
     + "proxy.review（LLM 替我审批）：开启后安全审批自动放行，危险回落人工审批（GUI 卡片注记后续工单）。\n"
     + "侧边会话：侧栏仅 /help /use /doctor /side close；默认 Plan + 替我审批（不可更改）；/side close 关闭即删除并回主线。\n"
@@ -2410,19 +2411,25 @@ def always_approve(
     tool: str,
     args: dict | None = None,
     prefix: str | None = None,
+    pattern: str | None = None,
 ) -> bool:
-    """永久放行并持久化到 jarvis.json（always approve 入口，工单 03/04）。
+    """永久放行并持久化到 jarvis.json（always approve 入口，工单 03/04 + #362）。
 
-    - execute 且带 args/prefix：按命令前缀写回 "<prefix> *": allow
+    - pattern 非空（#362 模式学习）：用户确认的细粒度模式原样写入
+      {模式: "allow"}（execute "git status *" / 文件工具 "src/**"），
+      不做前缀改写；无效模式（空/通配开头）回落整工具；
+    - execute 且带 args/prefix（无 pattern）：按命令前缀写回 "<prefix> *": allow
       （前缀未显式给定时由 args 的 command 提取，shell 包装两级剥离）；
     - 其余（含 args=None 的旧调用）：整工具 allow，行为与旧版一致。
 
     返回 True 表示已持久化；False 表示该工具不在 gated 列表、无法持久化。
     仅改 state + 写回 jarvis.json，无需重建 agent（运行时即生效）。
     """
+    from src.approval_patterns import validate_pattern_edit
     from src.permissions import (
         GATED_TOOLS,
         apply_permission_override,
+        approve_pattern,
         approve_prefix,
         dump_permissions_json,
         extract_command_prefix,
@@ -2431,7 +2438,17 @@ def always_approve(
 
     if tool not in GATED_TOOLS:
         return False
-    if tool == "execute" and (args or prefix):
+    if pattern:
+        # #362：模式直通（前端已做 validate_pattern_edit；此处防御性复验，
+        # 不通过则回落整工具——宁可宽不可错，且写入前用户已确认过原建议）。
+        original = command(args) if tool == "execute" else (args or {}).get(
+            "file_path", (args or {}).get("path", "")
+        )
+        if validate_pattern_edit(tool, pattern, str(original or "")):
+            approve_pattern(permission_state, tool, pattern)
+        else:
+            apply_permission_override(permission_state, tool, "allow")
+    elif tool == "execute" and (args or prefix):
         p = prefix or (extract_command_prefix(command(args)) if args else None)
         if p and p != "*":
             approve_prefix(permission_state, p)
@@ -2444,6 +2461,48 @@ def always_approve(
         project_root() / "jarvis.json",
     )
     return True
+
+
+def permissions_command_text(permission_state: dict | None, raw_command: str) -> str:
+    """#362 /permissions：列出已学模式 / 逐条删除（写回 jarvis.json，即时生效）。
+
+    - 无参：清单（工具 + 模式 + 删除用法）；
+    - ``/permissions del <tool> <pattern>``：删除一条模式键（state 即时生效 +
+      jarvis.json 持久化；重启后 jarvis.json 不再含该键 = 删除持久）。
+      模式含空格须加引号（shlex 解析，引号剥离）。
+    """
+    import shlex
+
+    from src.permissions import dump_permissions_json, learned_patterns, revoke_pattern
+
+    if permission_state is None:
+        return "权限层未初始化，无法管理模式"
+    parts = shlex.split(raw_command)
+    if len(parts) >= 1 and parts[0] == "/permissions":
+        if len(parts) == 1:
+            patterns = learned_patterns(permission_state)
+            if not patterns:
+                return "还没有学到的放行模式（审批卡选「始终允许」即自动学习）"
+            lines = ["已学到的放行模式（删除后该模式恢复逐次审批）:"]
+            for tool, pattern in patterns:
+                lines.append(f"  {tool}: {pattern}    （删除: /permissions del {tool} \"{pattern}\"）")
+            return "\n".join(lines)
+        if len(parts) >= 2 and parts[1] == "del":
+            if len(parts) != 4:
+                return "用法: /permissions del <tool> <pattern>（模式含空格请加引号）"
+            tool, pattern = parts[2], parts[3]
+            if not revoke_pattern(permission_state, tool, pattern):
+                return f"未找到模式规则: {tool}: {pattern}（/permissions 查清单）"
+            try:
+                dump_permissions_json(
+                    current_permissions(permission_state),
+                    project_root() / "jarvis.json",
+                )
+            except OSError as exc:
+                return f"模式已从内存删除，但 jarvis.json 写回失败: {exc}"
+            return f"已删除 {tool}: {pattern}（该模式恢复逐次审批）"
+        return "用法: /permissions（清单）| /permissions del <tool> <pattern>（删除一条）"
+    return "用法: /permissions（清单）| /permissions del <tool> <pattern>（删除一条）"
 
 
 def expand_use_command(config, text: str) -> tuple[str | None, str | None]:
@@ -3326,6 +3385,8 @@ def dispatch_command(  # noqa: C901
         return text, None, None
     if cmd == "/yolo":
         return yolo_command_text(permission_state, thread_id, command), None, None
+    if cmd == "/permissions":
+        return permissions_command_text(permission_state, command), None, None
     if cmd == "/proxy":
         return proxy_command_text(permission_state, thread_id, command), None, None
     if cmd == "/proxy-log":

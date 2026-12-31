@@ -467,12 +467,110 @@ def test_always_approve_persists_gated_tool(monkeypatch, tmp_path):
     assert written["permissions"] == {"execute": "allow"}
 
 
+# --- #362 模式学习：always_approve(pattern=...) + /permissions 命令 ---
+
+def test_always_approve_pattern_writes_pattern_key(monkeypatch):
+    """#362: pattern 参数直通写规则键（validate 通过时），不改写前缀。"""
+    state = {"default": "ask", "tools": {"execute": "ask"}}
+
+    import src.commands as cmds
+    import src.permissions as perms
+
+    written = {}
+
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: written.update(p))
+    monkeypatch.setattr(
+        perms, "apply_permission_override",
+        lambda st, tool, action, value="*": st["tools"].__setitem__(tool, action),
+    )
+
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, pattern="git status *"
+    ) is True
+    assert state["tools"]["execute"] == {"*": "ask", "git status *": "allow"}
+    assert written["execute"] == {"*": "ask", "git status *": "allow"}
+
+
+def test_always_approve_pattern_invalid_falls_back_whole_tool(monkeypatch):
+    """#362: 无效模式（不覆盖本次调用）→ 回落整工具 allow（防御性）。"""
+    state = {"default": "ask", "tools": {"execute": "ask"}}
+
+    import src.commands as cmds
+    import src.permissions as perms
+
+    monkeypatch.setattr(cmds, "project_root", lambda: __import__("pathlib").Path("."))
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    monkeypatch.setattr(
+        perms, "apply_permission_override",
+        lambda st, tool, action, value="*": st["tools"].__setitem__(tool, action),
+    )
+
+    # "git log *" 不覆盖 "git status" → 回落整工具
+    assert commands.always_approve(
+        state, "execute", args={"command": "git status"}, pattern="git log *"
+    ) is True
+    assert state["tools"]["execute"] == "allow"
+
+
+def test_permissions_command_lists_patterns(monkeypatch):
+    """#362: /permissions 无参 = 清单（工具 + 模式 + 删除用法）。"""
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status *": "allow"}}}
+    out = commands.permissions_command_text(state, "/permissions")
+    assert "execute" in out
+    assert "git status *" in out
+    assert "/permissions del" in out
+
+
+def test_permissions_command_empty_state():
+    state = {"default": "ask", "tools": {}}
+    out = commands.permissions_command_text(state, "/permissions")
+    assert "还没有" in out
+
+
+def test_permissions_command_delete_persists(monkeypatch):
+    """#362: /permissions del <tool> <pattern> 删除规则键 + 写回 jarvis.json。"""
+    import src.permissions as perms
+
+    written = {}
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: written.update(p))
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git status *": "allow"}}}
+    out = commands.permissions_command_text(state, '/permissions del execute "git status *"')
+    assert "已删除" in out
+    assert "git status *" not in state["tools"]["execute"]
+    assert written["execute"] == {"*": "ask"}
+
+
+def test_permissions_command_delete_missing(monkeypatch):
+    """#362: 删除不存在的模式 → 指路清单，state 不变、不写盘。"""
+    import src.permissions as perms
+
+    monkeypatch.setattr(perms, "dump_permissions_json", lambda p, j: None)
+    state = {"default": "ask", "tools": {"execute": {"*": "ask", "git *": "allow"}}}
+    out = commands.permissions_command_text(state, '/permissions del execute "npm *"')
+    assert "未找到" in out
+    assert state["tools"]["execute"] == {"*": "ask", "git *": "allow"}
+
+
+def test_permissions_command_usage_for_bad_args():
+    state = {"default": "ask", "tools": {}}
+    out = commands.permissions_command_text(state, "/permissions del")
+    assert "用法" in out
+    out2 = commands.permissions_command_text(state, "/permissions bogus")
+    assert "用法" in out2
+
+
+def test_permissions_command_none_state():
+    assert "未初始化" in commands.permissions_command_text(None, "/permissions")
+
+
 def test_cli_help_and_tui_help_share_commands():
     assert "/exit" in commands.CLI_HELP
     assert "/exit" in commands.TUI_HELP
     assert "/delete-session" in commands.CLI_HELP
     assert "Ctrl+Insert" in commands.TUI_HELP
     assert "[y]本次放行" in commands.CLI_HELP
+    assert "[a]始终允许(模式)" in commands.CLI_HELP
     assert "按钮" in commands.TUI_HELP
     assert "[y]本次放行" not in commands.TUI_HELP
 

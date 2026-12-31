@@ -207,13 +207,13 @@ def test_decision_always_approve_no_state_skips_persist():
 def test_decision_always_approve_state_calls_commands(monkeypatch):
     seen = []
 
-    def fake(state, tool, args=None, prefix=None):
-        seen.append((tool, args, prefix))
+    def fake(state, tool, args=None, prefix=None, pattern=None):
+        seen.append((tool, args, prefix, pattern))
 
     monkeypatch.setattr(commands, "always_approve", fake)
     out = decision_from_choice("always_approve", name="execute", args={"command": "git"}, permission_state={"p": 1})
     assert out == {"type": "approve"}
-    assert seen == [("execute", None, None)]
+    assert seen == [("execute", None, None, None)]
 
 
 def test_decision_edit_with_edited_and_without():
@@ -580,8 +580,8 @@ def test_dispatch_always_approve_defers_persistence(monkeypatch):
     seen = []
     on_ao = []
 
-    def fake(state, tool, args=None, prefix=None):
-        seen.append((tool, args, prefix))
+    def fake(state, tool, args=None, prefix=None, pattern=None):
+        seen.append((tool, args, prefix, pattern))
 
     monkeypatch.setattr(commands, "always_approve", fake)
     inv = _exec_inv()
@@ -598,7 +598,7 @@ def test_dispatch_always_approve_defers_persistence(monkeypatch):
     assert on_ao == ["execute"]
     assert decisions == [{"type": "approve"}]
     assert intents == [
-        {"tool": "execute", "args": {"command": "git status"}, "prefix": "git"}
+        {"tool": "execute", "args": {"command": "git status"}, "prefix": "git", "pattern": None}
     ]
 
 
@@ -816,8 +816,17 @@ def test_cli_always_approve_non_gated_tool_no_persist(capsys):
 
 
 def test_cli_always_approve_execute_default_prefix():
+    # #362: execute 走模式流——回车采纳系统建议模式 "git status *"
     out = cli_approval.cli_prompt_action(_exec_inv(), permission_state={}, input_fn=_read_seq(["a", ""]))
-    assert out == {"decision": "always_approve", "prefix": "git"}
+    assert out == {"decision": "always_approve", "pattern": "git status *"}
+
+
+def test_cli_always_approve_execute_edit_pattern():
+    # #362: 输入更短模式（覆盖本次调用）→ 采纳输入值
+    out = cli_approval.cli_prompt_action(
+        _exec_inv(), permission_state={}, input_fn=_read_seq(["a", "git *"])
+    )
+    assert out == {"decision": "always_approve", "pattern": "git *"}
 
 
 def test_cli_always_approve_execute_wildcard_prefix():

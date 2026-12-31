@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QPushButton
 
+from src.gui.cards import ApprovalCard
 from tests.gui_fakes import ScriptedMockModel, cleanup_home, new_home
 from tests.test_gui_presenter import wait_until
 
@@ -15,11 +16,10 @@ def _inv(name="execute", args=None, path=None):
     return commands.ToolInvocation(name=name, args=args or {"command": "echo hi"}, path=path)
 
 
-def _card(inv, out):
+def _card(inv, out, **kw):
     from src.gui.cards import ApprovalCard
 
-    c = ApprovalCard(inv, "echo hi", lambda r: out.append(r), lambda: out.append(None))
-    return c
+    return ApprovalCard(inv, "echo hi", lambda r: out.append(r), lambda: out.append(None), **kw)
 
 
 # ---- widget 级（不碰 agent）
@@ -65,32 +65,177 @@ def test_edit_params_blank_keeps_original(qtbot):
     assert out[0]["edited"]["content"] == "old\n"
 
 
-def test_always_approve_non_execute_is_whole_tool(qtbot):
-    inv = _inv("write_file", {"file_path": "a.txt", "content": "x"})
+# ---- #362 模式学习：卡片「始终允许」档 ----
+
+def test_always_approve_pattern_editor_non_execute(qtbot):
+    """#362: 文件工具不再直接整工具放行——模式行（目录通配建议）+ 确认。"""
+    inv = _inv("write_file", {"file_path": "/tmp/demo/a.txt", "content": "x"})
     out: list = []
-    card = _card(inv, out)
+    card = ApprovalCard(
+        inv, "x", lambda r: out.append(r), lambda: out.append(None),
+        pattern_hint="/tmp/demo/**",
+    )
     qtbot.addWidget(card)
     card.btn_always.click()
-    assert out == [{"decision": "always_approve"}]
+    assert out == []  # 只展开模式行，未确认
+    assert card._prefix_edit.text() == "/tmp/demo/**"
+    # 确认按钮
+    for b in card.findChildren(QPushButton):
+        if "确认" in b.text():
+            b.click()
+            break
+    assert out == [{"decision": "always_approve", "pattern": "/tmp/demo/**"}]
 
 
-def test_always_approve_execute_has_prefix_editor(qtbot):
+def test_always_approve_pattern_editor_execute(qtbot):
 
     inv = _inv("execute", {"command": "git status"})
     out: list = []
-    card = _card(inv, out)
+    card = ApprovalCard(
+        inv, "git status", lambda r: out.append(r), lambda: out.append(None),
+        pattern_hint="git status *",
+    )
     qtbot.addWidget(card)
     card.btn_always.click()
-    assert card._prefix_edit.text() == "git"  # 默认前缀（extract_command_prefix）
-    card._prefix_edit.setText("git log")
-    card.findChild(QPushButton)
-    # 「确认永久放行」按钮
+    assert card._prefix_edit.text() == "git status *"  # 默认 = 系统建议模式
+    # 编辑为更窄模式（git 单 token 前缀，仍覆盖 "git status"）→ 确认
+    card._prefix_edit.setText("git *")
     for b in card.findChildren(QPushButton):
         if "确认" in b.text():
             b.click()
             break
     assert out and out[0]["decision"] == "always_approve"
-    assert out[0]["prefix"] == "git log"
+    assert out[0]["pattern"] == "git *"
+
+
+def test_always_approve_pattern_edit_rejected_when_not_covering(qtbot):
+    """#362: 编辑值不覆盖本次调用（不同命令）→ 拒绝提交，回落建议值。"""
+    inv = _inv("execute", {"command": "git status"})
+    out: list = []
+    card = ApprovalCard(
+        inv, "git status", lambda r: out.append(r), lambda: out.append(None),
+        pattern_hint="git status *",
+    )
+    qtbot.addWidget(card)
+    card.btn_always.click()
+    card._prefix_edit.setText("git log *")  # 不覆盖 "git status" → 拒
+    for b in card.findChildren(QPushButton):
+        if "确认" in b.text():
+            b.click()
+            break
+    assert out == []
+    assert card._prefix_edit.text() == "git status *"  # 回落建议值
+
+
+def test_pattern_edit_wider_prefix_allowed(qtbot):
+    """#362 语义定案：前缀更短 = 覆盖更宽（git * 覆盖 git status）→ 放行；
+    「改宽到整工具」由通配开头红线拦截，「整工具放行」保留在 /permissions 手动做。"""
+    inv = _inv("execute", {"command": "git status"})
+    out: list = []
+    card = ApprovalCard(
+        inv, "git status", lambda r: out.append(r), lambda: out.append(None),
+        pattern_hint="git status *",
+    )
+    qtbot.addWidget(card)
+    card.btn_always.click()
+    card._prefix_edit.setText("git *")  # 更短前缀 = 覆盖更宽 → 放行
+    for b in card.findChildren(QPushButton):
+        if "确认" in b.text():
+            b.click()
+            break
+    assert out == [{"decision": "always_approve", "pattern": "git *"}]
+
+
+def test_always_approve_wildcard_full_still_prefix_path(qtbot):
+    """#362: 输入「全」= 旧整工具逃生门（prefix "*" 语义保留）。"""
+    inv = _inv("execute", {"command": "git status"})
+    out: list = []
+    card = ApprovalCard(
+        inv, "git status", lambda r: out.append(r), lambda: out.append(None),
+        pattern_hint="git status *",
+    )
+    qtbot.addWidget(card)
+    card.btn_always.click()
+    card._prefix_edit.setText("全")
+    for b in card.findChildren(QPushButton):
+        if "确认" in b.text():
+            b.click()
+            break
+    assert out == [{"decision": "always_approve", "prefix": "*"}]
+
+
+def test_always_approve_hidden_when_no_pattern_hint(qtbot):
+    """#362: 无模式建议（危险前缀/项目外路径）→ 按钮禁用（4 按钮行仍在）；
+    防御性点击禁用按钮 = 无操作（不弹决策——无档可点）。"""
+    inv = _inv("execute", {"command": "git push origin main"})
+    out: list = []
+    card = ApprovalCard(inv, "git push", lambda r: out.append(r), lambda: out.append(None))
+    qtbot.addWidget(card)
+    assert card.btn_always.isEnabled() is False
+    card.btn_always.click()
+    assert out == []
+
+
+def test_pattern_editor_default_matches_suggestion(qtbot):
+    inv = _inv("execute", {"command": "whoami"})
+    out: list = []
+    card = ApprovalCard(
+        inv, "whoami", lambda r: out.append(r), lambda: out.append(None),
+        pattern_hint="whoami *",
+    )
+    qtbot.addWidget(card)
+    card.btn_always.click()
+    assert card._prefix_edit.text() == "whoami *"
+
+
+# ---- #362 payload 兼容（card_widget_from_payload 各长度形态）----
+
+def test_payload_8_tuple_injects_pattern_hint(qtbot):
+    """#362: 8-tuple（CardAsk 新载荷）尾位 = 模式建议，直接注入。"""
+    from src.gui.cards import card_widget_from_payload
+
+    inv = _inv("execute", {"command": "git status"})
+    card = card_widget_from_payload(
+        (inv, "git status", "cid", lambda r: None, lambda: None, None, None, "git status *")
+    )
+    assert card._pattern_hint == "git status *"
+    assert card.btn_always.isEnabled()
+
+
+def test_payload_5_tuple_suggests_none(qtbot):
+    """#362: 5-tuple 旧载荷无 runtime → 现算建议 fail-safe（危险命令 → 禁用）。"""
+    from src.gui.cards import card_widget_from_payload
+
+    inv = _inv("execute", {"command": "git push origin main"})
+    card = card_widget_from_payload(
+        (inv, "git push", "cid", lambda r: None, lambda: None)
+    )
+    assert card._pattern_hint is None
+    assert not card.btn_always.isEnabled()
+
+
+def test_payload_7_tuple_requester_no_hint(qtbot):
+    """#362: 7-tuple 旧载荷尾位 requester 不误读为模式建议；危险命令 → 禁用。"""
+    from src.gui.cards import card_widget_from_payload
+
+    inv = _inv("execute", {"command": "rm -rf x"})
+    card = card_widget_from_payload(
+        (inv, "rm", "cid", lambda r: None, lambda: None, None, {"name": "sub"})
+    )
+    assert card._pattern_hint is None
+    assert not card.btn_always.isEnabled()
+
+
+def test_payload_7_tuple_file_suggests_none_without_root(qtbot):
+    """#362: 文件工具旧载荷（无 runtime → 无 project_root）→ 建议 None。"""
+    from src.gui.cards import card_widget_from_payload
+
+    inv = _inv("write_file", {"file_path": "/tmp/demo/a.txt"})
+    card = card_widget_from_payload(
+        (inv, "w", "cid", lambda r: None, lambda: None)
+    )
+    assert card._pattern_hint is None
+    assert not card.btn_always.isEnabled()
 
 
 # ---- 全链路：真实卡片 + 脚本 mock（拒绝→改道→放行）
@@ -366,13 +511,13 @@ def test_soft_break_splits_long_tokens():
 # ---- Q5: 5 buttons on one row (compact QSS, no two-row split) ----
 def test_buttons_single_row(qtbot):
     out: list = []
-    card = _card(_inv(), out)
+    card = _card(_inv(), out, pattern_hint="whoami *")
     qtbot.addWidget(card)
     row = card._btn_row
     widgets = [row.itemAt(i).widget() for i in range(row.count())]
     btns = [w for w in widgets if w is not None]
     assert len(btns) == 5
-    assert [b.text() for b in btns] == ["放行", "永久放行", "拒绝", "编辑参数", "放弃本轮"]
+    assert [b.text() for b in btns] == ["放行", "始终允许", "拒绝", "编辑参数", "放弃本轮"]
     # one trailing stretch item (row no longer split in two)
     assert row.count() == 6
 
@@ -380,7 +525,7 @@ def test_buttons_single_row(qtbot):
 def test_buttons_fit_single_row_360(qtbot):
     from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
     out: list = []
-    card = _card(_inv(), out)
+    card = _card(_inv(), out, pattern_hint="whoami *")
     host = QWidget()
     host.setLayout(QVBoxLayout())
     host.layout().addWidget(card)

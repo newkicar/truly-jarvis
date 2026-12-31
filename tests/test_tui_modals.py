@@ -16,6 +16,7 @@ from src.tui import (
     EditParamsModal,
     GoalChangeModal,
     ModalTextArea,
+    PatternModal,
     PermissionModal,
     PrefixModal,
     ReportModal,
@@ -166,20 +167,38 @@ async def test_prefix_modal_layout_and_input() -> None:
 
 
 @pytest.mark.asyncio
-async def test_permission_modal_s_opens_prefix_modal_for_execute() -> None:
-    """execute 按 s → PrefixModal；Esc 取消回审批；文件工具 s → 直接完成。"""
+async def test_pattern_modal_layout_and_input() -> None:
+    """#362: PatternModal 预填建议模式 + 按钮行 + 聚焦输入框。"""
+    async def check(host, pilot) -> None:
+        inp = host.screen.query_one("#pattern_input", Input)
+        assert inp.value == "git status *"
+        assert inp.select_on_focus is False, "模式框须 select_on_focus=False（消灰选）"
+        assert host.screen.query_one("#btn_pattern_ok", Button).visible
+        assert host.screen.query_one("#btn_pattern_cancel", Button).visible
+
+    await _mount_and_check(PatternModal("git status *", "execute"), check)
+
+
+@pytest.mark.asyncio
+async def test_permission_modal_s_opens_pattern_modal_for_execute() -> None:
+    """#362: execute 按 s → PatternModal（模式确认）；Esc 取消回审批；
+    文件工具无 pattern_hint → 按 s 提示不可学习、不弹二级 Modal。"""
     host = _start()
     cm = host.run_test(size=(80, 24))
     pilot = await cm.__aenter__()
     try:
-        host.push_screen(PermissionModal(_inv("execute", "git log --oneline", {"command": "git log --oneline"})))
+        host.push_screen(
+            PermissionModal(
+                _inv("execute", "git log --oneline", {"command": "git log --oneline"}),
+                pattern_hint="git log *",
+            )
+        )
         await pilot.pause()
         await pilot.press("s")
         await pilot.pause()
-        assert isinstance(host.screen, PrefixModal), "execute 应按 s 弹 PrefixModal"
-        inp = host.screen.query_one("#prefix_input", Input)
-        assert pilot.app.focused is inp, f"PrefixModal 打开应聚焦 #prefix_input（got {pilot.app.focused!r}）"
-        assert inp.select_on_focus is False, "前缀框须 select_on_focus=False（消灰选）"
+        assert isinstance(host.screen, PatternModal), "execute 应按 s 弹 PatternModal"
+        inp = host.screen.query_one("#pattern_input", Input)
+        assert pilot.app.focused is inp, f"PatternModal 打开应聚焦 #pattern_input（got {pilot.app.focused!r}）"
         # 取消（Esc）→ 回到审批 Modal
         await pilot.press("escape")
         await pilot.pause()
@@ -187,11 +206,12 @@ async def test_permission_modal_s_opens_prefix_modal_for_execute() -> None:
 
         host.screen.dismiss()
         await pilot.pause()
+        # 文件工具无建议（危险/越界同路径）→ s 不弹二级 Modal、留在审批
         host.push_screen(PermissionModal(_inv("write_file", "/tmp/x.py", {"file_path": "/tmp/x.py"})))
         await pilot.pause()
         await pilot.press("s")
         await pilot.pause()
-        assert not isinstance(host.screen, PermissionModal), "文件工具 s 应直接完成（无二级 Modal）"
+        assert isinstance(host.screen, PermissionModal), "无模式建议时文件工具 s 不应弹二级 Modal"
     finally:
         host.exit()
         await pilot.pause()

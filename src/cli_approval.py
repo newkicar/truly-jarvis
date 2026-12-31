@@ -101,7 +101,37 @@ def _cli_read_execute_prefix(_read, inv, default: str):
     return p
 
 
+def _cli_read_pattern(_read, inv, suggested: str, tool: str) -> str | None:
+    """#362 始终允许的模式读取：预填系统建议，回车=采纳建议；EOF → None（安全拒绝）。
+
+    校验（validate_pattern_edit）失败则重新询问；输入「全」= 整工具放行（旧逃生门）。
+    """
+    from src.approval_patterns import validate_pattern_edit
+    from src.tool_call import arg_value
+
+    original = (
+        arg_value(inv.args or {}, "command", "cmd")
+        if tool == "execute"
+        else arg_value(inv.args or {}, "file_path", "path", "pattern", "command")
+    )
+    while True:
+        p = _read(f"    将写回 jarvis.json: \"{suggested}\": allow，模式（回车=采纳；输入「全」= 整工具） > ")
+        if p is None:
+            # #199: 模式读 EOF —— 不持久化，安全拒绝（不放行）。
+            print("    [安全拒绝] stdin 已结束，无法持久化模式，本操作未放行。")
+            return None
+        p = p.strip()
+        if not p:
+            p = suggested
+        if p == "全":
+            return "*"
+        if validate_pattern_edit(tool, p, str(original or "")):
+            return p
+        print("    模式必须覆盖本次调用（只能改窄，不能改宽）；请重新输入。")
+
+
 def _cli_always_approve(inv, permission_state: dict | None, _read) -> dict:
+    from src.approval_patterns import suggest_pattern
     from src.permissions import GATED_TOOLS, extract_command_prefix
     from src.tool_call import command as _command
 
@@ -109,12 +139,41 @@ def _cli_always_approve(inv, permission_state: dict | None, _read) -> dict:
         print(f"    无法持久化 {inv.name} 的 always approve（非 gated tool 或未配置）")
         return {"decision": "always_approve"}
     if inv.name == "execute":
+        # #362 模式学习：execute 始终走模式流；建议缺失（危险前缀/config 不可用）
+        # 回落旧「命令前缀」流程（「全」= 整工具逃生门在两个流程都保留）。
+        suggested = suggest_pattern(inv.name, inv.args, project_root=_cli_project_root())
+        if suggested:
+            pat = _cli_read_pattern(_read, inv, suggested, inv.name)
+            if pat is None:
+                return {"decision": "reject"}
+            if pat == "*":
+                return {"decision": "always_approve", "prefix": "*"}
+            return {"decision": "always_approve", "pattern": pat}
         default = extract_command_prefix(_command(inv.args or {}))
         p = _cli_read_execute_prefix(_read, inv, default)
         if p is None:
             return {"decision": "reject"}
         return {"decision": "always_approve", "prefix": p}
+    # 文件工具：无建议（项目外/根路径/config 不可用）→ 整工具（旧行为）
+    suggested = suggest_pattern(inv.name, inv.args, project_root=_cli_project_root())
+    if suggested:
+        pat = _cli_read_pattern(_read, inv, suggested, inv.name)
+        if pat is None:
+            return {"decision": "reject"}
+        if pat == "*":
+            return {"decision": "always_approve", "prefix": "*"}
+        return {"decision": "always_approve", "pattern": pat}
     return {"decision": "always_approve"}
+
+
+def _cli_project_root():
+    """CLI 侧项目根（模式生成的越界判定基准）；读取失败 → None（fail-safe 不生成）。"""
+    try:
+        from src.config import load_config
+
+        return load_config().project_root
+    except Exception:
+        return None
 
 
 def _cli_edit_choice(inv, _read) -> dict:
@@ -181,7 +240,7 @@ def cli_prompt_action(
         return header
     while True:
         raw = _read(
-            "    操作: [y]本次放行 [n]拒绝 [e]编辑参数 [a]always approve(q 放弃本轮) > "
+            "    操作: [y]本次放行 [n]拒绝 [e]编辑参数 [a]始终允许(模式)(q 放弃本轮) > "
         )
         if raw is None:
             # #199: stdin 已耗尽 —— 安全拒绝，不裸抛 EOFError 杀回合（goal 不误 blocked）。

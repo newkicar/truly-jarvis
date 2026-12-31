@@ -52,6 +52,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/init", "/init", "生成项目指令 AGENTS.md（确定性扫描草稿，已存在则不覆盖）"),
     SlashCommand("/profiles", "/profiles [id] [--validate]", "诊断 Agent Profile（列/校验/记忆/skill/权限）"),
     SlashCommand("/usage", "/usage", "查看上下文占用与会话 token/成本"),
+    SlashCommand("/permissions", "/permissions [del <tool> <pattern>]", "列出已学放行模式 / 逐条删除（删除后该模式恢复逐次审批；写回 jarvis.json 即时生效）"),
 
 )
 
