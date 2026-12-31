@@ -10,7 +10,7 @@
 | ~~`wt-376-roles`~~ | A：角色 | #376 dev/verify/merge 工作流角色 | #346（explore/general 子代理）、#287（工具白名单） | 🟢 **已合并**（squash `4c139a1`，Issue #376 经 `Fixes #376` 自动关闭），CI 三绿，合并后 main 验证过（check 绿 + 23/19/53 全过），worktree/分支已清理 |
 | ~~`wt-377-isolation`~~ | B：隔离→审批 | #377 worktree 隔离层 → #378 并发审批队列 | #377：#348（execute workdir）；#378：#350（两阶段提交）、#362（模式学习） | 🟢 **#377 已合并**（squash `58ed9a0`，Issue CLOSED），main 验证过（check 绿 + test_worktrees 53 过），worktree/分支已清理 → #378 待开工 |
 | `wt-378-approval` | B：审批 | #378 并发审批队列 | #350、#362、#377（均已合入） | 🔵 开发 Agent 运行中（分支 `feat/concurrent-approval-queue` @ main `08b162f`；AC 5 条；强制前置=开源参考 + deepagents HITL 语法核实） |
-| `wt-391-race` | A2：竞态修复 | #391 capture_subagent_middleware 并发竞态 | #364（后台子代理） | 🔵 开发 Agent 运行中（分支 `fix/issue-391` @ main `08b162f`；AC 5 条含红/绿灯实证） |
+| ~~`wt-391-race`~~ | A2：竞态修复 | #391 capture_subagent_middleware 并发竞态 | #364（后台子代理） | 🟢 **已合并**（squash `dbebdd3`，Issue #391 经 `Fixes #391` 自动关闭），CI 三绿，验证 PASS+NOTES @ d8e86ab（10 项全过），worktree/分支已清理（含 `nul` 垃圾文件 `\\?\` 字面路径删除） |
 | 无（队列管理） | C：合并 | #379 合并队列 + PR/CI 状态工具 | #376 + #377 + #378 + #364 | ⬜（最后做） |
 
 ## 执行顺序
@@ -44,7 +44,7 @@
 | #377 | [#389](https://github.com/newkicar/truly-jarvis/pull/389)（head `e28468e`，修复自 22f2153） | **`58ed9a0`**（squash，2026-12-31） | FAIL @ 22f2153 → 修复 → **PASS+NOTES @ e28468e**（复验 9 项全过；报告 pull/389#issuecomment-8255371549） | test_worktrees 53 过；冻结 44 过；CI 三 job 全绿；合并后 main 复验 check 绿 + 53 过 | NOTES：生产 validate_path 盘符路径跳 `..` 复检为 #10 已知边界（防线在 worktree 层）；未来新增包含性判定须按 `path-compare-normalize` 规则收口 |
 | #378 | — | — | — | — | 开发中（wt-378-approval） |
 | #379 | — | — | — | — | 排队（等 #376/#377/#378 合并；分支约定 `feature/issue-379`） |
-| #391 | — | — | — | — | 开发中（wt-391-race，分支 `fix/issue-391`） |
+| #391 | [#392](https://github.com/newkicar/truly-jarvis/pull/392) | **`dbebdd3`**（squash，2026-12-31T16:43Z） | **PASS+NOTES @ d8e86ab**（10 项全过，报告 pull/392#issuecomment-8259929189） | 红→绿实证（还原修复 1 failed CI 签名逐字 / 修复 1 passed）；冻结 52 + evals 16 + check 绿；CI 三绿（test 3.12 16m53s） | 全量本机不可完成（#253/#256 native 崩族预存，对照实验证与本 diff 无因果）；锁持有期=create_call 全程（卡死连带等待，优于修复前静默污染）；工作树残留 `nul` 垃圾文件已 `\\?\` 删除 |
 
 > 新发现预存缺陷：**#391** capture_subagent_middleware 并发 patch/restore 竞态（#364 族，needs-triage，含复现脚本）——阻塞 evals CI 的无关 PR，不属本批引入。
 
