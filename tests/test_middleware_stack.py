@@ -35,6 +35,7 @@ _T_STAGNATION = "StagnationGuardMiddleware"
 _T_NOPROG = "NoProgressGuardMiddleware"
 _T_TODO = "TodoListMiddleware"
 _T_SYSTEM_HEAD = "SystemHeadMiddleware"
+_T_WORKTREE = "WorktreeIsolationMiddleware"
 
 
 class CodeInterpreterMiddleware:
@@ -61,7 +62,7 @@ def _no_code_interpreter(monkeypatch):
 
 
 def test_main_role_full_canonical_order(monkeypatch):
-    """main = 全 26 槽规范序本身（CodeInterpreter 依赖在场时）。"""
+    """main = 全 27 槽规范序本身（CodeInterpreter 依赖在场时）。"""
     monkeypatch.setattr(ms, "_CodeInterpreterMiddleware", CodeInterpreterMiddleware)
     prepared = _sentinels(
         "result_guard", "deny", "plan_mode", "side_task_guard",
@@ -74,6 +75,7 @@ def test_main_role_full_canonical_order(monkeypatch):
     assert _names(stack) == [
         _T_BOUNDARY,
         _T_WORKDIR,
+        _T_WORKTREE,  # #377：worktree 隔离（execute_workdir 之内层——默认根后行生效）
         "result_guard",
         _T_SANITIZE,
         "CodeInterpreterMiddleware",  # 假桩类型名（monkeypatch 注入）
@@ -99,17 +101,18 @@ def test_main_role_full_canonical_order(monkeypatch):
         "nested_instructions",  # #359：嵌套指令按需注入（SystemHead 外一层）
         _T_SYSTEM_HEAD,
     ]
-    assert len(stack) == 26
+    assert len(stack) == 27
 
 
 def test_researcher_role_order():
-    """researcher 重排表：boundary, execute_workdir, result_guard, sanitize,
-    deny, media, stagnation, noprog, truncation（sanitize 升位、deny 归规范位）。"""
+    """researcher 重排表：boundary, execute_workdir, worktree_isolation, result_guard,
+    sanitize, deny, media, stagnation, noprog, truncation（sanitize 升位、deny 归规范位）。"""
     prepared = _sentinels("result_guard", "deny", "media_guard")
     stack = build_middleware_stack("researcher", prepared)
     assert _names(stack) == [
         _T_BOUNDARY,
         _T_WORKDIR,
+        _T_WORKTREE,
         "result_guard",
         _T_SANITIZE,
         "deny",
@@ -121,13 +124,14 @@ def test_researcher_role_order():
 
 
 def test_knowledge_keeper_role_order():
-    """knowledge_keeper 重排表：boundary, execute_workdir, result_guard,
-    sanitize, deny, vault_guard, media, truncation, inbox_snapshot（移近末）。"""
+    """knowledge_keeper 重排表：boundary, execute_workdir, worktree_isolation,
+    result_guard, sanitize, deny, vault_guard, media, truncation, inbox_snapshot（移近末）。"""
     prepared = _sentinels("result_guard", "deny", "vault_guard", "media_guard", "inbox_snapshot")
     stack = build_middleware_stack("knowledge_keeper", prepared)
     assert _names(stack) == [
         _T_BOUNDARY,
         _T_WORKDIR,
+        _T_WORKTREE,
         "result_guard",
         _T_SANITIZE,
         "deny",
@@ -140,12 +144,14 @@ def test_knowledge_keeper_role_order():
 
 def test_config_agent_role_order():
     """config_agent 重排表（_guarded 坍缩后单角色）：boundary, execute_workdir,
-    result_guard, sanitize, deny, media, truncation（sanitize/deny 对调、guards 归位）。"""
+    worktree_isolation, result_guard, sanitize, deny, media, truncation
+    （sanitize/deny 对调、guards 归位）。"""
     prepared = _sentinels("result_guard", "deny", "media_guard")
     stack = build_middleware_stack("config_agent", prepared)
     assert _names(stack) == [
         _T_BOUNDARY,
         _T_WORKDIR,
+        _T_WORKTREE,
         "result_guard",
         _T_SANITIZE,
         "deny",
@@ -160,12 +166,13 @@ def test_config_agent_role_order():
 
 
 def test_stateless_middlewares_are_process_singletons():
-    """同一进程内两次 build 取到同一 boundary/execute_workdir/sanitize/truncation 实例。"""
+    """同一进程内两次 build 取到同一 boundary/execute_workdir/worktree/sanitize/truncation 实例。"""
     a = build_middleware_stack("researcher", {})
     b = build_middleware_stack("researcher", {})
     assert a[0] is b[0]  # boundary 单例
     assert a[1] is b[1]  # execute_workdir 单例（#348）
-    assert a[2] is b[2]  # sanitize 单例
+    assert a[2] is b[2]  # worktree_isolation 单例（#377）
+    assert a[3] is b[3]  # sanitize 单例
     assert a[-1] is b[-1]  # truncation 单例
     # 跨角色同一单例（状态性单源，不再 per-module 各造各的）
     c = build_middleware_stack("config_agent", {})
@@ -230,6 +237,7 @@ def test_none_value_skips_slot_like_missing_key():
     assert _names(stack) == [
         _T_BOUNDARY,
         _T_WORKDIR,
+        _T_WORKTREE,
         _T_SANITIZE,
         "deny",
         "vault_guard",
@@ -275,17 +283,17 @@ def test_unknown_role_raises():
 
 
 def test_registry_slot_count_and_role_coverage():
-    """规范序 26 槽；每角色成员集 = 重排表（防手滑增删成员）。"""
-    assert len(ms._SLOTS) == 26
+    """规范序 27 槽；每角色成员集 = 重排表（防手滑增删成员）。"""
+    assert len(ms._SLOTS) == 27
     keys = [s.key for s in ms._SLOTS]
-    assert len(set(keys)) == 26  # 键唯一（prepared 查找无歧义）
+    assert len(set(keys)) == 27  # 键唯一（prepared 查找无歧义）
     expected = {
         "main": set(keys),
-        "researcher": {"boundary", "execute_workdir", "result_guard", "sanitize", "deny",
+        "researcher": {"boundary", "execute_workdir", "worktree_isolation", "result_guard", "sanitize", "deny",
                         "media_guard", "stagnation", "no_progress", "truncation"},
-        "knowledge_keeper": {"boundary", "execute_workdir", "result_guard", "sanitize", "deny",
+        "knowledge_keeper": {"boundary", "execute_workdir", "worktree_isolation", "result_guard", "sanitize", "deny",
                               "vault_guard", "media_guard", "truncation", "inbox_snapshot"},
-        "config_agent": {"boundary", "execute_workdir", "result_guard", "sanitize", "deny",
+        "config_agent": {"boundary", "execute_workdir", "worktree_isolation", "result_guard", "sanitize", "deny",
                           "media_guard", "truncation"},
     }
     for role, members in expected.items():

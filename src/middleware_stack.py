@@ -49,6 +49,7 @@ from src.resilience import (
 from src.sanitize_history import SanitizeHistoryMiddleware
 from src.system_head import SystemHeadMiddleware
 from src.truncation_guard import TruncationGuardMiddleware
+from src.worktrees import WorktreeIsolationMiddleware
 
 # 便携版剥离 JS 代码解释器时 ImportError（与旧 agent.py 同款回落纪律）；
 # None = 可选依赖缺失，registry 跳过该槽（条件 inclusion）。
@@ -100,6 +101,12 @@ _SLOTS: tuple[_Slot, ...] = (
         "execute workdir 参数透传（ContextVar seam，#348）：deepagents ExecuteSchema 无此"
         "字段，中间件从原始 args 提取、工具执行前 set/后 reset；子代理也有 execute → _ALL；"
         "无状态单例",
+    ),
+    _Slot(
+        "worktree_isolation", _ALL, "singleton", WorktreeIsolationMiddleware,
+        "worktree 隔离（#377）：绑定子代理的文件工具路径规则 + execute 默认根切到 worktree；"
+        "无绑定逐字 no-op（主代理零影响）；必须在 execute_workdir 之内层——无显式 workdir 时"
+        "本槽 set 的 worktree 根后行生效、显式相对 workdir 的解析结果覆盖原始串；无状态单例",
     ),
     _Slot(
         "result_guard", _ALL, "prepared", None,

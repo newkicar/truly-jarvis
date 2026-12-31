@@ -103,6 +103,7 @@ _HELP_COMMANDS = """\
   /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件工具受信区写/改/删随 /proxy 交 AI 判定（区外/递归删除/超大内容地板回落审批）（仅当前会话、重启即关）
   /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
   /goal <objective>|status|pause|resume|clear|edit  持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久、终态自动关旧建新）
+  /worktree [list]｜/worktree create <issue#> [fix|feature] [基线分支]｜/worktree remove <issue#> [--force]  worktree 隔离层（issue 级隔离工作区；--force = 确认丢弃未提交变更）
   /side | /side close  开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）
   /compact [提示]  压缩当前会话历史为一条延续性摘要写回（可选文字提示压缩倾向）
   /dream   梦境沉淀：回顾近期会话，蒸馏可复用知识到 梦境知识库（默认全局 ~/.jarvis/memory/dream/）
@@ -3464,6 +3465,10 @@ def dispatch_command(  # noqa: C901
         return proxy_log_text(permission_state, thread_id, command, rich=rich), None, None
     if cmd == "/goal":
         return goal_command_text(thread_id, command, goal_confirm=goal_confirm), None, None
+    if cmd == "/worktree":
+        from src.worktrees import worktree_command_text
+
+        return worktree_command_text(command), None, None
     if cmd == "/side":
         if permission_state is None:
             return "side 会话不可用（权限层未初始化）", None, None

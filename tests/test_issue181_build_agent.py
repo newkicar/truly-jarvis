@@ -75,7 +75,8 @@ def test_middleware_stack_shape(i181_agent):
     names = [type(m).__name__ for m in agent._jarvis_middlewares]
     assert names[0] == "ToolErrorBoundaryMiddleware"
     assert names[1] == "ExecuteWorkdirMiddleware"  # #348：workdir 透传槽（boundary 仍最外）
-    assert names[2] == "ToolResultGuardMiddleware"
+    assert names[2] == "WorktreeIsolationMiddleware"  # #377：worktree 隔离（execute_workdir 内层）
+    assert names[3] == "ToolResultGuardMiddleware"
     assert names[-1] == "SystemHeadMiddleware"
     # 停滞→无进展→doom-loop→截断 四级守卫链，相对顺序固定（内层收尾次序）。
     order = [

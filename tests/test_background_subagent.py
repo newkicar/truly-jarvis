@@ -591,7 +591,8 @@ def test_task_tool_runtime_config_tid_priority():
             permission_state={"thread_id": "shared-tid"},
         )
         rt = SimpleNamespace(config={"configurable": {"thread_id": "rt-tid"}})
-        out = tool.func("d", "researcher", True, None, rt)
+        # #377 起第 4 位置参数为 worktree（schema 新字段）——runtime 显式关键字传
+        out = tool.func("d", "researcher", True, None, runtime=rt)
         assert "bg-1" in out
         assert reg.get("bg-1").main_tid == "rt-tid"  # runtime.config 优先于共享键
         _join_dead(reg.get("bg-1"))

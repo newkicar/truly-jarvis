@@ -56,6 +56,9 @@ _ASSISTANT_MAIN_TOOLS = [
     "question",
     "quick_search",
     "update_goal",
+    "worktree_create",
+    "worktree_list",
+    "worktree_remove",
 ]
 _GOAL_TOOLS = {"create_goal", "complete_goal", "get_goal", "update_goal"}
 _FORBIDDEN = ("vault", "quick_search", "knowledge_keeper")
@@ -190,7 +193,7 @@ def test_coding_main_tools_trimmed_mcp_kept():
             )
         ]
         names = sorted(t.name for t in _build_main_tools(case.cfg("coding"), mcp, {}, None, "coding"))
-        assert names == ["git_status", "question"]
+        assert names == ["git_status", "question", "worktree_create", "worktree_list", "worktree_remove"]
         # 助手模式对照：同一 MCP 注入位，quick_search/goal 仍在
         assistant_names = sorted(
             t.name for t in _build_main_tools(case.cfg(), mcp, {}, None, "assistant")
