@@ -1,3 +1,119 @@
+# Agent 队列状态表（第六批：#399 /goal 优化图 9 子任务，2027-01-01 开工）
+
+> 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
+
+## 队列总览
+
+| Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
+|---|---|---|---|---|
+| `wt-goal-cmd-gui`（A：命令面→GUI 链） | A | ① #401 预算可调 → ② #410 即时生效 → ③ #400 GUI 目标卡片 | 前置 #376/#364 已合入 main；#410 的 budget/timeout 路由软依赖 #401 先行；#400 硬依赖 #410（main_window 后置处理同区域，正文明示「建议本 issue 先行」） | ⬜ |
+| `wt-goal-core`（B：goal 内核链） | B | ① #402 完成审计独立化 → ② #405 子代理记账与等待 → ③ #406 无进展检测加强 | #402 依赖 #376 verify 角色（已合入）；#405 依赖 #364 后台子代理（已合入），记账口径软依赖 #402 审计数据结构 | ⬜ |
+| `wt-goal-independent`（C：独立件链） | C | ① #403 压缩钉住目标 → ② #404 进度汇报 → ③ #407 目标历史+长 objective 编辑 | #403 无前置；#404 的 GUI 接线软依赖 #400（正文明示：卡片未合入先只做 status 显示，合并后补接线）；#407 复活路径引用 #401（P3 殿后自然满足） | ⬜ |
+
+## 并行度与冲突分析
+
+- **并行度 3**（3 worktree / 3 泳道；9 个 issue → 9 个 PR 分三波）。关键路径 = 泳道 A（3 个 P1 串行）。
+- 基线：main `6c40d71`（= origin/main，API 核实；Issue 正文基线 `dd8a4bf` 为其祖先）。
+- **热点文件与串行理由**（Issue 正文明示「不要并行改同一文件」的约束全部落入同泳道串行）：
+  - `src/gui/main_window.py`：#400/#404（GUI 接线）/#407（编辑框）/#410（后置处理）四者同文件 → #410→#400 同泳道 A 串行；#404 GUI 接线延后至 #400 合并后补；#407 殿后。
+  - `src/goals.py`：#401/#402/#404/#405/#406/#407 六者触及，但各改不同功能区（预算/审计/进度/记账/检测/历史）→ 跨泳道并行可行，冲突在 rebase 时解决；同泳道内天然串行。
+  - `src/commands.py`（/goal 命令面）：#401/#402/#404/#407/#410 → 泳道 A 内 #401→#410 串行；B/C 的改动区不同（人工确认路径 / status 显示 / history 与 @file 语法）。
+  - `src/goal_tools.py`：#401（get_goal 显示）/#402（complete_goal 两段式）/#404（新工具 report_progress）→ A/B/C 交叉，rebase 解决。
+- **跨泳道交互登记**：#402 审计期间「用户新消息不丢、目标状态不串」与 #410 即时分发存在交互面——B 泳道按 main 现状开发，#410 合并后 B/C 泳道后续 issue rebase 时适配（合并协调方在合并 #410 后通知 rebase 重验）。
+- **装配面/工具面**：#402（goal_tools/workflow_agents）、#404（新工具注入）、#405（background_subagents/续跑判定）、#410（slash_policy/commands 接缝）触及装配面或工具面 → 必跑 `python scripts/check_surface.py <改动文件>`（docs/RULES.md）。
+- **本机测试纪律**（AGENTS.md）：pytest 不并发——泳道内串行天然满足；跨泳道并行期只跑定向测试（`--fast` 口径），全量留给 CI；新测试禁 tmp_path/tempfile.mkdtemp，并发用 threading.Event/Barrier。
+- **环境风险**：本机 github.com:443 git 协议间歇阻断（上一批实证，api.github.com 正常）——fetch/push 失败靠重试，极端情况 Git Data API 兜底；已知预存失败族（test_config×3、test_rag native 崩）不计入本批新增失败。
+
+## 验收标准（AC 摘要，完整版以 Issue 正文为准；9 个 issue 均已具备 AC，满足「无 AC 不开工」）
+
+### 泳道 A
+
+**#401 预算可调（feat/goal-budget-adjust）**
+1. `--budget 500k` 创建后 `goal_status.token_budget=500000`；`budget off` 后不限；非法值回用法提示且目标不变。
+2. budget_limited 后调高预算（或 off）复活 active 并能续跑一轮；已用 turns/tokens 保留（状态迁移测试断言）。
+3. `--timeout 2h` / `timeout 2h|off`：耗尽触发收尾交接轮 + budget_limited 终态，状态行区分时间/token 耗尽；paused 期间不计时。
+4. goal_text 与 get_goal 同步显示预算/剩余/时间；模型侧无新权限；旧 goals.json 兼容（缺字段=不限）。
+5. `python scripts/check.py --fast` 全绿；全量不新增失败。
+
+**#410 /goal 运行中即时生效（feat/goal-immediate）**
+1. 回合运行中（模拟长工具调用）提交 `/goal pause`：状态行当场变已暂停；当前回合收尾后不自动续跑（集成测试断言状态迁移时序）。
+2. 运行中 `/goal <新目标>` 与 `/goal edit`：状态当场写入并刷新 UI；模型下一步输入含目标变更通知（jump_in 通道）；回合后续跑链按新目标继续且只续一轮不重复。
+3. 运行中 `/goal status` 立即返回不排队；slash_policy 表更新写明理由 + 契约测试同步。
+4. 空闲提交 create/resume 行为与旧版一致（既有 goal 测试全绿）。
+5. 命令写与 after_turn 记账并发撞车不静默覆盖（乐观版本 + 重试一次；Event/Barrier 并发测试）。
+6. `python scripts/check.py --fast` 全绿；全量不新增失败。
+
+**#400 GUI 目标卡片（feat/goal-gui-card）**
+1. GUI 集成测试：设目标后卡片出现，进度数字（回合/token/耗时）与 goal_status 一致；pause 后状态变已暂停且不再续跑；resume 恢复；clear 后卡片消失。
+2. 续跑提示行出现且不刷屏（连续 3 轮续跑至多 1 行，或按实现说明断言）。
+3. 无目标不显示卡片；终态只显示 clear/新建入口；侧会话显示主线目标（#119 口径）。
+4. 不改 goals.py 状态机与存储；卡片按钮走既有 /goal 命令面。
+5. `python scripts/check.py --fast` 全绿；全量不新增失败。
+
+### 泳道 B
+
+**#402 完成审计独立化（feat/goal-complete-audit）**
+1. 模拟未达成目标调 complete_goal → verify FAIL → 目标仍 active、未达条目作为续跑输入喂回主代理（scripted verify/mock 断言状态迁移）。
+2. 达成目标 → verify PASS/PASS+NOTES 后落 complete，记录含证据 + verify 结论。
+3. 审计超时/异常 → 保持 active 并通知用户，不自动放行不判死；/goal 命令面人工确认路径可用（记录为人工确认）。
+4. `goals.complete_audit` 开关关时旧行为回归测试全绿；PR 描述标明默认行为变化。
+5. 审计期间用户新消息不丢、目标状态不串；`python scripts/check.py --fast` 全绿。
+
+**#405 子代理记账与等待（feat/goal-subagent-accounting）**
+1. 子代理消耗后目标 tokens_used 增加对应量（mock usage 断言）；跨会话不串账。
+2. 有在途后台子代理且目标 active 时续跑不重复派活（prompt 含等待明示或延迟断言）；子代理失败结果喂回主代理不静默丢。
+3. 子代理用量触发预算耗尽时走收尾轮口径；记账失败 fail-open + 日志。
+4. get_goal/status 有数据时区分主/子代理构成。
+5. `python scripts/check.py --fast` 全绿；并发测试 Event/Barrier。
+
+**#406 无进展检测加强（feat/goal-no-progress）**
+1. 同工具+同参数+同结果哈希连续重复达阈值（默认 4，`goals.no_progress_repeat`）：先 nudge 一轮、再触发 paused，原因可见（状态迁移测试断言）。
+2. 连续 M 轮（默认 8）token 显著消耗但零文件变更触发暂停；有文件变更即清零不误伤。
+3. 触发进 paused（非 blocked），/goal resume 清计数重启；正常干活场景既有测试不回归。
+4. 阈值单一配置源；检测只看结构化信号；与守卫层计数同源复用不打架。
+5. `python scripts/check.py --fast` 全绿。
+
+### 泳道 C
+
+**#403 压缩钉住目标（feat/goal-compaction-pin）**
+1. 有 active/paused/blocked 目标时触发压缩：摘要含 harness 注入的固定 Goal 段，objective 与原文逐字一致（测试断言）；模型 Objective 段与 goal 不一致时以固定段为准（模板说明写明）。
+2. 无目标时摘要形态与现在完全一致（既有压缩测试全绿，零变化）。
+3. 压缩后首轮续跑输入含已完成条目提醒（来自进度汇报/审计记录，若有）。
+4. 不改 #360 摘要模板七段与校验；Goal 段不进 goals.json 之外的新存储。
+5. `python scripts/check.py --fast` 全绿。
+
+**#404 进度汇报（feat/goal-progress-report）**
+1. 新工具 `report_progress(done, doing, blocked)`：字段落盘（最新+上一份，带时间戳），/goal status 与 GUI 卡片显示三段进度与汇报时间（测试断言）。
+2. active 目标连续 N 轮（`goals.progress_every_turns`，默认 10）无汇报 → 续跑输入含汇报要求；汇报后计数清零。
+3. 无目标时调用返回友好文本不抛；不做审批/门禁。
+4. GUI 接线：卡片未合入（#400）时先只做 status 显示，卡片合并后补接线（PR 描述说明）。
+5. `python scripts/check.py --fast` 全绿。
+
+**#407 目标历史 + 长 objective 编辑（feat/goal-history-edit）**
+1. 终态/clear/替换时旧记录入历史（每会话最近 20 条：objective/终态/turns/tokens/耗时/审计证据/起止时间）；`/goal history` 摘要、`/goal history <n>` 详情；历史只读不可复活。
+2. GUI edit 弹多行编辑框（预填当前 objective），保存走既有 edit 逻辑与目标变更注入（等价集成测试）。
+3. `/goal @<文件>` 与 `/goal edit @<文件>`：UTF-8 读取、上限 4000 字符，超限/文件不存在回明确提示不截断静默、目标不变；路径遵守既有 path_policy。
+4. 旧 goals.json 兼容（无历史字段视为空）；历史不进模型上下文。
+5. `python scripts/check.py --fast` 全绿。
+
+## 执行顺序与 PR 策略
+
+1. **开工**：三泳道并行，各 worktree 基于最新 main 建首个分支（A=`feat/goal-budget-adjust`、B=`feat/goal-complete-audit`、C=`feat/goal-compaction-pin`）。分支名一律按 Issue 正文「执行须知」（工作流 §2：与通用命名不一致时以正文为准）。
+2. **泳道内串行**：A `#401→#410→#400`；B `#402→#405→#406`；C `#403→#404→#407`。下一个 issue 等上一个 PR 合并后再开工（同 worktree 复用）；#404 的 GUI 接线在 #400 合并后补 commit。
+3. **每 issue 交付链**：开发 Agent（worktree 内）→ `python scripts/check.py --fast` 绿 → push + PR（`Fixes #<n>`，正文含 AC 逐条勾选 + 验证证据 + 检查结果 + 遗留问题 + 默认行为变化说明）→ **独立验证 Agent**（与开发不同实例，只读）实跑逐条核 AC，结论 `PASS / PASS+NOTES / FAIL @ <head sha>` → CI 三绿（ubuntu test / windows test-windows / lint）进合并队列。
+4. **合并**：合并协调方只管队列与顺序判断，**合并动作默认需人确认**（仓库约定）。泳道内按依赖序合并；跨泳道无依赖 PR 互不阻塞。#410 合并后通知 B/C 泳道 rebase 重验（交互面登记项）。
+5. **合并后**：验证 main（check.py + 定向套件）→ 清理该 issue 分支 → 回填本表与交付记录 → 泳道开下一个 issue。
+6. **收尾**：9 个子任务全合并后做 **#399 整图验收**（GUI 设带 token 预算长目标：卡片可见进度、可暂停/恢复/改预算；压缩后模型仍知 objective 与已完成条目；完成经 verify 核对才落 complete；预算耗尽可调高复活），通过后关闭 #399 并输出总交付报告。
+7. **错误转化**：纠错记 `docs/agent-mistakes.md`；同类第二次须附自动检查并登记 `docs/RULES.md`。
+
+## 交付记录（合并后回填）
+
+| Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
+|---|---|---|---|---|---|
+| — | — | — | — | — | — |
+
+---
+
 # Agent 队列状态表（第五批：#397 + #398，2027-01-01 开工）
 
 > 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
