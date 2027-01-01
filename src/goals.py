@@ -37,6 +37,9 @@ GOAL_BUDGET_LIMITED = "budget_limited"
 GOAL_COMPLETE = "complete"
 GOAL_BLOCKED = "blocked"
 TERMINAL_STATUSES = frozenset({GOAL_BUDGET_LIMITED, GOAL_COMPLETE})
+# #403: 压缩钉住 Goal 段的入选状态——全部非终态（active/paused/blocked）；
+# budget_limited/complete 为终态不钉。与 TERMINAL_STATUSES 互补（已知状态集内）。
+GOAL_PIN_STATUSES = frozenset({GOAL_ACTIVE, GOAL_PAUSED, GOAL_BLOCKED})
 # #28 模型侧 update_goal 状态白名单：仅可写 blocked（complete 只能走 complete_goal；
 # pause/resume 是 /goal 人类命令面）
 GOAL_UPDATE_STATUSES = frozenset({GOAL_BLOCKED})
@@ -855,6 +858,125 @@ def goal_change_prompt(goal: Goal) -> str:
     )
 
 
+# ---------------------------------------------------------------- #403 压缩钉住目标
+#
+# 压缩（src/context_compaction.py）生成摘要后，若本会话有在途目标（active/paused/
+# blocked），由 harness 注入固定「Goal」段（不经模型改写）；同时置本线程的
+# 「压缩后提醒」旗，after_turn 出续跑 prompt 时消费——压缩后首轮续跑输入附目标
+# 状态与已完成条目提醒（若有），防重做。Goal 段只存在于摘要消息（checkpoint 历史），
+# 不写 goals.json 之外的新存储；旗标仅内存。
+
+
+# harness 注入的 Goal 段标题（harness 标记字面量：二次压缩识别并剥除旧段用，
+# context_compaction._strip_goal_section 经本常量构造剥除模式——单一出处防漂移）。
+GOAL_PIN_SECTION_HEADING = "## Goal (harness-injected, verbatim)"
+
+# #403 接缝：已完成条目提醒的候选字段。#404（进度字段）/#402（审计记录）尚未合入——
+# 防御式读取（completed_items_reminder 只读 goal 上存在的字段，不存在跳过）；
+# 两 Issue 合入后在此扩展候选字段名（或给 Goal 加 dataclass 字段）即生效，
+# 调用方无需改动。
+_COMPLETED_ITEMS_ATTRS = ("progress", "progress_report", "completed_items")
+
+# #403: 压缩后提醒旗（仅内存，thread_id 作用域；条目随进程寿命缓增，同
+# _EMPTY_TURN_COUNTS 同款纪律，生产不主动回收）。压缩侧注入 Goal 段成功时置位，
+# after_turn 出续跑 prompt 时消费（一次性：消费即清）。
+_COMPACTION_NOTED: dict[str, bool] = {}
+
+
+def note_compaction(thread_id: str) -> None:
+    """标记该线程发生过带目标钉住的压缩（#403；压缩侧 context_compaction 调用）。"""
+    tid = str(thread_id or "")
+    if tid:
+        _COMPACTION_NOTED[tid] = True
+
+
+def consume_compaction(thread_id: str) -> bool:
+    """读取并清除该线程的压缩旗（#403；一次性——第二次读 False）。"""
+    return _COMPACTION_NOTED.pop(str(thread_id or ""), False)
+
+
+def clear_compactions(thread_id: str | None = None) -> None:
+    """清压缩旗：thread_id=None 全清；否则仅清该线程。用于测试清理；生产不主动回收。"""
+    if thread_id is None:
+        _COMPACTION_NOTED.clear()
+    else:
+        _COMPACTION_NOTED.pop(str(thread_id), None)
+
+
+def _goal_usage_label(goal: Goal) -> str:
+    """回合 + token 用量标签（Goal 段与压缩后提醒共用；max_turns=0 → ∞，无 token 预算 → 不限）。"""
+    budget = str(goal.token_budget) if goal.token_budget else "不限"
+    return "回合 {0}/{1} | token {2}/{3}".format(
+        goal.turns_used, goal_max_turns_label(goal.max_turns), goal.tokens_used, budget
+    )
+
+
+def goal_compaction_section(goal: Goal) -> str:
+    """#403: harness 在压缩摘要生成后注入的固定「Goal」段（不经模型改写）。
+
+    内容 = objective 原文 + 状态 + 回合/token 用量 + complete 申请/审计状态。
+    段内说明写明「与 Objective 节冲突时以本段为准」——模型生成的 Objective 节
+    可能转述漂移，固定段（goals.json 只读快照）为准。标题带 harness 标记，
+    供二次压缩识别并剥除旧段（context_compaction._strip_goal_section）。
+    """
+    evidence = goal.audit_evidence
+    if isinstance(evidence, str) and evidence.strip():
+        audit_line = "已记录审计证据：" + evidence.strip()
+    else:
+        audit_line = "未完成，无审计证据（complete_goal 必须附审计证据）"
+    return "\n".join(
+        (
+            GOAL_PIN_SECTION_HEADING,
+            "本段由 harness 在摘要生成后逐字注入、不经模型改写；与上文「## Objective」节"
+            "不一致时以本段为准。",
+            "- objective（原文）：" + goal.objective,
+            "- 状态：{0}（{1}）".format(GOAL_STATUS_CN.get(goal.status, goal.status), goal.status),
+            "- " + _goal_usage_label(goal),
+            "- complete 申请/审计：" + audit_line,
+        )
+    )
+
+
+def completed_items_reminder(goal) -> str | None:
+    """#403: 已完成条目提醒（压缩后防重做；来自最近进度汇报/审计记录，若有）。
+
+    防御式接缝：#404（进度字段）/#402（审计记录）尚未合入——只读 goal 上存在的
+    候选字段（鸭子类型，同 continuation_decision 的 turn 约定），都不存在 → None
+    （跳过）。#404/#402 合入后扩展 _COMPLETED_ITEMS_ATTRS 即生效，本函数与调用方
+    （post_compaction_note）无需改动。
+    """
+    if goal is None:
+        return None
+    for attr in _COMPLETED_ITEMS_ATTRS:
+        value = getattr(goal, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    evidence = getattr(goal, "audit_evidence", None)
+    if isinstance(evidence, str) and evidence.strip():
+        return evidence.strip()
+    return None
+
+
+def post_compaction_note(goal: Goal) -> str:
+    """#403: 压缩后首轮续跑轮输入附注（after_turn 消费压缩旗后追加到续跑 prompt 尾部）。
+
+    不改续跑纪律文案本身（纪律条款在 continuation_prompt/budget_prompt 原文不动），
+    只附目标权威状态与已完成条目提醒（若有）。
+    """
+    lines = [
+        "[压缩后提醒] 本会话刚经历上下文压缩。以下目标状态读自 goals.json，"
+        "与摘要不一致时以本提醒为准：",
+        "- objective：" + goal.objective,
+        "- 状态：{0}（{1}） | {2}".format(
+            GOAL_STATUS_CN.get(goal.status, goal.status), goal.status, _goal_usage_label(goal)
+        ),
+    ]
+    reminder = completed_items_reminder(goal)
+    if reminder:
+        lines.append("- 已完成条目（不要重做）：" + reminder)
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- 回合后收口
 
 
@@ -902,6 +1024,22 @@ def _budget_mark_text(user_input) -> str:
                 parts.append(item["text"])
         return "".join(parts)
     return ""
+
+
+def _maybe_append_compaction_note(thread_id: str, goal: Goal | None, prompt: str | None) -> str | None:
+    """#403: 消费本线程压缩旗——压缩后首轮续跑输入附目标状态注记。
+
+    一次性语义：无论够不够附注，旗标即被消费（goal 缺失防御性跳过附注）。
+    注记生成失败仅告警不断续跑链（返回原 prompt）。旗标由 context_compaction
+    注入 Goal 段成功时置位（note_compaction）。
+    """
+    if not consume_compaction(thread_id) or goal is None:
+        return prompt
+    try:
+        return (prompt or "") + "\n" + post_compaction_note(goal)
+    except Exception:  # noqa: BLE001 - 注记失败不得断续跑链
+        logging.warning("#403 压缩后提醒生成失败，使用原续跑输入", exc_info=True)
+        return prompt
 
 
 def after_turn(  # noqa: C901
@@ -971,7 +1109,8 @@ def after_turn(  # noqa: C901
             goal_note_turn(thread_id=thread_id)
         except GoalError:
             pass
-        prompt = decision.prompt
+        # #403: 压缩后首轮续跑——附目标状态注记（消费一次性压缩旗；纪律文案不动）
+        prompt = _maybe_append_compaction_note(thread_id, goal, decision.prompt)
     budget_marked = False
     if _budget_mark_text(user_input).startswith("[目标预算耗尽 "):
         try:

@@ -28,6 +28,13 @@ LLM 总结。
 优先走它（with_retry 包装与上游 _summary_model 同法），调用失败告警回落主模型；
 未配置 = 旧行为（仅主模型）。self.model 恒为主模型（trigger 推导/profile 缺省不变）。
 
+#403 压缩钉住目标：摘要生成后，若本会话有在途目标（active/paused/blocked，GOAL_PIN_STATUSES），
+由 harness 注入固定「Goal」段（goals.goal_compaction_section，不经模型改写；与模型生成的
+Objective 节不一致时以固定段为准——段内说明写明）；thread 上下文取 turn 入口 ContextVar
+（与 jump_in_queue/permissions 同源），只读 goals.json，不写新存储。注入成功同时置
+goals.note_compaction 旗，after_turn 出压缩后首轮续跑输入时消费（附目标状态与已完成条目
+提醒，防重做）。无目标/终态/读取异常 → 摘要原样返回（零变化 fail-safe）。
+
 行为开关：
 - keep_first=0 或待裁列表为空 → 空列表占位文案与上游一致（"No previous conversation history."，
   不调 LLM）；
@@ -208,6 +215,53 @@ def _wrap_summary_model(model: Any) -> Any:
         return model
 
 
+# ---------------------------------------------------------------------------
+# #403 压缩钉住目标：摘要生成后 harness 注入固定「Goal」段（见模块 docstring）。
+# 状态读取只读 goals.json；thread 上下文 = turn 入口 ContextVar（streaming 回合
+# 入口 set_current_thread_id，Pregel pool 任务经 copy_context 继承——与
+# jump_in_queue/permissions 取 thread 的同一条通道）。
+# ---------------------------------------------------------------------------
+
+
+def _resolve_pinnable_goal() -> Any:
+    """只读解析当前 turn 线程的在途目标（active/paused/blocked）；解析不到 → None。
+
+    无线程上下文 / 无目标 / 终态（budget_limited/complete）→ None（零变化路径）；
+    任何读取异常 → None（fail-safe，不阻塞压缩）。
+    """
+    try:
+        from src import goals as goals_mod
+        from src.jump_in_queue import get_current_thread_id
+
+        tid = get_current_thread_id()
+        if not tid:
+            return None
+        goal = goals_mod.goal_status(thread_id=str(tid))
+        if goal is None or goal.status not in goals_mod.GOAL_PIN_STATUSES:
+            return None
+        return goal
+    except Exception:  # noqa: BLE001 - 目标读取失败不阻塞压缩
+        logger.warning("#403 目标状态读取失败，跳过 Goal 段注入", exc_info=True)
+        return None
+
+
+def _strip_goal_section(text: str) -> str:
+    """#403: 从旧摘要文本剥除先前 harness 注入的 Goal 段（该段恒在摘要末尾）。
+
+    二次压缩（update 模式）的合并输入不携带旧 harness 段——harness 每次重新注入
+    最新状态，避免旧段经模型转述漂移；模型生成正文不受影响。无标记/剥除异常 →
+    原样返回（零变化）。
+    """
+    try:
+        from src.goals import GOAL_PIN_SECTION_HEADING
+
+        pattern = r"\n*" + re.escape(GOAL_PIN_SECTION_HEADING) + r"\n.*\Z"
+        return re.sub(pattern, "", text, flags=re.DOTALL).rstrip()
+    except Exception:  # noqa: BLE001 - 剥除失败降级为携带旧段（不阻塞压缩）
+        logger.warning("#403 旧 Goal 段剥除失败，携带进合并输入", exc_info=True)
+        return text
+
+
 class KeepFirstCompactionMiddleware(SummarizationMiddleware):
     """压缩时钉住开头 keep_first 条消息（逐字进 summary，不经 LLM）+ #360 七节结构化摘要。
 
@@ -262,7 +316,8 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
             middle_text = old_summary if old_summary is not None else _EMPTY_HISTORY_PLACEHOLDER
         else:
             middle_text = self._summarize_middle(middle, old_summary)
-        return self._compose_pinned_summary(head, middle_text) if head else middle_text
+        summary = self._compose_pinned_summary(head, middle_text) if head else middle_text
+        return self._pin_goal_section(summary)
 
     async def _acreate_summary(self, messages_to_summarize: list[AnyMessage]) -> str:
         """结构化摘要生成（async wrap_model_call 路径，与 offload 并发）。"""
@@ -271,7 +326,8 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
             middle_text = old_summary if old_summary is not None else _EMPTY_HISTORY_PLACEHOLDER
         else:
             middle_text = await self._asummarize_middle(middle, old_summary)
-        return self._compose_pinned_summary(head, middle_text) if head else middle_text
+        summary = self._compose_pinned_summary(head, middle_text) if head else middle_text
+        return self._pin_goal_section(summary)
 
     # ------------------------------------------------------------ 内部工具
 
@@ -290,6 +346,9 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
         for msg in messages:
             if self._is_summary_message(msg):
                 old_summary = _extract_summary_text(msg)
+        if old_summary is not None:
+            # #403: 合并输入不携带先前 harness 注入的 Goal 段（harness 每次重注最新状态）
+            old_summary = _strip_goal_section(old_summary)
         kept_middle = [msg for msg in middle if not self._is_summary_message(msg)]
         return head, kept_middle, old_summary
 
@@ -426,6 +485,25 @@ class KeepFirstCompactionMiddleware(SummarizationMiddleware):
             "## LLM summary of remaining messages\n"
             f"{middle_text}"
         )
+
+    def _pin_goal_section(self, summary: str) -> str:
+        """#403: 摘要生成后注入固定 Goal 段（harness 写入，不经模型）。
+
+        无目标 / 终态 / 线程上下文缺失 / 任何异常 → 原样返回（零变化 fail-safe）。
+        注入成功同时置本线程的压缩后提醒旗（goals.note_compaction），由 after_turn
+        在出压缩后首轮续跑输入时消费（附目标状态与已完成条目提醒，防重做）。
+        """
+        try:
+            goal = _resolve_pinnable_goal()
+            if goal is None:
+                return summary
+            from src import goals as goals_mod
+
+            goals_mod.note_compaction(goal.thread_id)
+            return summary + "\n\n" + goals_mod.goal_compaction_section(goal)
+        except Exception:  # noqa: BLE001 - 注入失败不阻塞压缩
+            logger.warning("#403 Goal 段注入失败，返回原摘要", exc_info=True)
+            return summary
 
 
 def build_compaction_middleware(
