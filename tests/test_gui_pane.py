@@ -135,10 +135,30 @@ def test_thinking_box_accumulates_and_toggles(qtbot):
     qtbot.addWidget(box)
     box.add_delta("思考")
     box.add_delta("中…")
-    assert "思考中…" in box._body.text()
-    assert not box._body.isHidden()  # 默认展开
-    box.toggle()
+    # #395: 默认折叠——增量只进缓冲，body 不渲染；按钮带进行中状态
+    assert box._buf == "思考中…"
     assert box._body.isHidden()
+    assert box.btn_toggle.text() == "思考中… ∨"
+    box.toggle()
+    assert not box._body.isHidden()  # 展开
+    assert "思考中…" in box._body.text()  # 展开一次性渲染全文
+    box.toggle()
+    assert box._body.isHidden()  # 再点折叠收起
+    assert box.btn_toggle.text() == "思考中… ∨"
+
+
+def test_thinking_box_streaming_append_while_expanded(qtbot):
+    """#395 AC：展开后流式增量继续追加显示（折叠态只进缓冲）。"""
+    from src.gui.pane import ThinkingBox
+
+    box = ThinkingBox()
+    qtbot.addWidget(box)
+    box.add_delta("第一段")  # 折叠态：只进缓冲不渲染
+    box.toggle()  # 展开 → 一次性渲染全文
+    assert "第一段" in box._body.text()
+    box.add_delta("第二段")  # 展开态流式追加
+    assert "第二段" in box._body.text()  # 增量继续追加
+    assert "第一段" in box._body.text()  # 全文仍在
 
 
 def test_pane_thinking_delta_creates_box_once(qtbot):
@@ -147,12 +167,56 @@ def test_pane_thinking_delta_creates_box_once(qtbot):
     p.thinking_delta("a")
     p.thinking_delta("b")
     assert p._thinking_box is not None
-    assert "ab" in p._thinking_box._body.text()
+    assert p._thinking_box._buf == "ab"  # #395: 默认折叠，增量只进缓冲
     # 工具事件收掉当前块，下一次思考起新块
     p.append_tool("execute", "{}", False, "ok")
     assert p._thinking_box is None
     p.thinking_delta("c")
-    assert p._thinking_box is not None and p._thinking_box._body.text() == "c"
+    box = p._thinking_box
+    assert box is not None and box._buf == "c"
+    box.toggle()  # #395: 展开后渲染全文
+    assert "c" in box._body.text()
+
+
+def test_thinking_box_marked_done_on_block_boundary(qtbot):
+    """#395: 块边界（工具调用 / 消息结束）→ 按钮切已完成态「思考 ∨」。"""
+    p = ChatPane("t1")
+    qtbot.addWidget(p)
+    p.thinking_delta("在想")
+    box = p._thinking_box
+    assert box.btn_toggle.text() == "思考中… ∨"  # 进行中
+    p.append_tool("execute", "{}", False, "ok")  # 块边界
+    assert box._done is True
+    assert box.btn_toggle.text() == "思考 ∨"  # 已完成
+
+    p2 = ChatPane("t2")
+    qtbot.addWidget(p2)
+    p2.thinking_delta("又想")
+    box2 = p2._thinking_box
+    p2.ai_end("回答")  # 消息结束也是块边界
+    assert box2._done is True
+    assert box2.btn_toggle.text() == "思考 ∨"
+
+
+def test_append_thinking_replay_collapsed(qtbot):
+    """#395: 历史回放思考块默认折叠、已完成态；空思考不出空块。"""
+    from src.gui.pane import ThinkingBox
+
+    p = ChatPane("t1")
+    qtbot.addWidget(p)
+    p.append_thinking("过去的思考")
+    boxes = p.findChildren(ThinkingBox)
+    assert len(boxes) == 1
+    box = boxes[0]
+    assert box._buf == "过去的思考"
+    assert box._done is True
+    assert box._body.isHidden()  # 默认折叠
+    assert box.btn_toggle.text() == "思考 ∨"
+
+    p2 = ChatPane("t2")
+    qtbot.addWidget(p2)
+    p2.append_thinking("   ")  # 空白思考
+    assert p2.findChildren(ThinkingBox) == []  # AC: 无思考不出现空块
 
 
 def test_new_session_placeholder_shown_then_hidden(qtbot):

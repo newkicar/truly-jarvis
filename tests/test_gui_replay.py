@@ -108,3 +108,58 @@ def test_skip_first_applied_before_tail_window():
     recs = thread_record(_agent(msgs), "ts2", skip_first=3, max_messages=1)
     # 切片后 [侧边S1] 长度 1 ≤ 窗口 1 → 全保留；若先尾窗后切片（错序）此处得 []
     assert [(r.kind, r.text) for r in recs] == [("user", "侧边S1")]
+
+
+# ---------------------------------------------------------------- #395 思考块回放
+
+
+def test_ai_reasoning_content_yields_thinking_record_before_text():
+    """#395: AIMessage.additional_kwargs.reasoning_content → thinking 记录在正文之前。"""
+    ai = AIMessage(
+        content="完成了",
+        additional_kwargs={"reasoning_content": "先看文件再回答"},
+    )
+    recs = thread_record(_agent([HumanMessage(content="干啥"), ai]), "t1")
+    kinds = [r.kind for r in recs]
+    assert kinds == ["user", "thinking", "ai"]
+    think = next(r for r in recs if r.kind == "thinking")
+    assert think.text == "先看文件再回答"
+
+
+def test_ai_reasoning_takes_priority_over_official_summary():
+    """#395: reasoning_content 优先于官方 reasoning.summary（与 extract_reasoning 一致）。"""
+    ai = AIMessage(
+        content="x",
+        additional_kwargs={
+            "reasoning_content": "网关字段",
+            "reasoning": {"summary": [{"text": "官方摘要"}]},
+        },
+    )
+    recs = thread_record(_agent([ai]), "t1")
+    think = next(r for r in recs if r.kind == "thinking")
+    assert think.text == "网关字段"
+
+
+def test_ai_reasoning_official_summary_fallback():
+    """#395: 无 reasoning_content 时回落官方 reasoning.summary（多 part 换行拼接）。"""
+    ai = AIMessage(
+        content="x",
+        additional_kwargs={"reasoning": {"summary": [{"text": "甲"}, {"text": "乙"}]}},
+    )
+    recs = thread_record(_agent([ai]), "t1")
+    think = next(r for r in recs if r.kind == "thinking")
+    assert think.text == "甲\n乙"
+
+
+def test_ai_without_reasoning_no_thinking_record():
+    """AC：无思考的轮次不产 thinking 记录（不出现空块）。"""
+    ai = AIMessage(content="直接回答")
+    recs = thread_record(_agent([ai]), "t1")
+    assert [r.kind for r in recs] == ["ai"]
+
+
+def test_blank_reasoning_content_no_thinking_record():
+    """AC：空白 reasoning_content 不产 thinking 记录。"""
+    ai = AIMessage(content="x", additional_kwargs={"reasoning_content": "   "})
+    recs = thread_record(_agent([ai]), "t1")
+    assert [r.kind for r in recs] == ["ai"]
