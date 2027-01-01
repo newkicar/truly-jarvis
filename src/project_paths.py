@@ -77,6 +77,9 @@ def _git_ignored_targets(root: Path, targets: list[str]) -> set[str] | None:
     .gitignore，未提交/未跟踪也生效）。返回 None = git 不可用 / 非 git 仓库 /
     执行失败（调用方回落前缀包含）；返回 set = 被判忽略的 targets 子集
     （rc=1「全部未忽略」是有效回答 → 空集；rc=128 等 = fatal → None）。
+    防御性解析：stdout 按 isinstance bytes 解码（测试 mock 可能返回 str stdout，
+    CI 实证 test_time_travel_git_error 的 _FakeGit 全局替换 subprocess.run）；
+    意外 SubprocessError（mock 触发 raise 等）同样 → None 降级。
     """
     if not targets:
         return set()
@@ -88,13 +91,19 @@ def _git_ignored_targets(root: Path, targets: list[str]) -> set[str] | None:
             capture_output=True,
             timeout=10,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode == 1:
         return set()
     if proc.returncode != 0:
         return None
-    return {line for line in proc.stdout.decode("utf-8", "replace").splitlines() if line}
+    raw = proc.stdout
+    text = (
+        raw.decode("utf-8", "replace")
+        if isinstance(raw, (bytes, bytearray))
+        else str(raw or "")
+    )
+    return {line for line in text.splitlines() if line}
 
 
 def _shadows_negation(rule: str, existing_lines: list[str]) -> bool:
