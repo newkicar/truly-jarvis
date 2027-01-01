@@ -6,7 +6,7 @@
 
 | Worktree | 泳道 | Issue | 依赖（前置，已合入） | 状态 |
 |---|---|---|---|---|
-| `wt-395-thinking` | A：GUI 思考展示 | #395 GUI 思考过程展示：增量接线 + 默认折叠可展开 | #343（reasoning 捕获+回传，已在 main） | 🔵 进行中 |
+| `wt-395-thinking` | A：GUI 思考展示 | #395 GUI 思考过程展示：增量接线 + 默认折叠可展开 | #343（reasoning 捕获+回传，已在 main） | 🟡 待验证——[PR #396](https://github.com/newkicar/truly-jarvis/pull/396) 已提（head `1660ccf`，9 文件 +683/−14），lint ✅，test 两 job 进行中；独立验证 Agent 派出 |
 
 ## 并行度与冲突分析
 
