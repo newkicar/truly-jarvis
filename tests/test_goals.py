@@ -10,6 +10,7 @@ import os
 import shutil
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -1427,4 +1428,373 @@ def test_goal_pause_stop_reason_pops_pending_approval(goal_dir, _home):
     assert st.status == g.GOAL_PAUSED
     assert st.last_stop_reason == g.DOOM_PAUSE_STOP_REASON
     assert st.pending_approval is False
+
+
+# ---------------------------------------------------------------- #401 预算可调 + 时间预算
+
+
+def _patch_goal(goal_dir, tid, **updates):
+    """#401: 直接改盘上记录（确定性时间场景，避免 sleep 盲等）。"""
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    raw[tid].update(updates)
+    goal_dir.write_text(json.dumps(raw), encoding="utf-8")
+
+
+def _pop_active_since(goal_dir, tid):
+    """#401: 移除打开中的 active 段（冻结时间流逝，确定性耗尽场景）。"""
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    raw[tid].pop("active_since", None)
+    goal_dir.write_text(json.dumps(raw), encoding="utf-8")
+
+
+def test_parse_budget_text_table():
+    """#401: parse_budget_text 真值表（k/m 缩写、off=0、非法→None、大小写不敏感）。"""
+    assert g.parse_budget_text("500k") == 500000
+    assert g.parse_budget_text("1.5m") == 1500000
+    assert g.parse_budget_text("500000") == 500000
+    assert g.parse_budget_text("0") == 0
+    assert g.parse_budget_text("off") == 0
+    assert g.parse_budget_text("OFF") == 0
+    assert g.parse_budget_text(" 500K ") == 500000
+    for bad in ("", "junk", "-5", "5x", "1.5.5", "k", "m"):
+        assert g.parse_budget_text(bad) is None
+
+
+def test_parse_duration_text_table():
+    """#401: parse_duration_text 真值表（m/h/d、裸数字=分钟、off=0、非法单位→None）。"""
+    assert g.parse_duration_text("2h") == 7200
+    assert g.parse_duration_text("30m") == 1800
+    assert g.parse_duration_text("1d") == 86400
+    assert g.parse_duration_text("90") == 5400  # 裸数字=分钟
+    assert g.parse_duration_text("2.5h") == 9000
+    assert g.parse_duration_text("off") == 0
+    assert g.parse_duration_text("OFF") == 0
+    for bad in ("", "5w", "junk", "h", "-2h"):
+        assert g.parse_duration_text(bad) is None
+
+
+def test_format_duration():
+    """#401: 秒 → 人类可读（0='0s'；整单位省略尾零段）。"""
+    assert g.format_duration(0) == "0s"
+    assert g.format_duration(90) == "1m30s"
+    assert g.format_duration(3600) == "1h"
+    assert g.format_duration(3661) == "1h1m1s"
+    assert g.format_duration(86400) == "1d"
+    assert g.format_duration(7322) == "2h2m2s"
+
+
+def test_goal_set_time_budget_persisted(goal_dir):
+    """#401: goal_set(time_budget=7200) 落盘 time_budget 并打开 active 段（0 值不写键）。"""
+    goal = g.goal_set(path=goal_dir, thread_id="t1", objective="o", time_budget=7200)
+    assert goal.time_budget == 7200
+    assert goal.active_seconds == 0
+    rec = _raw_goals(goal_dir)["t1"]
+    assert rec["time_budget"] == 7200
+    assert isinstance(rec.get("active_since"), str)  # 新建即打开时长段
+    assert "active_seconds" not in rec
+
+
+def test_goal_set_time_budget_default_none(goal_dir):
+    """#401: 缺省 time_budget=None → 记录无 time_budget 键（旧行为不变）。"""
+    goal = g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    assert goal.time_budget is None
+    assert "time_budget" not in _raw_goals(goal_dir)["t1"]
+
+
+def test_goal_from_dict_missing_time_keys(goal_dir):
+    """#401: 旧记录缺时间键 → (None, 0, None, None) 全回落，不炸。"""
+    raw = {
+        "t1": {
+            "thread_id": "t1", "goal_id": 1, "objective": "o",
+            "status": g.GOAL_ACTIVE, "turns_used": 0, "max_turns": 200,
+        }
+    }
+    goal_dir.write_text(json.dumps(raw), encoding="utf-8")
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    assert goal.time_budget is None
+    assert goal.active_seconds == 0
+    assert goal.active_since is None
+    assert goal.budget_exhausted_kind is None
+    assert g.goal_time_exhausted(goal) is False
+
+
+def test_goal_dict_roundtrip_time_fields():
+    """#401: to_dict/from_dict 往返保留时间预算四字段。"""
+    goal = g.Goal(
+        "t1", 3, "o", g.GOAL_BUDGET_LIMITED, 7, 200,
+        token_budget=100, tokens_used=100,
+        time_budget=60, active_seconds=42, budget_exhausted_kind="time",
+    )
+    back = g.Goal.from_dict(goal.to_dict(), "t1")
+    assert back.time_budget == 60
+    assert back.active_seconds == 42
+    assert back.budget_exhausted_kind == "time"
+    assert back.active_since is None
+
+
+@pytest.mark.parametrize("budget, used, expected", [
+    (None, 999, False),
+    (0, 999, False),   # 0=不限恒 False
+    (60, 59, False),
+    (60, 60, True),
+    (60, 61, True),
+])
+def test_goal_time_exhausted_table(budget, used, expected):
+    """#401: goal_time_exhausted 真值表（0/None=不限恒 False；used>=budget 才 True）。"""
+    goal = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 0, 200, time_budget=budget, active_seconds=used)
+    assert g.goal_time_exhausted(goal) is expected
+
+
+def test_goal_time_exhausted_none_goal():
+    assert g.goal_time_exhausted(None) is False
+
+
+def test_goal_active_seconds_includes_open_segment(goal_dir):
+    """#401: 打开中的段按当前时刻计入流逝秒数。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    past = (datetime.now(timezone.utc) - timedelta(seconds=100)).isoformat()
+    _patch_goal(goal_dir, "t1", active_since=past)
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    assert g.goal_active_seconds(goal) >= 100
+
+
+def test_pause_closes_segment_resume_reopens(goal_dir):
+    """#401: pause 结算 active 段（清 active_since、累active_seconds）；resume 重开新段。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", time_budget=7200)
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    rec = _raw_goals(goal_dir)["t1"]
+    assert "active_since" not in rec
+    assert rec.get("active_seconds", 0) >= 0
+    g.goal_resume(path=goal_dir, thread_id="t1")
+    assert isinstance(_raw_goals(goal_dir)["t1"].get("active_since"), str)
+
+
+def test_block_and_complete_close_segment(goal_dir):
+    """#401: blocked/complete 终态迁移同样结算当前 active 段。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", time_budget=7200)
+    g.goal_block(path=goal_dir, thread_id="t1", reason="x")
+    assert "active_since" not in _raw_goals(goal_dir)["t1"]
+    g.goal_resume(path=goal_dir, thread_id="t1")  # blocked → active 重开段
+    g.goal_complete(path=goal_dir, thread_id="t1", audit_evidence="ev")
+    assert "active_since" not in _raw_goals(goal_dir)["t1"]
+
+
+def test_paused_time_not_counted(goal_dir):
+    """#401 AC③: paused 期间不计时——pause 结算段（≈1h），paused 中读数不随时间增长。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", time_budget=7200)
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    _patch_goal(goal_dir, "t1", active_since=past)
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    rec = _raw_goals(goal_dir)["t1"]
+    assert "active_since" not in rec
+    assert 3595 <= rec["active_seconds"] <= 3605  # 结算 ≈1h
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    assert g.goal_time_exhausted(goal) is False  # 已结算 ≈1h < 2h 预算
+    # paused 无打开段：goal_active_seconds 恒等于已结算值（不随时间流逝增长）
+    assert g.goal_active_seconds(goal) == goal.active_seconds
+
+
+def test_mark_budget_exhausted_detects_tokens_kind(goal_dir):
+    """#401: 终态成因标记——token 耗尽 → budget_exhausted_kind=tokens。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=100)
+    st = g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_BUDGET_LIMITED
+    assert st.budget_exhausted_kind == "tokens"
+    assert _raw_goals(goal_dir)["t1"]["budget_exhausted_kind"] == "tokens"
+
+
+def test_mark_budget_exhausted_detects_time_kind(goal_dir):
+    """#401: 时间耗尽 → kind=time（active 段冻结，无 sleep）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", time_budget=60)
+    _patch_goal(goal_dir, "t1", active_seconds=60)
+    _pop_active_since(goal_dir, "t1")
+    st = g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    assert st.budget_exhausted_kind == "time"
+
+
+def test_mark_budget_exhausted_turn_kind_no_marker(goal_dir):
+    """#401: 回合预算耗尽（无 token/时间成因）→ 不写成因标记（状态行默认标签）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    st = g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    assert st.budget_exhausted_kind is None
+    assert "budget_exhausted_kind" not in _raw_goals(goal_dir)["t1"]
+
+
+def test_mark_budget_exhausted_explicit_kind_wins(goal_dir):
+    """#401: 显式传 kind 以传入值为准（内部 API 覆写口）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=100)
+    st = g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1", kind="time")
+    assert st.budget_exhausted_kind == "time"
+
+
+def test_goal_budget_label_distinguishes_kinds(goal_dir):
+    """#401 AC③: 状态标签区分 token/时间/回合耗尽。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=100)
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    assert g.goal_budget_label(g.goal_status(path=goal_dir, thread_id="t1")) == "token 预算耗尽"
+    g.goal_set(path=goal_dir, thread_id="t2", objective="o", time_budget=60)
+    _patch_goal(goal_dir, "t2", active_seconds=60)
+    _pop_active_since(goal_dir, "t2")
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t2")
+    assert g.goal_budget_label(g.goal_status(path=goal_dir, thread_id="t2")) == "时间预算耗尽"
+    g.goal_set(path=goal_dir, thread_id="t3", objective="o", max_turns=1)
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t3")
+    assert g.goal_budget_label(g.goal_status(path=goal_dir, thread_id="t3")) == "回合预算耗尽"
+
+
+def test_goal_budget_label_old_record_inference(goal_dir):
+    """#401: 旧记录（无成因标记）按已用值推断 → token 预算耗尽。"""
+    raw = {
+        "t1": {
+            "thread_id": "t1", "goal_id": 1, "objective": "o",
+            "status": g.GOAL_BUDGET_LIMITED, "turns_used": 3, "max_turns": 200,
+            "token_budget": 100, "tokens_used": 100,
+        }
+    }
+    goal_dir.write_text(json.dumps(raw), encoding="utf-8")
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    assert g.goal_budget_label(goal) == "token 预算耗尽"
+
+
+def test_adjust_requires_dimension(goal_dir):
+    """#401: 两维皆 None → GoalError（无调整维度）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    with pytest.raises(g.GoalError):
+        g.goal_adjust_budgets(path=goal_dir, thread_id="t1")
+
+
+def test_adjust_no_goal_raises(goal_dir):
+    with pytest.raises(g.NoGoalError):
+        g.goal_adjust_budgets(path=goal_dir, thread_id="t9", token_budget=100)
+
+
+def test_adjust_active_writes_budget_no_flip(goal_dir):
+    """#401: active 目标调预算 → 只写预算不翻状态，goal_id+1，revived=False。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    goal, revived = g.goal_adjust_budgets(path=goal_dir, thread_id="t1", token_budget=5000)
+    assert revived is False
+    assert goal.status == g.GOAL_ACTIVE
+    assert goal.token_budget == 5000
+    assert goal.goal_id == 2
+
+
+def test_adjust_paused_no_flip(goal_dir):
+    """#401: paused 目标调预算 → 状态保持 paused（复活仅限 budget_limited）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    goal, revived = g.goal_adjust_budgets(path=goal_dir, thread_id="t1", time_budget=3600)
+    assert revived is False
+    assert goal.status == g.GOAL_PAUSED
+    assert goal.time_budget == 3600
+
+
+def test_adjust_revives_token_exhausted(goal_dir):
+    """#401 AC②: budget_limited(token 耗尽) 调高预算 → 复活 active、已用保留、能续跑一轮。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100, max_turns=200)
+    g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=100)
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    goal, revived = g.goal_adjust_budgets(path=goal_dir, thread_id="t1", token_budget=500000)
+    assert revived is True
+    assert goal.status == g.GOAL_ACTIVE
+    assert goal.tokens_used == 100  # 已用保留
+    assert goal.turns_used == 1
+    assert goal.budget_exhausted_kind is None
+    assert isinstance(goal.active_since, str)  # 重开时长段
+    assert goal.goal_id == 2  # 创建 1 + 调整 +1
+    d = g.continuation_decision(goal, _Turn(), CTX)
+    assert d.kind == "continuation"  # 能续跑一轮
+
+
+def test_adjust_revives_time_exhausted_off(goal_dir):
+    """#401: 时间耗尽 + timeout off → 复活，time_budget=0 不限。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", time_budget=60)
+    _patch_goal(goal_dir, "t1", active_seconds=60)
+    _pop_active_since(goal_dir, "t1")
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    goal, revived = g.goal_adjust_budgets(path=goal_dir, thread_id="t1", time_budget=0)
+    assert revived is True
+    assert goal.status == g.GOAL_ACTIVE
+    assert goal.time_budget == 0
+    assert isinstance(goal.active_since, str)
+
+
+def test_adjust_lowered_stays_terminal(goal_dir):
+    """#401: 新预算仍 ≤ 已用 → 保持终态，revived=False（复活=显式上调/off）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", token_budget=100)
+    g.goal_note_tokens(path=goal_dir, thread_id="t1", delta=100)
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    goal, revived = g.goal_adjust_budgets(path=goal_dir, thread_id="t1", token_budget=50)
+    assert revived is False
+    assert goal.status == g.GOAL_BUDGET_LIMITED
+    assert goal.budget_exhausted_kind == "tokens"
+
+
+def test_adjust_turn_exhausted_no_revive(goal_dir):
+    """#401: 回合预算耗尽（max_turns 语义不变）→ 调 token 预算不复活。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=2)
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    goal, revived = g.goal_adjust_budgets(path=goal_dir, thread_id="t1", token_budget=999999)
+    assert revived is False
+    assert goal.status == g.GOAL_BUDGET_LIMITED
+
+
+def test_adjust_old_record_inferred_revive(goal_dir):
+    """#401: 旧记录无成因标记，按已用值推断 token 耗尽 → 可调高复活。"""
+    raw = {
+        "t1": {
+            "thread_id": "t1", "goal_id": 1, "objective": "o",
+            "status": g.GOAL_BUDGET_LIMITED, "turns_used": 2, "max_turns": 200,
+            "token_budget": 100, "tokens_used": 100,
+        }
+    }
+    goal_dir.write_text(json.dumps(raw), encoding="utf-8")
+    goal, revived = g.goal_adjust_budgets(path=goal_dir, thread_id="t1", token_budget=500)
+    assert revived is True
+    assert goal.status == g.GOAL_ACTIVE
+    assert goal.goal_id == 2
+
+
+def test_adjust_complete_raises(goal_dir):
+    """#401: complete 终态预算不可调（须 /goal clear 后新建）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_complete(path=goal_dir, thread_id="t1", audit_evidence="ev")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_adjust_budgets(path=goal_dir, thread_id="t1", token_budget=100)
+
+
+def test_continuation_decision_time_budget():
+    """#401: 时间耗尽 → kind=budget（收尾交接轮，与 token 同路径）。"""
+    goal = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, time_budget=60, active_seconds=60)
+    d = g.continuation_decision(goal, _Turn(), CTX)
+    assert d.kind == "budget"
+    assert d.prompt.startswith("[目标预算耗尽")
+
+
+def test_continuation_decision_time_alive_continues():
+    """#401: 时间未耗尽（59<60）→ 常规续跑。"""
+    goal = g.Goal("t1", 1, "o", g.GOAL_ACTIVE, 1, 200, time_budget=60, active_seconds=59)
+    d = g.continuation_decision(goal, _Turn(), CTX)
+    assert d.kind == "continuation"
+
+
+def test_after_turn_time_exhausted_close_loop(goal_dir, _home):
+    """#401 AC③: 时间耗尽触发收尾轮 + 终态（kind=time）；标记后 prompt=None 终止循环。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", time_budget=60, max_turns=200)
+    _patch_goal(goal_dir, "t1", active_seconds=60)
+    _pop_active_since(goal_dir, "t1")
+    ra = g.after_turn("t1", _Turn(), "干活")
+    assert ra.kind == "budget"
+    assert ra.prompt.startswith("[目标预算耗尽")
+    rb = g.after_turn("t1", _Turn(), ra.prompt)
+    assert rb.budget_marked is True
+    assert rb.prompt is None  # 时间耗尽稳定态 → 压制（防死循环）
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_BUDGET_LIMITED
+    assert st.budget_exhausted_kind == "time"
 

@@ -102,7 +102,7 @@ _HELP_COMMANDS = """\
   /mode [assistant|coding]  运行中切模式（无参显示当前；编码模式=短提示词+工具裁剪+explore/general 子代理；重建生效、重启回配置）
   /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件工具受信区写/改/删随 /proxy 交 AI 判定（区外/递归删除/超大内容地板回落审批）（仅当前会话、重启即关）
   /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
-  /goal <objective>|status|pause|resume|clear|edit  持久目标：创建/查询/暂停/恢复/清除/变更（回合预算内自动续跑、跨重启持久、终态自动关旧建新）
+  /goal <objective>|status|pause|resume|clear|edit|budget <额度|off>|timeout <时长|off>  持久目标：创建（可带 --budget/--timeout flag）/查询/暂停/恢复/清除/变更/预算调整（预算内自动续跑、跨重启持久、终态自动关旧建新）
   /worktree [list]｜/worktree create <issue#> [fix|feature] [基线分支]｜/worktree remove <issue#> [--force]  worktree 隔离层（issue 级隔离工作区；--force = 确认丢弃未提交变更）
   /side | /side close  开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）
   /compact [提示]  压缩当前会话历史为一条延续性摘要写回（可选文字提示压缩倾向）
@@ -2877,18 +2877,128 @@ def proxy_log_text(
 
 
 
+_GOAL_USAGE = (
+    "用法: /goal [--budget <额度|off>] [--timeout <时长|off>] <objective>"
+    " | status | pause | resume | clear | edit <objective>"
+    " | budget <500k|off> | timeout <2h|off>"
+)
+# #401: 创建路径前导 flag 解析（--budget/--timeout 必须带值；值非法 → invalid）
+_GOAL_FLAG_RE = re.compile(r"\s*(--budget|--timeout)\s+(\S+)\s*")
+
+
+def _goal_parse_flags(rest: str):
+    """#401: 解析 /goal 创建路径的前导 --budget/--timeout flag（可组合、顺序不限）。
+
+    返回 (token_budget, time_budget, 剩余文本, invalid)。flag 缺值/值非法 → invalid=True
+    （调用方回用法提示，不写盘）；非前导位置的同名 token 视作 objective 字面文本。
+    """
+    from src import goals as g
+
+    tb = None
+    db = None
+    invalid = False
+    while True:
+        m = _GOAL_FLAG_RE.match(rest)
+        if m is None:
+            break
+        parsed = g.parse_budget_text(m.group(2)) if m.group(1) == "--budget" else g.parse_duration_text(m.group(2))
+        if parsed is None:
+            invalid = True
+            break
+        if m.group(1) == "--budget":
+            tb = parsed
+        else:
+            db = parsed
+        rest = rest[m.end() :]
+    stripped = rest.strip()
+    if stripped.startswith("--budget") or stripped.startswith("--timeout"):
+        invalid = True  # flag 残留但模式未匹配（缺值/粘连段，如 --timeout 在尾）
+    return tb, db, rest, invalid
+
+
+def _goal_budget_adjust_run(goals_path: Path | None, thread_id: str, kind: str, value_text: str) -> str:
+    """#401: /goal budget|timeout <值|off> 调整执行（goal_command_text 子命令分支共用）。
+
+    非法值 → 用法提示（不写盘、目标不变）；无目标 → 指路新建；complete 终态 → 存储层文案；
+    budget_limited 复活 → 「目标已复活」前缀（kick 层据此续跑）；仍耗尽 → 保持终态说明；
+    其余成功 → 「预算已调整」前缀。复活/调整均保留已用计数（goal_adjust_budgets 契约）。
+    """
+    from src import goals as g
+
+    parsed = g.parse_budget_text(value_text) if kind == "budget" else g.parse_duration_text(value_text)
+    if parsed is None:
+        return f"非法 {kind} 值 '{value_text}'；{_GOAL_USAGE}"
+    kwargs = {"token_budget": parsed} if kind == "budget" else {"time_budget": parsed}
+    try:
+        goal, revived = g.goal_adjust_budgets(path=goals_path, thread_id=thread_id, **kwargs)
+    except g.NoGoalError:
+        return "本会话无目标，无需调整预算；新建 /goal <objective>"
+    except g.GoalError as exc:
+        return str(exc)
+    if revived:
+        return (
+            f"目标已复活：'{goal.objective}'（预算已上调，已用保留 "
+            f"{goal.turns_used} 回合 / tokens {goal.tokens_used}，自动续跑链重启，/goal status 查看）"
+        )
+    if goal.status == g.GOAL_BUDGET_LIMITED:
+        return (
+            f"预算已更新，但目标仍处终态（新预算 ≤ 已用，不复活）；"
+            f"/goal clear 重建，或 /goal {kind} <更大值|off> 继续上调"
+        )
+    segs = []
+    if goal.token_budget is not None:
+        segs.append("token 额度 " + ("不限" if goal.token_budget == 0 else str(goal.token_budget)))
+    if goal.time_budget is not None:
+        segs.append("时间 " + ("不限" if goal.time_budget == 0 else g.format_duration(goal.time_budget)))
+    return f"预算已调整：{'，'.join(segs)}（/goal status 查看）"
+
+
+def _goal_budget_kick(goals_path: Path | None, thread_id: str, dispatch_text: str | None) -> str | None:
+    """#401: /goal budget|timeout 调整后的链重启判定（goal_kick_prompt 共用）。
+
+    dispatch_text 在 → 仅成功前缀（「目标已复活」/「预算已调整」）才 kick；
+    直调面（None，GUI 等）按状态重算。kick 内容按调整后状态：已耗尽 → 收尾交接轮
+    （budget_prompt，after_turn 消费 [目标预算耗尽] 前缀落终态）；否则 → 续跑轮。
+    无目标/终态（complete 或仍耗尽的 budget_limited）→ None。
+    """
+    from src import goals as g
+
+    if dispatch_text is not None and not (
+        dispatch_text.startswith("目标已复活") or dispatch_text.startswith("预算已调整")
+    ):
+        return None
+    goal = g.goal_status(path=goals_path, thread_id=thread_id)
+    if goal is None or goal.status in g.TERMINAL_STATUSES:
+        return None
+    if g.goal_tokens_exhausted(goal) or g.goal_time_exhausted(goal):
+        return g.budget_prompt(goal, goal.turns_used + 1)
+    return g.continuation_prompt(goal, goal.turns_used + 1)
+
+
 def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
-    """#goal 03: goal 状态行：objective + 状态 + turns N/M（无 goal = 引导文案）。"""
+    """#goal 03: goal 状态行：objective + 状态 + turns N/M（无 goal = 引导文案）。
+
+    #401: budget_limited 状态标签区分 token/时间/回合耗尽（goal_budget_label）；
+    token_budget/time_budget 任一非 None 时追加对应额度段（tokens N/M、时间 用/限）。
+    """
     from src import goals as g
 
     goal = g.goal_status(path=goals_path, thread_id=thread_id)
     if goal is None:
         return "本会话无目标（/goal <objective> 创建）"
-    label = g.GOAL_STATUS_CN.get(goal.status, goal.status)
+    label = g.goal_budget_label(goal)
     tokens_seg = ""
     if goal.token_budget is not None:
         tokens_seg = " tokens " + str(goal.tokens_used) + "/" + ("∞" if goal.token_budget == 0 else str(goal.token_budget))
-    line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}{tokens_seg}：{goal.objective}"
+    time_seg = ""
+    if goal.time_budget is not None:
+        time_seg = (
+            " 时间 "
+            + g.format_duration(g.goal_active_seconds(goal))
+            + "/"
+            + ("∞" if goal.time_budget == 0 else g.format_duration(goal.time_budget))
+        )
+    line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}{tokens_seg}{time_seg}：{goal.objective}"
     if goal.status == g.GOAL_COMPLETE and goal.audit_evidence:
         line += f"｜证据: {goal.audit_evidence}"
     # #47: 待审批注记（源 B）——不指路 /goal resume（该线程下条消息自动续跑），与 last_stop_reason 互斥
@@ -3003,8 +3113,13 @@ def goal_command_text(  # noqa: C901
         # （区别于 sub：sub 限 len==2 且命中子命令表，edit 不在其中故须裸取第二 token）。
         new_objective = _goal_edit_objective(raw_command)
         if not new_objective:
-            return "用法: /goal <objective> | status | pause | resume | clear | edit <objective>"
+            return _GOAL_USAGE
         return _goal_edit_run(goals_path, thread_id, new_objective)
+    if second in ("budget", "timeout"):
+        # #401: /goal budget|timeout <值|off>——非恰 3 段（裸缺值/多参歧义）一律用法提示不写盘
+        if len(parts) != 3:
+            return _GOAL_USAGE
+        return _goal_budget_adjust_run(goals_path, thread_id, second, parts[2])
     if sub == "pause":
         try:
             paused = g.goal_pause(path=goals_path, thread_id=thread_id)
@@ -3048,14 +3163,20 @@ def goal_command_text(  # noqa: C901
         except g.NoGoalError:
             return "本会话无目标，无需清除"
         return f"目标已清除（{g.GOAL_STATUS_CN.get(cleared.status, cleared.status)}）：'{cleared.objective}'——/goal 可新建"
-    objective = raw_command[len("/goal"):].strip()
+    flag_budget, flag_timeout, rest, flag_invalid = _goal_parse_flags(raw_command[len("/goal"):])
+    if flag_invalid:
+        return _GOAL_USAGE
+    objective = rest.strip()
     if not objective:
-        return "用法: /goal <objective> | status | pause | resume | clear | edit <objective>"
+        return _GOAL_USAGE
     from src.config import load_config
 
     cfg = load_config()
     max_turns = cfg.goals_max_turns
-    token_budget = cfg.goals_token_budget
+    # #401: --budget flag 优先于 jarvis.json goals.token_budget（off=0 亦覆盖）；无 flag → 配置缺省。
+    # 时间预算无配置缺省，仅 flag / /goal timeout 显式指定。
+    token_budget = flag_budget if flag_budget is not None else cfg.goals_token_budget
+    time_budget = flag_timeout
     try:
         goal = g.goal_set(
             path=goals_path,
@@ -3063,6 +3184,7 @@ def goal_command_text(  # noqa: C901
             objective=objective,
             max_turns=max_turns,
             token_budget=token_budget,
+            time_budget=time_budget,
         )
     except g.GoalExistsError:
         cur = g.goal_status(path=goals_path, thread_id=thread_id)
@@ -3094,6 +3216,7 @@ def goal_command_text(  # noqa: C901
                 objective=objective,
                 max_turns=max_turns,
                 token_budget=token_budget,
+                time_budget=time_budget,
             )
         except g.GoalError as exc:
             if cleared:
@@ -3103,6 +3226,8 @@ def goal_command_text(  # noqa: C901
         budget_text = "不限回合自动续跑" if goal.max_turns == 0 else f"最多 {g.goal_max_turns_label(goal.max_turns)} 回合自动续跑"
         if goal.token_budget is not None:
             budget_text += "，额度 " + ("不限" if goal.token_budget == 0 else str(goal.token_budget))
+        if goal.time_budget is not None:
+            budget_text += "，时间 " + ("不限" if goal.time_budget == 0 else g.format_duration(goal.time_budget))
         return (
             f"已关闭旧目标（{old_label}：'{old.objective}'）"
             f"并新建：'{goal.objective}'（版本 {goal.goal_id}，{budget_text}，/goal status 查看）"
@@ -3112,6 +3237,8 @@ def goal_command_text(  # noqa: C901
     budget_text = "不限回合自动续跑" if goal.max_turns == 0 else f"最多 {g.goal_max_turns_label(goal.max_turns)} 回合自动续跑"
     if goal.token_budget is not None:
         budget_text += "，额度 " + ("不限" if goal.token_budget == 0 else str(goal.token_budget))
+    if goal.time_budget is not None:
+        budget_text += "，时间 " + ("不限" if goal.time_budget == 0 else g.format_duration(goal.time_budget))
     return f"目标已创建：'{goal.objective}'（{budget_text}，/goal status 查看）"
 
 
@@ -3139,7 +3266,9 @@ def goal_kick_prompt(  # noqa: C901
     create 面 dispatch 后目标落盘态无法区分「新建」与「确认变更」→ 按 dispatch_text 前缀判别 kick 种类：
     「目标已创建：」/「已关闭旧目标（…）并新建：」→ 续跑 kick；「目标已变更：」→ [目标变更] kick；
     「目标已存在：」同 objective → 幂等重入续跑 kick，异 objective → fail-closed None；其余前缀 → None；
-    dispatch_text=None 回落状态判定（直调面契约不变）。"""
+    dispatch_text=None 回落状态判定（直调面契约不变）。
+    #401: /goal budget|timeout <值>（恰 3 段）→ 预算调整链重启手柄（_goal_budget_kick：
+    dispatch_text 在则仅成功前缀 kick；按调整后状态出续跑轮或收尾交接轮）。"""
     from src import goals as g
 
     parts = raw_command.split()
@@ -3160,6 +3289,10 @@ def goal_kick_prompt(  # noqa: C901
         if goal is None or goal.status in g.TERMINAL_STATUSES or g.goal_turns_exhausted(goal):
             return None
         return g.goal_change_prompt(goal)
+    if second in ("budget", "timeout") and len(parts) == 3:
+        # #401: 预算调整后的链重启手柄——成功前缀（目标已复活/预算已调整）才 kick，
+        # 按调整后状态出续跑轮或收尾交接轮（仍耗尽时）；非法值/无目标/终态 → None
+        return _goal_budget_kick(goals_path, thread_id, dispatch_text)
     goal = g.goal_status(path=goals_path, thread_id=thread_id)
     if goal is None:
         return None

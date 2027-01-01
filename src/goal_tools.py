@@ -94,7 +94,7 @@ def build_goal_tools(  # noqa: C901
 
     @tool
     def get_goal() -> str:
-        """查询本会话持久目标（只读）：objective / 状态 / 已用与最大回合 / 剩余预算。
+        """查询本会话持久目标（只读）：objective / 状态 / 已用与最大回合 / 剩余预算 / token 与时间预算。
 
         无目标 → 返回"本会话无目标"提示；不会创建或修改目标。
         """
@@ -104,13 +104,27 @@ def build_goal_tools(  # noqa: C901
         goal = goals.goal_status(goals_path, tid)
         if goal is None:
             return "本会话无目标（可用 create_goal 创建）"
-        cn = goals.GOAL_STATUS_CN.get(goal.status, goal.status)
+        cn = goals.goal_budget_label(goal)
         lines = [
             "目标 #" + str(goal.goal_id) + "（" + goal.objective + "）",
             "状态：" + cn + "（" + goal.status + "）",
             "回合：" + str(goal.turns_used) + "/" + goals.goal_max_turns_label(goal.max_turns),
             "剩余预算：" + ("不限" if goal.max_turns == 0 else str(max(goal.max_turns - goal.turns_used, 0))),
         ]
+        # #401: token / 时间预算与剩余（未设置的维度不显示；0=不限）
+        if goal.token_budget is not None:
+            if goal.token_budget == 0:
+                lines.append("token 预算：不限（已用 " + str(goal.tokens_used) + "）")
+            else:
+                lines.append("token 预算：" + str(goal.tokens_used) + "/" + str(goal.token_budget))
+                lines.append("token 剩余：" + str(max(goal.token_budget - goal.tokens_used, 0)))
+        if goal.time_budget is not None:
+            used_s = goals.goal_active_seconds(goal)
+            if goal.time_budget == 0:
+                lines.append("时间预算：不限（已用 " + goals.format_duration(used_s) + "）")
+            else:
+                lines.append("时间预算：" + goals.format_duration(used_s) + "/" + goals.format_duration(goal.time_budget))
+                lines.append("时间剩余：" + goals.format_duration(max(goal.time_budget - used_s, 0)))
         if goal.audit_evidence:
             lines.append("审计证据：" + goal.audit_evidence)
         if goal.completed_at:

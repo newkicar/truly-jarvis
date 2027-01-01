@@ -119,6 +119,36 @@ def test_get_goal_none_and_present(goals_env):
     assert "剩余预算：7" in out
 
 
+# ⑥b #401: get_goal 展示 token/时间预算与剩余（未设置的维度不显示；0=不限）
+def test_get_goal_shows_token_and_time_budget(goals_env):
+    goals.goal_set(
+        path=goals_env["goals_path"], thread_id="test-thread-1",
+        objective="做四件事", max_turns=8, token_budget=500000, time_budget=7200,
+    )
+    out = _tools(goals_env)["get_goal"].invoke({})
+    assert "token 预算：0/500000" in out
+    assert "token 剩余：500000" in out
+    assert "时间预算：" in out and "/2h" in out
+    assert "时间剩余：2h" in out
+
+
+def test_get_goal_unlimited_budgets(goals_env):
+    goals.goal_set(
+        path=goals_env["goals_path"], thread_id="test-thread-1",
+        objective="o", token_budget=0, time_budget=0,
+    )
+    out = _tools(goals_env)["get_goal"].invoke({})
+    assert "token 预算：不限" in out
+    assert "时间预算：不限" in out
+
+
+def test_get_goal_no_budget_keys_hidden(goals_env):
+    goals.goal_set(path=goals_env["goals_path"], thread_id="test-thread-1", objective="o")
+    out = _tools(goals_env)["get_goal"].invoke({})
+    assert "token 预算" not in out
+    assert "时间预算" not in out
+
+
 # ⑦ permission_state=None → 四工具均返缺 thread_id 友好文本，不抛
 def test_tools_without_permission_state(goals_env):
     for t in build_goal_tools(None):

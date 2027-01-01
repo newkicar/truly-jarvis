@@ -2018,6 +2018,290 @@ def test_goal_listed_in_help_and_slash_completion():
     assert "/goal" in names
 
 
+# ---------------------------------------------------------------- goal 预算可调 (#401)
+
+
+def _fake_cfg(monkeypatch, token_budget=None):
+    """#401: create 路径 load_config 替身（只暴露既有两键，不读新 cfg 属性）。"""
+    import src.config as config_mod
+
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: type("C", (), {"goals_max_turns": 50, "goals_token_budget": token_budget})(),
+    )
+
+
+def _patch_time_exhausted(p, tid, seconds):
+    """#401: 冻结 active 段并灌入已用秒数（确定性时间耗尽，无 sleep）。"""
+    import json
+
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    raw[tid]["active_seconds"] = seconds
+    raw[tid].pop("active_since", None)
+    p.write_text(json.dumps(raw), encoding="utf-8")
+
+
+def test_goal_create_budget_flag_ac1(monkeypatch):
+    """#401 AC①: /goal --budget 500k <obj> → token_budget=500000，objective 正确剥离 flag。"""
+    from src import goals as g
+
+    with _goal_tmp("401-create-flag") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        out = commands.goal_command_text("t1", "/goal --budget 500k 完成 X", p)
+        goal = g.goal_status(path=p, thread_id="t1")
+        assert goal.token_budget == 500000
+        assert goal.objective == "完成 X"
+        assert "目标已创建" in out and "500000" in out
+
+
+def test_goal_create_timeout_flag(monkeypatch):
+    """#401: /goal --timeout 2h <obj> → time_budget=7200，创建文案带时间额度。"""
+    from src import goals as g
+
+    with _goal_tmp("401-create-timeout") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        out = commands.goal_command_text("t1", "/goal --timeout 2h 完成 Y", p)
+        goal = g.goal_status(path=p, thread_id="t1")
+        assert goal.time_budget == 7200
+        assert goal.objective == "完成 Y"
+        assert "时间 2h" in out
+
+
+def test_goal_create_both_flags(monkeypatch):
+    """#401: --budget 与 --timeout 可组合（顺序不限）。"""
+    from src import goals as g
+
+    with _goal_tmp("401-create-both") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        commands.goal_command_text("t1", "/goal --budget 1.5m --timeout 30m obj", p)
+        goal = g.goal_status(path=p, thread_id="t1")
+        assert goal.token_budget == 1500000
+        assert goal.time_budget == 1800
+        g.goal_clear(path=p, thread_id="t1")
+        commands.goal_command_text("t1", "/goal --timeout 1d --budget off obj2", p)
+        goal2 = g.goal_status(path=p, thread_id="t1")
+        assert goal2.time_budget == 86400
+        assert goal2.token_budget == 0  # off=不限
+
+
+def test_goal_create_flag_overrides_config(monkeypatch):
+    """#401: --budget flag 优先于 jarvis.json goals.token_budget（off=0 亦覆盖）。"""
+    from src import goals as g
+
+    with _goal_tmp("401-flag-over-cfg") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch, token_budget=1000000)
+        commands.goal_command_text("t1", "/goal --budget off obj", p)
+        assert g.goal_status(path=p, thread_id="t1").token_budget == 0
+
+
+def test_goal_create_invalid_flag_no_write(monkeypatch):
+    """#401 AC①: 非法 flag 值 / 缺值 / 缺 objective → 用法提示且目标不变（不写盘）。"""
+    with _goal_tmp("401-invalid-flag") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        assert commands.goal_command_text("t1", "/goal --budget junk obj", p) == commands._GOAL_USAGE
+        assert not p.exists()
+        assert commands.goal_command_text("t1", "/goal --timeout obj", p) == commands._GOAL_USAGE  # 值非法
+        assert not p.exists()
+        assert commands.goal_command_text("t1", "/goal --budget", p) == commands._GOAL_USAGE  # 缺值
+        assert not p.exists()
+        assert commands.goal_command_text("t1", "/goal --budget 500k", p) == commands._GOAL_USAGE  # 缺 objective
+        assert not p.exists()
+
+
+def test_goal_budget_adjust_off_ac1(monkeypatch):
+    """#401 AC①: budget off 后不限（token_budget=0）。"""
+    from src import goals as g
+
+    with _goal_tmp("401-adjust-off") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        commands.goal_command_text("t1", "/goal --budget 500k obj", p)
+        out = commands.goal_command_text("t1", "/goal budget off", p)
+        assert "预算已调整" in out and "不限" in out
+        assert g.goal_status(path=p, thread_id="t1").token_budget == 0
+
+
+def test_goal_budget_adjust_invalid_keeps_goal(monkeypatch):
+    """#401 AC①: 非法调整值 → 用法提示，目标不变（goal_id/预算/状态逐字不动）。"""
+    from src import goals as g
+
+    with _goal_tmp("401-adjust-invalid") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        commands.goal_command_text("t1", "/goal --budget 500k obj", p)
+        before = g.goal_status(path=p, thread_id="t1")
+        out = commands.goal_command_text("t1", "/goal budget junk", p)
+        assert "非法" in out and "用法" in out
+        after = g.goal_status(path=p, thread_id="t1")
+        assert after.goal_id == before.goal_id
+        assert after.token_budget == before.token_budget == 500000
+        assert after.status == before.status
+
+
+def test_goal_budget_bare_and_arity_usage():
+    """#401: 裸 /goal budget、/goal timeout（缺值）与多参歧义 → 用法提示。"""
+    with _goal_tmp("401-arity") as d:
+        p = d / "goals.json"
+        assert commands.goal_command_text("t1", "/goal budget", p) == commands._GOAL_USAGE
+        assert commands.goal_command_text("t1", "/goal timeout", p) == commands._GOAL_USAGE
+        assert commands.goal_command_text("t1", "/goal budget 500k extra", p) == commands._GOAL_USAGE
+
+
+def test_goal_budget_adjust_no_goal():
+    """#401: 无目标调整 → 指路新建（不崩）。"""
+    with _goal_tmp("401-no-goal") as d:
+        p = d / "goals.json"
+        assert "本会话无目标" in commands.goal_command_text("t1", "/goal budget 500k", p)
+        assert "本会话无目标" in commands.goal_command_text("t1", "/goal timeout 2h", p)
+
+
+def test_goal_budget_adjust_complete_text():
+    """#401: complete 终态预算不可调（存储层文案透传）。"""
+    from src import goals as g
+
+    with _goal_tmp("401-complete") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o")
+        g.goal_complete(path=p, thread_id="t1", audit_evidence="ev")
+        assert "预算不可调" in commands.goal_command_text("t1", "/goal budget off", p)
+
+
+def test_goal_budget_revive_command_ac2(monkeypatch):
+    """#401 AC②: budget_limited 后调高预算复活 active + 已用保留 + kick 续跑一轮。"""
+    from src import goals as g
+
+    with _goal_tmp("401-revive") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        commands.goal_command_text("t1", "/goal --budget 100 obj", p)
+        g.goal_note_tokens(path=p, thread_id="t1", delta=100)
+        g.goal_note_turn(path=p, thread_id="t1")
+        g.goal_mark_budget_exhausted(path=p, thread_id="t1")
+        out = commands.goal_command_text("t1", "/goal budget 500k", p)
+        assert "目标已复活" in out
+        goal = g.goal_status(path=p, thread_id="t1")
+        assert goal.status == g.GOAL_ACTIVE
+        assert goal.tokens_used == 100  # 已用保留
+        assert goal.turns_used == 1
+        assert goal.budget_exhausted_kind is None
+        kick = commands.goal_kick_prompt("t1", "/goal budget 500k", p)
+        assert kick is not None and kick.startswith("[目标续跑")  # 能续跑一轮
+
+
+def test_goal_budget_adjust_still_terminal_no_kick(monkeypatch):
+    """#401: 调低到仍 ≤ 已用 → 保持终态说明，kick=None。"""
+    from src import goals as g
+
+    with _goal_tmp("401-still-terminal") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        commands.goal_command_text("t1", "/goal --budget 100 obj", p)
+        g.goal_note_tokens(path=p, thread_id="t1", delta=100)
+        g.goal_mark_budget_exhausted(path=p, thread_id="t1")
+        out = commands.goal_command_text("t1", "/goal budget 50", p)
+        assert "仍处终态" in out
+        assert g.goal_status(path=p, thread_id="t1").status == g.GOAL_BUDGET_LIMITED
+        assert commands.goal_kick_prompt("t1", "/goal budget 50", p) is None
+
+
+def test_goal_timeout_adjust_revive_and_kick(monkeypatch):
+    """#401: 时间耗尽终态 + timeout off → 复活 + kick 续跑。"""
+    from src import goals as g
+
+    with _goal_tmp("401-timeout-revive") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        commands.goal_command_text("t1", "/goal --timeout 1h obj", p)
+        _patch_time_exhausted(p, "t1", 3600)
+        g.goal_mark_budget_exhausted(path=p, thread_id="t1")
+        assert g.goal_status(path=p, thread_id="t1").budget_exhausted_kind == "time"
+        out = commands.goal_command_text("t1", "/goal timeout off", p)
+        assert "目标已复活" in out
+        goal = g.goal_status(path=p, thread_id="t1")
+        assert goal.status == g.GOAL_ACTIVE and goal.time_budget == 0
+        kick = commands.goal_kick_prompt("t1", "/goal timeout off", p)
+        assert kick is not None and kick.startswith("[目标续跑")
+
+
+def test_goal_timeout_adjust_still_exhausted(monkeypatch):
+    """#401: 时间预算调低到仍 ≤ 已用 → 保持终态，kick=None。"""
+    from src import goals as g
+
+    with _goal_tmp("401-timeout-still") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        commands.goal_command_text("t1", "/goal --timeout 2h obj", p)
+        _patch_time_exhausted(p, "t1", 3600)
+        g.goal_mark_budget_exhausted(path=p, thread_id="t1")
+        out = commands.goal_command_text("t1", "/goal timeout 30m", p)
+        assert "仍处终态" in out
+        assert commands.goal_kick_prompt("t1", "/goal timeout 30m", p) is None
+
+
+def test_goal_kick_budget_state_based_direct():
+    """#401: 直调面（无 dispatch_text，GUI 等）按状态重算：active 有预算→续跑；终态/无目标→None。"""
+    from src import goals as g
+
+    with _goal_tmp("401-kick-direct") as d:
+        p = d / "goals.json"
+        assert commands.goal_kick_prompt("t1", "/goal budget 500k", p) is None  # 无目标
+        g.goal_set(path=p, thread_id="t1", objective="o", token_budget=500000)
+        kick = commands.goal_kick_prompt("t1", "/goal budget 500k", p)
+        assert kick is not None and kick.startswith("[目标续跑")
+        g.goal_complete(path=p, thread_id="t1", audit_evidence="ev")
+        assert commands.goal_kick_prompt("t1", "/goal budget 500k", p) is None  # complete 终态
+
+
+def test_goal_kick_budget_dispatch_gate():
+    """#401: dispatch_text 在 → 仅成功前缀（目标已复活/预算已调整）才 kick；非法值不重开一轮。"""
+    from src import goals as g
+
+    with _goal_tmp("401-kick-gate") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o", token_budget=500000)
+        kick = commands.goal_kick_prompt("t1", "/goal budget 600k", p, dispatch_text="预算已调整：token 额度 600000（/goal status 查看）")
+        assert kick is not None
+        assert commands.goal_kick_prompt("t1", "/goal budget junk", p, dispatch_text="非法 budget 值 'junk'；用法: ...") is None
+
+
+def test_goal_text_time_segment_and_kinds_ac3():
+    """#401 AC③: 状态行时间额度段 + token/时间耗尽标签区分；无时间预算不显时间段。"""
+    from src import goals as g
+
+    with _goal_tmp("401-text") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o", time_budget=7200)
+        assert "时间 0s/2h" in commands.goal_text("t1", p)
+        g.goal_set(path=p, thread_id="t2", objective="o", token_budget=100)
+        g.goal_note_tokens(path=p, thread_id="t2", delta=100)
+        g.goal_mark_budget_exhausted(path=p, thread_id="t2")
+        assert "[token 预算耗尽]" in commands.goal_text("t2", p)
+        g.goal_set(path=p, thread_id="t3", objective="o", time_budget=60)
+        _patch_time_exhausted(p, "t3", 60)
+        g.goal_mark_budget_exhausted(path=p, thread_id="t3")
+        assert "[时间预算耗尽]" in commands.goal_text("t3", p)
+        g.goal_set(path=p, thread_id="t4", objective="o")
+        assert "时间 " not in commands.goal_text("t4", p)
+
+
+def test_goal_timeout_off_creates_unlimited(monkeypatch):
+    """#401: --timeout off 创建 → time_budget=0 不限。"""
+    from src import goals as g
+
+    with _goal_tmp("401-timeout-off") as d:
+        p = d / "goals.json"
+        _fake_cfg(monkeypatch)
+        out = commands.goal_command_text("t1", "/goal --timeout off obj", p)
+        assert g.goal_status(path=p, thread_id="t1").time_budget == 0
+        assert "时间 不限" in out
+
+
 # --- /proxy 替我审批（ADR-0014）-------------------------------------------
 
 def test_dispatch_proxy_full_cycle():

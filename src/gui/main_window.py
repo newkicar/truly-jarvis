@@ -800,7 +800,8 @@ class MainWindow(QMainWindow):
             if first == "/goal":
                 b.status.emit(tid, commands.goal_text(tid))
                 b.sync_modes.emit()
-                kick = commands.goal_kick_prompt(tid, raw)
+                # #401: 传 dispatch_text——budget/timeout 调整仅在成功前缀时 kick（非法值不重开一轮）
+                kick = commands.goal_kick_prompt(tid, raw, dispatch_text=text)
                 if kick is not None:
                     self.presenter.start_turn(tid, kick)
             return text or ""
@@ -1349,8 +1350,9 @@ class MainWindow(QMainWindow):
         g = _goals.goal_status(thread_id=tid)
         if g is not None:
             # #320 / D6：goal 徽章 = positive（成功/完成族；原 ok 遗留）
+            # #401: goal_budget_label——budget_limited 区分 token/时间/回合耗尽
             html += (f' <span style="color: {tok["positive"]}; font-weight: bold;">'
-                     f'[GOAL] {g.turns_used}/{g.max_turns} {_goals.GOAL_STATUS_CN.get(g.status, g.status)}</span>')
+                     f'[GOAL] {g.turns_used}/{g.max_turns} {_goals.goal_budget_label(g)}</span>')
         self.mode_badge.setText(html)
         # 菜单勾选态与真实状态同步（#92 线程分片：随 _mode_tid() 主线会话读分片，缺失回落全局；
         # side 聚焦/切换不污染）

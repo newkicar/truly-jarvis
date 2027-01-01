@@ -55,6 +55,71 @@ GOAL_STATUS_CN = {
 }
 DEFAULT_GOAL_MAX_TURNS = 200
 
+# #401: 预算解析（命令面 /goal --budget|budget|timeout 共用；纯 stdlib regex，无新解析依赖）。
+# 记法：纯数字 / k（千）/ m（百万），如 500k、1.5m、500000；时长 m/h/d（裸数字=分钟），如 30m、2h、1d；
+# off = 不限（存储语义 0）。非法 → None（命令面回用法提示，不写盘）。
+_BUDGET_UNIT_MULTIPLIERS = {"k": 1_000, "m": 1_000_000}
+_DURATION_UNIT_SECONDS = {"m": 60, "h": 3600, "d": 86400}
+_MAX_TOKEN_BUDGET = 9_999_999_999
+_MAX_TIME_BUDGET = 366 * 86400  # 一年钳顶（防误输超长时长）
+_BUDGET_TEXT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([km]?)")
+_DURATION_TEXT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mhd]?)")
+
+# #401: budget_limited 终态成因标签（状态行区分时间/token 耗尽；回合耗尽无标记走默认标签）
+_BUDGET_EXHAUSTED_LABELS = {"tokens": "token 预算耗尽", "time": "时间预算耗尽"}
+
+
+def parse_budget_text(text) -> int | None:
+    """#401: token 额度文本 → 整数。'500k'→500000、'1.5m'→1500000、'500000'→500000、
+    'off'/'0'→0（不限）；空/非法/负数/超上限 → None（调用方回用法提示）。大小写不敏感。"""
+    s = str(text or "").strip().lower()
+    if not s:
+        return None
+    if s == "off":
+        return 0
+    m = _BUDGET_TEXT_RE.fullmatch(s)
+    if m is None:
+        return None
+    value = int(round(float(m.group(1)) * _BUDGET_UNIT_MULTIPLIERS.get(m.group(2), 1)))
+    if value < 0 or value > _MAX_TOKEN_BUDGET:
+        return None
+    return value
+
+
+def parse_duration_text(text) -> int | None:
+    """#401: 时长文本 → 秒。'2h'→7200、'30m'→1800、'1d'→86400、裸数字=分钟（'90'→5400）、
+    'off'→0（不限）；空/非法单位/超一年钳顶 → None。大小写不敏感。"""
+    s = str(text or "").strip().lower()
+    if not s:
+        return None
+    if s == "off":
+        return 0
+    m = _DURATION_TEXT_RE.fullmatch(s)
+    if m is None:
+        return None
+    seconds = int(round(float(m.group(1)) * _DURATION_UNIT_SECONDS.get(m.group(2), 60)))
+    if seconds < 0 or seconds > _MAX_TIME_BUDGET:
+        return None
+    return seconds
+
+
+def format_duration(seconds) -> str:
+    """#401: 秒 → 人类可读（'1h2m3s'；0 → '0s'；展示层 goal_text/get_goal 共用）。"""
+    s = max(0, int(seconds))
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, sec = divmod(s, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    if m:
+        parts.append(f"{m}m")
+    if sec or not parts:
+        parts.append(f"{sec}s")
+    return "".join(parts)
+
 
 # #goal 05: 续跑轮输入前缀（与 continuation_prompt/budget_prompt 字面量对应），
 # 前端展示层据此把自动续跑输入渲染成 dim 系统行而非用户消息行。
@@ -244,6 +309,15 @@ class Goal:
     last_stop_reason: str | None = None
     token_budget: int | None = None
     tokens_used: int = 0
+    # #401: 时间预算（秒；None=不限）+ 活动时长记账——active_seconds = 已结算秒数，
+    # active_since = 当前打开的 active 段起点（ISO UTC）；pause/block/终态迁移时结算进
+    # active_seconds 并清除，resume/复活/新建时重新打开（paused 期间不计时）
+    time_budget: int | None = None
+    active_seconds: int = 0
+    active_since: str | None = None
+    # #401: budget_limited 终态成因标记（"tokens"/"time"；回合预算耗尽无标记，
+    # 状态行据此区分时间/token 耗尽；复活判定门控同源）
+    budget_exhausted_kind: str | None = None
     # #47: 待审批标记（源 B：轮以悬挂 HITL 审批收尾且放弃——被拒/未响应；goal 保持 active，
     # 状态行带「待审批」尾注，该线程下条用户消息自动续跑；true 时落盘，false 不写键）
     pending_approval: bool = False
@@ -266,6 +340,14 @@ class Goal:
         d["tokens_used"] = self.tokens_used
         if self.token_budget is not None:
             d["token_budget"] = self.token_budget
+        if self.time_budget is not None:
+            d["time_budget"] = self.time_budget
+        if self.active_since is not None:
+            d["active_since"] = self.active_since
+        if self.active_seconds:
+            d["active_seconds"] = self.active_seconds
+        if self.budget_exhausted_kind:
+            d["budget_exhausted_kind"] = self.budget_exhausted_kind
         if self.pending_approval:
             d["pending_approval"] = True
         return d
@@ -286,6 +368,14 @@ class Goal:
             if d.get("token_budget") is not None
             else None,
             tokens_used=_as_int(d.get("tokens_used", 0), 0),
+            time_budget=_as_int(d.get("time_budget"), 0)
+            if d.get("time_budget") is not None
+            else None,
+            active_seconds=_as_int(d.get("active_seconds", 0), 0),
+            active_since=d.get("active_since") if isinstance(d.get("active_since"), str) else None,
+            budget_exhausted_kind=(
+                str(d["budget_exhausted_kind"]) if d.get("budget_exhausted_kind") else None
+            ),
             pending_approval=bool(d.get("pending_approval", False)),
         )
 
@@ -366,6 +456,7 @@ def goal_set(  # noqa: C901
     max_turns: int | None = None,
     expected_goal_id: int | None = None,
     token_budget: int | None = None,
+    time_budget: int | None = None,
 ) -> Goal:
     """为该线程创建/新建目标（在途目标不可覆盖，一会话一目标）。
 
@@ -377,6 +468,8 @@ def goal_set(  # noqa: C901
       不匹配 → StaleGoalVersion
     - max_turns 缺省 DEFAULT_GOAL_MAX_TURNS；非数字 warning 回落；钳 [0, 9999]（0=不限）
     - token_budget（#24）缺省 None=不限；非数字 warning 回落 None；钳 [0, 9999999999]
+    - time_budget（#401）缺省 None=不限；非数字 warning 回落 None；钳 [0, 一年]；
+      新建即打开 active 时长段（active_since=now，paused 不计时的记账起点）
     """
     obj = (objective or "").strip()
     if not obj:
@@ -425,9 +518,19 @@ def goal_set(  # noqa: C901
             tb = None
         else:
             tb = max(0, min(tb, 9999999999))
+    db = None
+    if time_budget is not None:
+        try:
+            db = int(time_budget)
+        except (TypeError, ValueError):
+            logging.warning("goal_set time_budget 非数字，回落不限: %r", time_budget)
+            db = None
+        else:
+            db = max(0, min(db, _MAX_TIME_BUDGET))
     goal = Goal(
         thread_id, goal_id, obj, GOAL_ACTIVE, 0, n,
         token_budget=tb, tokens_used=0,
+        time_budget=db, active_since=_utcnow().isoformat(),
     )
     goals[thread_id] = goal.to_dict()
     _atomic_write(target, goals)
@@ -456,6 +559,7 @@ def goal_pause(
     if stop_reason:
         rec["last_stop_reason"] = stop_reason
         rec.pop("pending_approval", None)
+    _close_active_segment(rec)  # #401: paused 期间不计时——结算当前 active 段
     rec["status"] = GOAL_PAUSED
     goals[thread_id] = rec
     _atomic_write(target, goals)
@@ -510,6 +614,7 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
     clear_empty_turns(thread_id)
     clear_execute_failures(thread_id)
     clear_doom_pause(thread_id)  # #66: harness 拦截自动暂停 pending flag
+    _open_active_segment(rec)  # #401: 重启即打开新的 active 时长段（paused 期间已结算，不计入）
     rec["status"] = GOAL_ACTIVE
     goals[thread_id] = rec
     _atomic_write(target, goals)
@@ -536,6 +641,7 @@ def goal_block(path: Path | None = None, thread_id: str = "", reason: str = "") 
     rec["status"] = GOAL_BLOCKED
     rec["last_stop_reason"] = reason
     rec.pop("pending_approval", None)  # #47
+    _close_active_segment(rec)  # #401: blocked 非 active——结算当前 active 段（阻断期间不计时）
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
@@ -575,6 +681,7 @@ def goal_update(
     rec["status"] = GOAL_BLOCKED
     rec["last_stop_reason"] = reason
     rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
+    _close_active_segment(rec)  # #401: blocked 非 active——结算当前 active 段
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
@@ -618,24 +725,126 @@ def goal_complete(
     rec["status"] = GOAL_COMPLETE
     rec["completed_at"] = datetime.now(timezone.utc).isoformat()
     rec["audit_evidence"] = evidence
+    _close_active_segment(rec)  # #401: 终态结算当前 active 段
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
 
 
+def _detect_exhausted_kind(rec: dict) -> str | None:
+    """#401: 终态成因判定（tokens → time → None=回合预算）；调用前须已结算 active 段。"""
+    probe = Goal.from_dict(rec)
+    if goal_tokens_exhausted(probe):
+        return "tokens"
+    if goal_time_exhausted(probe):
+        return "time"
+    return None
+
+
 def goal_mark_budget_exhausted(
-    path: Path | None = None, thread_id: str = "", expected_goal_id: int | None = None
+    path: Path | None = None,
+    thread_id: str = "",
+    expected_goal_id: int | None = None,
+    kind: str | None = None,
 ) -> Goal:
-    """active/paused → budget_limited（预算轮结束后由前端调用；终态）。"""
+    """active/paused → budget_limited（预算轮结束后由前端调用；终态）。
+
+    #401: 结算当前 active 段并落成因标记 budget_exhausted_kind（"tokens"/"time"；
+    回合预算耗尽无标记）——状态行据此区分时间/token 耗尽，复活判定门控同源。
+    kind 显式传入时以传入值为准（仅接受 "tokens"/"time"，其余忽略走自动判定）。
+    """
     goals, rec, target = _require_record(path, thread_id)
     status = str(rec.get("status", GOAL_ACTIVE))
     _check_version(rec, expected_goal_id)
     if status in TERMINAL_STATUSES:
         raise TerminalGoalError("goal 已终态（" + status + "），不可再标 budget_limited")
+    _close_active_segment(rec)
+    if kind not in ("tokens", "time"):
+        kind = _detect_exhausted_kind(rec)
+    if kind in ("tokens", "time"):
+        rec["budget_exhausted_kind"] = kind
     rec["status"] = GOAL_BUDGET_LIMITED
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
+
+
+def _clamp_budget_value(value, hi: int, field: str):
+    """#401: 预算值容错钳制（None 透传=该维不变；非数字 warning 回落 None；钳 [0, hi]）。"""
+    if value is None:
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        logging.warning("goal_adjust_budgets %s 非数字，该维不变: %r", field, value)
+        return None
+    return max(0, min(n, hi))
+
+
+def _try_revive_budget_limited(rec: dict, cause: str | None) -> bool:
+    """#401: budget_limited → active 复活判定（显式人类操作的唯一复活路径）。
+
+    成因门控：仅 token/时间耗尽标记（cause，调用方在新预算写入**前**捕获/推断，
+    旧记录无标记按旧已用值推断）可复活；回合预算（max_turns）耗尽不复活
+    （max_turns 语义不变，不在本能力范围）。
+    复活条件 = 新预算下任一维度都不再耗尽（调高或 off）；仍耗尽 → 保持终态。
+    复活 = 清终态标记（status/budget_exhausted_kind/last_stop_reason/pending_approval）
+    + 打开新 active 时长段 + goal_id+1（调用方负责）；turns_used/tokens_used/active_seconds 保留。
+    返回是否复活。
+    """
+    if cause not in ("tokens", "time"):
+        return False  # 回合预算耗尽或成因不明 → 不复活
+    probe = Goal.from_dict(rec)
+    if goal_tokens_exhausted(probe) or goal_time_exhausted(probe):
+        return False  # 新预算仍耗尽（调低/未变）→ 保持终态
+    rec["status"] = GOAL_ACTIVE
+    rec.pop("budget_exhausted_kind", None)
+    rec.pop("last_stop_reason", None)
+    rec.pop("pending_approval", None)
+    _open_active_segment(rec)
+    return True
+
+
+def goal_adjust_budgets(
+    path: Path | None = None,
+    thread_id: str = "",
+    token_budget: int | None = None,
+    time_budget: int | None = None,
+    expected_goal_id: int | None = None,
+) -> tuple[Goal, bool]:
+    """#401: 调整目标 token/时间预算（人类命令面 /goal budget|timeout 共用；模型侧无此权限）。
+
+    - token_budget/time_budget：None = 该维不变；0 = 不限（off）；>0 = 新预算。
+      两者皆 None → GoalError（无调整维度）；非数字 warning 回落该维不变。
+    - 无记录 → NoGoalError；complete（终态）→ TerminalGoalError；版本不符 → StaleGoalVersion。
+    - budget_limited：新预算不再耗尽（调高/off）→ 复活 active（_try_revive_budget_limited：
+      已用计数保留、终态标记清除、goal_id+1、打开新 active 段）；仍耗尽 → 保持终态。
+    - active/paused/blocked：写入预算不翻状态；预算低于已用时 continuation_decision
+      自然产出收尾交接轮（既有 budget 路径，收尾轮跑完后由 after_turn 落终态）。
+    返回 (新 Goal, 是否复活)。任何成功调整 goal_id+1（版本语义同 goal_edit）。
+    """
+    if token_budget is None and time_budget is None:
+        raise GoalError("无预算维度可调整（token_budget/time_budget 至少传一个）")
+    goals, rec, target = _require_record(path, thread_id)
+    status = str(rec.get("status", GOAL_ACTIVE))
+    _check_version(rec, expected_goal_id)
+    if status == GOAL_COMPLETE:
+        raise TerminalGoalError("goal 已完成（终态），预算不可调；/goal clear 清除后可新建")
+    # #401: 成因在新预算写入**前**捕获（旧记录无标记按旧已用值推断——写入后推断会被新预算污染）
+    cause = rec.get("budget_exhausted_kind")
+    if status == GOAL_BUDGET_LIMITED and cause not in ("tokens", "time"):
+        cause = _detect_exhausted_kind(rec)
+    tb = _clamp_budget_value(token_budget, _MAX_TOKEN_BUDGET, "token_budget")
+    db = _clamp_budget_value(time_budget, _MAX_TIME_BUDGET, "time_budget")
+    if tb is not None:
+        rec["token_budget"] = tb
+    if db is not None:
+        rec["time_budget"] = db
+    revived = status == GOAL_BUDGET_LIMITED and _try_revive_budget_limited(rec, cause)
+    rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
+    goals[thread_id] = rec
+    _atomic_write(target, goals)
+    return Goal.from_dict(rec, thread_id), revived
 
 
 def goal_note_turn(path: Path | None = None, thread_id: str = "") -> Goal:
@@ -767,6 +976,78 @@ def goal_max_turns_label(max_turns: int) -> str:
     return "∞" if int(max_turns) == 0 else str(max_turns)
 
 
+# ---------------------------------------------------------------- #401 活动时长记账
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_iso(value) -> datetime | None:
+    """ISO 时间戳容错解析（损坏/缺失 → None，不炸）；naive 时间按 UTC 处理。"""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _close_active_segment(rec: dict, now: datetime | None = None) -> None:
+    """把当前打开的 active 段结算进 active_seconds 并清除 active_since（幂等；时钟回拨钳 0）。"""
+    since = _parse_iso(rec.get("active_since"))
+    rec.pop("active_since", None)
+    if since is None:
+        return
+    elapsed = max(0, int(((now or _utcnow()) - since).total_seconds()))
+    rec["active_seconds"] = _as_int(rec.get("active_seconds", 0), 0) + elapsed
+
+
+def _open_active_segment(rec: dict, now: datetime | None = None) -> None:
+    """打开新的 active 段（active_since = now；新建/resume/复活调用）。"""
+    rec["active_since"] = (now or _utcnow()).isoformat()
+
+
+def goal_active_seconds(goal: Goal | None, now: datetime | None = None) -> int:
+    """#401: 累计活动秒数 = 已结算 active_seconds + 当前打开段（若有）的流逝秒数。"""
+    if goal is None:
+        return 0
+    total = goal.active_seconds
+    since = _parse_iso(goal.active_since)
+    if since is not None:
+        total += max(0, int(((now or _utcnow()) - since).total_seconds()))
+    return total
+
+
+def goal_time_exhausted(goal: Goal | None, now: datetime | None = None) -> bool:
+    """#401: 时间预算是否耗尽（time_budget=0/None 不限档恒 False；goal=None 亦 False）。"""
+    if goal is None:
+        return False
+    b = goal.time_budget
+    if b is None or b <= 0:
+        return False
+    return goal_active_seconds(goal, now) >= b
+
+
+def goal_budget_label(goal: Goal | None) -> str:
+    """#401: 状态标签（CLI/TUI/GUI 共用）：budget_limited 区分 token/时间/回合耗尽
+    （优先落盘成因标记 budget_exhausted_kind，旧记录无标记按已用值推断）；
+    其余状态与 GOAL_STATUS_CN 一致。"""
+    if goal is None:
+        return ""
+    if goal.status != GOAL_BUDGET_LIMITED:
+        return GOAL_STATUS_CN.get(goal.status, goal.status)
+    kind = goal.budget_exhausted_kind
+    if kind in _BUDGET_EXHAUSTED_LABELS:
+        return _BUDGET_EXHAUSTED_LABELS[kind]
+    if goal_tokens_exhausted(goal):
+        return _BUDGET_EXHAUSTED_LABELS["tokens"]
+    if goal_time_exhausted(goal):
+        return _BUDGET_EXHAUSTED_LABELS["time"]
+    return GOAL_STATUS_CN[GOAL_BUDGET_LIMITED]
+
+
 def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> ContinuationDecision:  # noqa: C901
     """续跑判定唯一事实源（#302 D2 收口）：给出 kind + prompt + new_turns_used。"""
     ctx = ctx or {}
@@ -800,6 +1081,9 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
     if goal.max_turns > 0 and goal.turns_used + 1 >= goal.max_turns:
         return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
     if goal_tokens_exhausted(goal):
+        return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
+    if goal_time_exhausted(goal):
+        # #401: 时间预算耗尽 → 同一收尾交接轮路径（终态标记由 after_turn 落，成因=time）
         return ContinuationDecision("budget", prompt=budget_prompt(goal, next_used), new_turns_used=next_used)
     prompt = continuation_prompt(goal, next_used)
     if tools <= 0 and ctx.get("empty_turn_count", 0) >= 1:
@@ -1132,10 +1416,12 @@ def after_turn(  # noqa: C901
                 pass
     # #24 防死循环：token 耗尽是稳定态——收尾轮标记终态后 decision 仍为 budget，
     # 若 prompt 重排则无限循环；终态已落盘即置 None（turns 流 budget_marked 时
-    # decision 恒 none，零影响）
+    # decision 恒 none，零影响）。#401: 时间预算耗尽同构（成因=time 同样稳定）
     # turns 流不压制：turns 本质有限，标记终态后下一轮 decision 必为 none，
-    # 不构成循环（仅 token 预算门驱动的 budget 决定需压制）
-    if budget_marked and decision.kind == "budget" and goal_tokens_exhausted(goal):
+    # 不构成循环（仅 token/时间预算门驱动的 budget 决定需压制）
+    if budget_marked and decision.kind == "budget" and (
+        goal_tokens_exhausted(goal) or goal_time_exhausted(goal)
+    ):
         prompt = None
     # #66: harness 拦截信号（DoomLoop on_block 精确命中连击达 DOOM_PAUSE_TOLERANCE）pending →
     # 目标自动暂停（内存 flag，本轮消费即清；goal_resume 重启清旗）。goal_pause 已写
