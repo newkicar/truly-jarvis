@@ -10,6 +10,8 @@ writes 成对修剪；三触发点（进程启动 / 空闲 30min / P0 高水位�
 - 排序取 rowid（隐式插入序单调），与 checkpoint_id 字符串序无关；
 - `archived/` 子目录不被顶层 *.db 枚举（scan_checkpoint_dir 语义），不参与 GC；
 - `spawn_gc` 幂等：同目录重复调用复用同一 daemon 线程（keep 经 keep_box 热更新）；
+- #397：daemon 线程生命周期纪律——spawn 后必须 `stop_gc()` 收口（测试侧由
+  tests/conftest.py autouse fixture 每测试统一清理），`gc_thread_names()` 供线程泄漏断言；
 - #144-D 高水位处一行 `on_high_watermark(checkpoint_dir, keep)` 接缝。
 """
 from __future__ import annotations
@@ -26,6 +28,7 @@ from src.checkpoint_router import scan_checkpoint_file
 logger = logging.getLogger(__name__)
 
 _DEFAULT_KEEP = 50
+GC_THREAD_PREFIX = "jarvis-checkpoint-gc-"  # #397: daemon 线程名前缀（泄漏断言/诊断单一出处）
 _CHUNK = 500
 _IDLE_SECONDS = 1800  # 空闲触发点：默认 30 分钟
 _POLL_SECONDS = 60    # 空闲判定轮询周期
@@ -245,7 +248,7 @@ def spawn_gc(
         thread = threading.Thread(
             target=_gc_loop,
             args=(d, keep_box, stop_event, handle, idle_seconds, poll_seconds),
-            name=f"jarvis-checkpoint-gc-{abs(hash(key)) % 10_000}",
+            name=f"{GC_THREAD_PREFIX}{abs(hash(key)) % 10_000}",
             daemon=True,
         )
         handle._thread = thread
@@ -264,3 +267,12 @@ def stop_gc(checkpoint_dir: str | Path | None = None) -> None:
             handle = _REGISTRY.pop(k, None)
         if handle is not None:
             handle.stop()
+
+
+def gc_thread_names() -> list[str]:
+    """当前存活的 GC daemon 线程名（#397 线程泄漏断言/诊断用；只读无副作用）。
+
+    测试纪律：每测试 teardown 必须 `stop_gc()` 收口（tests/conftest.py autouse
+    fixture 统一清理），本函数供泄漏断言判定无残留 `GC_THREAD_PREFIX` 线程。
+    """
+    return sorted(t.name for t in threading.enumerate() if t.name.startswith(GC_THREAD_PREFIX))
