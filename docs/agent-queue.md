@@ -7,7 +7,7 @@
 | Worktree | 泳道 | Issue | 依赖（前置，已合入） | 状态 |
 |---|---|---|---|---|
 | `wt-397-gc-leak`（分支 `fix/issue-397`） | A：测试卫生 | #397 checkpoint GC daemon 线程跨测试泄漏 → 本机全量原生崩溃（#143/#253 族复发） | 无（#143/#253 已关闭合入） | 🟢 **已交付**——[PR #409](https://github.com/newkicar/truly-jarvis/pull/409) squash 合并 `1425aca`（2027-01-01T10:42Z），Issue #397 经 `Fixes` 自动关闭，worktree/分支已清理，合并后 main 复验全绿 |
-| `wt-398-gitignore`（分支 `fix/issue-398`） | B：gitignore 覆盖判定 | #398 ensure_gitignore 不识别更宽规则包含 → 冗余追加弄脏树 + 反选冲突 | 无（#216 已关闭合入） | 🔵 进行中——PR #408 已建（head `206134c`，CI 三绿），独立验证中 |
+| `wt-398-gitignore`（分支 `fix/issue-398`） | B：gitignore 覆盖判定 | #398 ensure_gitignore 不识别更宽规则包含 → 冗余追加弄脏树 + 反选冲突 | 无（#216 已关闭合入） | 🟢 **已交付**——[PR #408](https://github.com/newkicar/truly-jarvis/pull/408) squash 合并 `99b273d`（2027-01-01T11:15Z），Issue #398 经 `Fixes` 自动关闭，worktree/分支已清理，合并后 main 复验全绿 |
 
 ## 并行度与冲突分析
 
@@ -46,6 +46,9 @@
 | Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
 |---|---|---|---|---|---|
 | #397 | [#409](https://github.com/newkicar/truly-jarvis/pull/409)（head `af179b3`） | **`1425aca`**（squash，2027-01-01T10:42:51Z） | **PASS @ `af179b3389…`**（独立验证 Agent 全亲自实跑：AC 5 条全过 + 自建探针独立复现泄漏形态/红绿取证 + 范围审计装配面零触碰 + 声称抽查属实；报告 issuecomment-8278457645） | 定向 20 passed（leak 4 + gc 11 + 253 lifecycle 5）；`check.py --fast` PASSED；CI 三绿（lint 13s / windows 2m48s / ubuntu 全量 16m49s）；**合并后 main 复验全绿**（`1425aca` 上 check PASSED + 20 passed） | `_REGISTRY` 上限/单线程复用（issue 可选项）未做——生产每进程仅 spawn 一次，测试侧已根治，加上限改 spawn 语义风险>收益；`handle.stop()` 不摘注册表（测试目录 uuid 唯一/生产 stop 仅退出路径，均不触发）；GUI `build_runtime_for_config` 不显式 stop GC（装配面既有设计，超范围未动）；RULES.md 验收命令引用的探针在 `.scratch/` 不入库（复现需自建，验证 Agent 已提供等价探针）；本机 github.com:443 间歇阻断（api 正常，推送靠重试/Git Data API） |
+| #398 | [#408](https://github.com/newkicar/truly-jarvis/pull/408)（head `206134c`，两 commit：覆盖判定重构 + CI 防御性解析修复） | **`99b273d`**（squash，2027-01-01T11:15:49Z） | **PASS+NOTES @ `206134c25e…`**（独立验证 Agent：12/12 自建探针 + 隔离副本法红态复现 7 failed 与开发存证逐字一致 + 本仓库实况零追加 + 幂等/用户规则/通配语义全覆盖；NOTES 4 条均环境性/预存；报告 issuecomment-8279297543） | 定向 30 passed（gitignore 两文件）+ 邻接回归 39 passed；`check.py --fast` PASSED；CI 三绿（lint 11s / windows 2m47s / ubuntu 16m37s；TUI flake 同代码 rerun 2 红转绿收案）；**合并后 main 复验全绿**（`99b273d` 上 check PASSED + 50 passed 两 issue 套件合跑）；主仓库 `.gitignore` 工件已还原 + 实况 `ensure_gitignore` 零追加实证（`added: []` + porcelain 空） | Windows CRLF 文本模式写入为 #216 预存行为（本 PR 零触碰，零追加场景零写入）；`_shadows_negation` 极端 negation 组合字符串级局限（PR 遗留段已声明）；本机 github.com:443 长时间阻断窗口（fetch/push 多次重试，Git Data API 兜底） |
+
+> **第五批收尾（2027-01-01）**：#397/#398 全链交付完毕（开发→独立验证→CI→人工确认合并→main 复验→清理），**开放 Issue 清零**；worktree/分支全清；main 终态 `99b273d` 复验全绿。本批错误台账无新增条目（#398 首轮 CI 红为 PR 内自修的正常开发迭代，已记录于 PR 正文，未达「交付后纠错」登记门槛）。
 
 ---
 
