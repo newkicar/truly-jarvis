@@ -24,9 +24,35 @@ class ToolRecord:
 
 @dataclass
 class Record:
-    kind: str  # user / ai / tool
+    kind: str  # user / thinking / ai / tool
     text: str = ""
     tool: ToolRecord | None = None
+
+
+def _msg_reasoning(m: Any) -> str:
+    """#395: 从检查点消息提取思考文本（回放折叠展示）。
+
+    优先级与 streaming.extract_reasoning 一致：additional_kwargs["reasoning_content"]
+    （网关常用字段，#343 捕获）优先，其次官方 reasoning dict 的 summary。全空返回 ""。
+    """
+    ak = getattr(m, "additional_kwargs", None)
+    if not isinstance(ak, dict):
+        return ""
+    rc = ak.get("reasoning_content")
+    if isinstance(rc, str) and rc.strip():
+        return rc.strip()
+    reasoning = ak.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return ""
+    parts: list[str] = []
+    for part in reasoning.get("summary") or []:
+        if isinstance(part, dict):
+            pt = part.get("text")
+            if isinstance(pt, str) and pt.strip():
+                parts.append(pt.strip())
+        elif isinstance(part, str) and part.strip():
+            parts.append(part.strip())
+    return "\n".join(parts)
 
 
 def _msg_text(m: Any) -> str:
@@ -91,6 +117,10 @@ def _records_from_messages(messages: list) -> list[Record]:  # noqa: C901
             if t:
                 records.append(Record("user", t))
         elif mtype == "ai":
+            # #395: 思考块在正文之前（默认折叠展示）；无思考则不产记录（不出空块）
+            reasoning = _msg_reasoning(m)
+            if reasoning:
+                records.append(Record("thinking", reasoning))
             t = _msg_text(m)
             if t:
                 records.append(Record("ai", t))

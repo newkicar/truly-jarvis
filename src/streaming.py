@@ -937,7 +937,14 @@ def _consume_text_loops(state: _ConsumeState, item: Any) -> tuple[bool, list[str
     """
     thinking_cb = state.callbacks.get("on_thinking")
     if thinking_cb is not None:
-        for rdelta in iter_text_deltas(getattr(item, "reasoning", ()) or ()):
+        # #395: None 安全直迭代，**绝不**对投影做 bool 短路（旧写法 `... or ()`）。
+        # SyncTextProjection.__bool__ = len(_deltas) > 0；流式消费时投影是惰性拉取态
+        # （_deltas 尚空、_request_more 待触发），bool 为 False → `or ()` 短路成空元组
+        # → 永不迭代、永不拉取 → on_thinking 零触发。与下方 text 行同款直迭代修复。
+        reasoning_proj = getattr(item, "reasoning", None)
+        for rdelta in iter_text_deltas(
+            reasoning_proj if reasoning_proj is not None else ()
+        ):
             if _consume_check_cancel_drain(state):
                 return True, []
             if state.draining:

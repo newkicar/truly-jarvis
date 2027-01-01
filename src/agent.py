@@ -26,7 +26,7 @@ from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 from pydantic import SecretStr
 
-from src import model_switch
+from src import model_switch, reasoning_translator
 from src.config import Config, load_config
 from src.config_agents import build_config_subagents
 from src.deprecated_paths import DeprecatedPathMiddleware
@@ -70,6 +70,11 @@ from src.tools import make_deep_search_tool, make_quick_search_tool, make_search
 from src.vault_guard import VaultWriteGuardMiddleware
 from src.wiki import make_wiki_tools
 from src.workflow_agents import build_workflow_specs
+
+# #395: 包装 openai 块转换器，让网关非标准 reasoning_content 进入 content_blocks
+# 派生链 → stream_events 投影 .reasoning 不再恒空（GUI 思考通道 on_thinking 增量）。
+# 幂等；import 本模块即触发 langchain 内置 translator 注册，故 openai 转换器必在。
+reasoning_translator.install_reasoning_translator()
 
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 

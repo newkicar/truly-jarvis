@@ -235,20 +235,27 @@ class ToolLineWidget(QFrame):
 
 
 class ThinkingBox(QFrame):
-    """思考块（工单 06）：小字淡色、回答上方、默认展开可折叠。"""
+    """思考块（工单 06 / #395）：小字淡色、回答上方、**默认折叠**可展开再折叠。
+
+    #395（维护者定版）：默认折叠。折叠态增量只进缓冲不渲染（省性能），展开时
+    一次性渲染全文、后续流式增量继续追加。按钮文案带状态：流式中「思考中… ∨/∧」、
+    完成后「思考 ∨/∧」（``mark_done`` 由块边界触发：工具调用 / 消息结束 / 新用户消息）。
+    """
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("thinking-box")
         self._buf = ""
+        self._expanded = False  # #395: 默认折叠
+        self._done = False  # #395: 进行中 → 已完成
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 4)
         header = QHBoxLayout()
-        self.btn_toggle = QPushButton("思考 ∧")
-        self.btn_toggle.setFixedWidth(64)
+        self.btn_toggle = QPushButton()
+        self.btn_toggle.setFixedWidth(96)  # #395: 容纳「思考中… ∨」
         self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle.setObjectName("thinking-toggle")
-        self._expanded = True
+        self._refresh_toggle_text()
         self.btn_toggle.clicked.connect(self.toggle)
         header.addStretch(1)
         header.addWidget(self.btn_toggle)
@@ -257,16 +264,40 @@ class ThinkingBox(QFrame):
         self._body.setObjectName("thinking-body")
         self._body.setWordWrap(True)
         self._body.setTextInteractionFlags(Qt.TextInteractionFlags.TextSelectableByMouse)
+        self._body.setVisible(False)  # #395: 默认折叠（body 不可见）
         lay.addWidget(self._body)
+
+    def _refresh_toggle_text(self) -> None:
+        """#395: 按钮文案 = 状态（进行中/完成）+ 方向箭头（展开/折叠）。"""
+        arrow = "∧" if self._expanded else "∨"
+        label = "思考" if self._done else "思考中…"
+        self.btn_toggle.setText(f"{label} {arrow}")
 
     def add_delta(self, t: str) -> None:
         self._buf += t
-        self._body.render()
+        if self._expanded:
+            self._body.render()  # #395: 折叠态只进缓冲不渲染；展开态增量继续追加
+
+    def mark_done(self) -> None:
+        """#395: 思考结束（块边界）→ 按钮切已完成态（幂等）。"""
+        if not self._done:
+            self._done = True
+            self._refresh_toggle_text()
+
+    def set_text(self, text: str) -> None:
+        """#395: 历史回放入口——直接写入全文（已完成态、默认折叠）。"""
+        self._buf = text or ""
+        self._done = True
+        self._refresh_toggle_text()
+        if self._expanded:
+            self._body.render()
 
     def toggle(self) -> None:
         self._expanded = not self._expanded
         self._body.setVisible(self._expanded)
-        self.btn_toggle.setText("思考 ∧" if self._expanded else "思考 ∨")
+        if self._expanded:
+            self._body.render()  # #395: 展开一次性渲染全文
+        self._refresh_toggle_text()
 
 
 
@@ -470,7 +501,17 @@ class ChatPane(QScrollArea):
 
     def _close_thinking(self) -> None:
         # 块保留在 pane（可折叠），后续思考再起新块
+        if self._thinking_box is not None:
+            self._thinking_box.mark_done()  # #395: 按钮切已完成态
         self._thinking_box = None
+
+    def append_thinking(self, text: str) -> None:
+        """#395: 历史回放思考块（默认折叠、已完成态；不占流式活块引用）。"""
+        if not (text or "").strip():
+            return  # AC：无思考不出现空块
+        box = ThinkingBox()
+        box.set_text(text)
+        self._insert(box)
 
     # ---- 流式 AI 消息（合批 / 即时双策略）
     def ai_delta(self, delta: str) -> None:
@@ -528,6 +569,8 @@ class ChatPane(QScrollArea):
         for r in records:
             if r.kind == "user":
                 self.append_user(r.text)
+            elif r.kind == "thinking":  # #395: 回放思考块（默认折叠）
+                self.append_thinking(r.text)
             elif r.kind == "ai":
                 self.append_fallback(r.text)
             elif r.kind == "tool" and r.tool is not None:

@@ -131,6 +131,7 @@ def test_thinking_box_body_rewraps(qapp, qtbot):
     box = pane.ThinkingBox()
     qtbot.addWidget(box)
     box.add_delta("Y" * 400)
+    box.toggle()  # #395: 默认折叠，展开才渲染全文
     assert "Y" in box._body.text()
     box.show()
     box.resize(120, 200)
