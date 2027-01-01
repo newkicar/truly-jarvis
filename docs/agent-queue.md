@@ -1,3 +1,53 @@
+# Agent 队列状态表（第五批：#397 + #398，2027-01-01 开工）
+
+> 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
+
+## 队列总览
+
+| Worktree | 泳道 | Issue | 依赖（前置，已合入） | 状态 |
+|---|---|---|---|---|
+| `wt-397-gc-leak`（分支 `fix/issue-397`） | A：测试卫生 | #397 checkpoint GC daemon 线程跨测试泄漏 → 本机全量原生崩溃（#143/#253 族复发） | 无（#143/#253 已关闭合入） | 🔵 进行中 |
+| `wt-398-gitignore`（分支 `fix/issue-398`） | B：gitignore 覆盖判定 | #398 ensure_gitignore 不识别更宽规则包含 → 冗余追加弄脏树 + 反选冲突 | 无（#216 已关闭合入） | 🔵 进行中 |
+
+## 并行度与冲突分析
+
+- 开放 Issue 仅 #397/#398 两个，互不依赖、文件面零交集 → **并行度 2**（2 worktree / 2 泳道 / 2 PR）。
+- #397 文件面：`src/checkpoint_gc.py`、`tests/test_checkpoint_gc.py`、`tests/test_issue_253_lifecycle.py`、可能触及 checkpoint fixture 所在测试文件。
+- #398 文件面：`src/project_paths.py`、`tests/test_project_paths_gitignore.py`、`tests/test_project_init_gitignore.py`。
+- 两者均不触装配面（agent.py/streaming.py/commands.py/gui/runtime.py），无需 `check_surface.py`；若开发中发现触及装配面则必跑。
+- 主仓库现存未提交 `M .gitignore` = #398 特性运行时自动追加的工件（issue 正文已核实）→ **#398 合并后**在主仓库还原该工件并复验 `ensure_gitignore` 零追加（不在开工前动，保留为问题证据）。
+
+## 验收标准（AC 摘要，完整版以 Issue 正文为准；开工前已具备，满足「无 AC 不开工」）
+
+### #397（泳道 A）
+1. **根因修复**：checkpoint 相关测试 fixture teardown 统一清理（`stop_gc()`/清 `_REGISTRY`），每测试后无残留 `jarvis-checkpoint-gc-*` 线程。
+2. **自动检查（复发升级要求，必做）**：新增线程泄漏断言测试——错误示例（故意漏 `stop_gc`）红、正确示例（teardown 清理）绿、不误伤；登记 `docs/RULES.md`（同类错误第二次出现的纪律）。
+3. `python -m pytest tests/test_checkpoint_gc.py -q` 全绿；`tests/test_issue_253_lifecycle.py` 单文件跑全绿。
+4. `python scripts/check.py --fast` 全绿；全量套件不新增失败（预存已知失败族除外）。
+5. 证据要求：线程泄漏断言的红→绿输出、checkpoint 相关套件输出、check.py 输出、PR 内附。
+
+### #398（泳道 B）
+1. **覆盖判定识别包含**：已含 `.jarvis/` 的 `.gitignore` 上运行 `ensure_gitignore` 零追加（对本仓库实证 `git status` 干净）；优先用 `git check-ignore` 或前缀包含逻辑，避免手写 gitignore 语义。
+2. **不产生 shadow 反选的裸 `memory/`**（或覆盖判定使其不追加）。
+3. **回归测试（必做）**：错误示例拦住（含 `.jarvis/` 仍追加 = 红）+ 正确示例不误伤（缺规则时正常补齐、用户规则不动）。
+4. `python -m pytest tests/test_project_paths_gitignore.py tests/test_project_init_gitignore.py -q` 全绿；`python scripts/check.py --fast` 全绿。
+5. 证据要求：对本仓库实跑零追加的 `git status` 输出、回归测试红→绿输出、check.py 输出、PR 内附。
+
+## 执行顺序与 PR 策略
+
+1. 两泳道并行开工（不同 worktree、文件面零交集）；各自独立开发 → `check.py --fast` 绿 → push + 提 PR（`Fixes #397` / `Fixes #398`，正文含 AC 逐条勾选 + 证据 + 检查结果 + 遗留）。
+2. 每 PR 由**独立验证 Agent**（与开发不同实例）实跑逐条核 AC，结论绑定 head SHA（PASS / PASS+NOTES / FAIL）；FAIL 退回开发修复后重验。
+3. CI 三绿（ubuntu test / windows test-windows / lint）后进合并队列；**合并动作需人确认**（仓库约定，`docs/agent-workflow.md` §8）。
+4. 合并后验证 main（check.py + 定向套件）→ 清理 worktree/分支 → 回填本表与交付报告 → 输出交付报告。
+5. 纠错记 `docs/agent-mistakes.md`；同类错误第二次出现须附自动检查并登记 `docs/RULES.md`（#397 本身即复发升级案例，其自动检查为必交付项）。
+
+## 交付记录（合并后回填）
+
+| Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
+|---|---|---|---|---|---|
+
+---
+
 # Agent 队列状态表（第四批：#395，2027-01-01 开工）
 
 > 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
