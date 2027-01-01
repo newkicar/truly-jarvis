@@ -12,6 +12,13 @@ pause/resume 是人类命令面（/goal），不给模型。
   permission_state 为 None 或缺 thread_id → 友好文本，不抛。
 - 存储走 src.goals（goals.json，单进程）；异常族一律转为 str 文本返回（模型可见），
   不 raise（工具层边界）。
+
+完成审计（#402，缺省开）：complete_goal 两段式——第一段 goal_request_audit 记
+证据 + 申请时间（goal 保持 active）→ 第二段 harness 派 verify 子代理逐条核对
+（src.goal_audit runner 注入）：PASS/PASS+NOTES → 落 complete（证据 + 结论一并
+记录）；FAIL → 保持 active，未达条目作为工具结果喂回主代理续跑（不许绕过）；
+异常 → 保持 active 指路 /goal confirm 人工确认。goals.complete_audit=false 恢复
+旧行为（证据非空即 complete）。审计不新增模型侧工具、complete_goal 签名不变。
 """
 from __future__ import annotations
 
@@ -24,18 +31,118 @@ def build_goal_tools(  # noqa: C901
     permission_state: dict | None,
     goals_path=None,
     default_max_turns: int | None = None,
+    audit_enabled: bool = True,
+    audit_runner=None,
 ) -> list:
     """构造 4 个 goal 工具（闭包捕获 goals_path / default_max_turns / permission_state 引用）。
 
     - goals_path：显式存储路径（测试注入用）；None → goals.goals_path() 默认（~/.jarvis/goals.json）
     - default_max_turns：create_goal 未显式传 max_turns 时的预算（来自 Config.goals_max_turns）
     - permission_state：与 permissions/vault 共享的同一 state 引用；tid 经 current_turn_tid（ContextVar 优先，共享键 vestigial 回落）
+    - audit_enabled / audit_runner（#402）：开启时 complete_goal 走两段式审计——
+      audit_runner 由 harness 注入（src.goal_audit.build_verify_audit_runner，
+      签名 (GoalAuditRequest) -> GoalAuditResult）；开启但未挂载 → fail-closed
+      指路文案（不静默回落旧行为）。False = 旧行为（证据非空即 complete）。
     """
 
     def _thread_id() -> str:
         from src.permissions import current_turn_tid  # 惰性 import 防循环
 
         return current_turn_tid(permission_state or {})
+
+    def _complete_legacy(tid: str, audit_evidence: str) -> str:
+        """#402 开关关 = 旧行为：证据非空即 complete（唯一写路径 goal_complete）。"""
+        try:
+            goal = goals.goal_complete(
+                path=goals_path,
+                thread_id=tid,
+                audit_evidence=audit_evidence,
+            )
+        except goals.GoalError as exc:
+            return str(exc)
+        return (
+            "目标已标记完成（#" + str(goal.goal_id) + "）"
+            + (" | completed_at=" + goal.completed_at if goal.completed_at else "")
+            + " | 证据已记录"
+        )
+
+    def _audit_error_text(tid: str, goal_id: int, message: str) -> str:
+        """ERROR 路径：结论落盘（best-effort）+ 指路文案（不自动放行、不自动判失败）。"""
+        try:
+            goals.goal_record_audit_result(
+                path=goals_path,
+                thread_id=tid,
+                conclusion="ERROR",
+                details=message,
+            )
+        except goals.GoalError:
+            pass  # ERROR 留痕失败不改变指路文案（文案本身已是用户通知面）
+        return (
+            f"完成审计异常（目标保持 active #{goal_id}）：{message}\n"
+            "不自动放行、不自动判失败——请告知用户此异常；"
+            "用户可 /goal confirm 人工确认完成，\n"
+            "或修复问题后以新证据重新调用 complete_goal 再审计"
+        )
+
+    def _run_completion_audit(tid: str, goal, audit_evidence: str, runner) -> str:
+        """第二段：派 verify 审计 → 按结论分流（PASS 落 complete / FAIL 喂回 / 其余 ERROR）。"""
+        from src.goal_audit import (  # 惰性 import 防循环
+            AUDIT_PASS_CONCLUSIONS,
+            GoalAuditRequest,
+        )
+
+        req = GoalAuditRequest(
+            thread_id=tid,
+            goal_id=goal.goal_id,
+            objective=goal.objective,
+            audit_evidence=audit_evidence,
+            requested_at=goal.audit_requested_at or "",
+        )
+        try:
+            result = runner(req)
+        except Exception as exc:  # noqa: BLE001 — 审计异常 = ERROR 路径（工具层不抛纪律）
+            return _audit_error_text(tid, goal.goal_id, f"{type(exc).__name__}: {exc}")
+        conclusion = str(getattr(result, "conclusion", "") or "").strip().upper()
+        details = str(getattr(result, "details", "") or "")
+        if conclusion in AUDIT_PASS_CONCLUSIONS:
+            try:
+                done = goals.goal_complete(
+                    path=goals_path,
+                    thread_id=tid,
+                    audit_evidence=audit_evidence,
+                    audit_conclusion=conclusion,
+                    audit_details=details,
+                )
+            except goals.GoalError as exc:
+                return str(exc)
+            text = (
+                "目标已标记完成（#" + str(done.goal_id) + "）"
+                + (" | completed_at=" + done.completed_at if done.completed_at else "")
+                + " | 审计结论：" + conclusion + " | 证据已记录"
+            )
+            if details.strip():
+                text += "\n审计报告：\n" + details.strip()
+            return text
+        if conclusion == "FAIL":
+            try:
+                goals.goal_record_audit_result(
+                    path=goals_path,
+                    thread_id=tid,
+                    conclusion="FAIL",
+                    details=details,
+                )
+            except goals.GoalError:
+                pass  # 同上：留痕失败不阻断喂回（工具结果本身已是续跑输入）
+            return (
+                f"完成审计未通过（目标保持 active #{goal.goal_id}）：verify 判定目标未达成。\n"
+                + (details.strip() or "（verify 未给出明细）")
+                + "\n请按以上未达条目继续执行；完成后再以新证据调用 complete_goal（审计不可绕过）"
+            )
+        return _audit_error_text(
+            tid,
+            goal.goal_id,
+            details.strip() or f"审计结果无法解析（conclusion={conclusion or '空'}）",
+        )
 
     @tool
     def create_goal(objective: str, max_turns: int | None = None) -> str:
@@ -72,25 +179,34 @@ def build_goal_tools(  # noqa: C901
         使用条件：
         - audit_evidence 必填（strip 后非空）：命令输出 / 测试结果 / 文件变更清单；
           空证据会被拒绝（"complete 必须附审计证据"）；
+        - 完成审计（缺省开）：申请后 harness 派 verify 子代理按 objective 逐条核对
+          （实跑命令/读文件复现证据），PASS/PASS+NOTES 才落 complete；
+          FAIL → 目标保持 active 并返回未达条目与原因（据此继续干，完成后
+          以新证据再调用；审计不可绕过）；审计异常 → 保持 active，请告知用户，
+          用户可 /goal confirm 人工确认；
         - 无目标 / 目标已终态 → 返回说明文本（不抛）；
         - 成功后目标翻 complete（终态），不再自动续跑。
         """
         tid = _thread_id()
         if not tid:
             return "无法标记完成：当前会话缺少 thread_id（permission_state 未提供）"
+        if not audit_enabled:
+            return _complete_legacy(tid, audit_evidence)
+        # 第一段：申请落盘（证据空/无目标/终态守卫与旧行为同文案；幂等重放安全）
         try:
-            goal = goals.goal_complete(
+            requested = goals.goal_request_audit(
                 path=goals_path,
                 thread_id=tid,
                 audit_evidence=audit_evidence,
             )
         except goals.GoalError as exc:
             return str(exc)
-        return (
-            "目标已标记完成（#" + str(goal.goal_id) + "）"
-            + (" | completed_at=" + goal.completed_at if goal.completed_at else "")
-            + " | 证据已记录"
-        )
+        if audit_runner is None:
+            return (
+                "无法标记完成：完成审计链未装配（verify 审计不可用），目标保持 active"
+                "——请告知用户，可 /goal confirm 人工确认，或联系管理员检查装配"
+            )
+        return _run_completion_audit(tid, requested, audit_evidence, audit_runner)
 
     @tool
     def get_goal() -> str:
@@ -127,6 +243,11 @@ def build_goal_tools(  # noqa: C901
                 lines.append("时间剩余：" + goals.format_duration(max(goal.time_budget - used_s, 0)))
         if goal.audit_evidence:
             lines.append("审计证据：" + goal.audit_evidence)
+        # #402: 完成审计状态（待审计 / 最近结论）——模型可自查审计进度
+        if goal.audit_requested_at and not goal.audit_conclusion and goal.status not in ("complete", "budget_limited"):
+            lines.append("完成审计：待审计（complete 已申请，verify 逐条核对中）")
+        if goal.audit_conclusion:
+            lines.append("审计结论：" + goal.audit_conclusion)
         if goal.completed_at:
             lines.append("completed_at：" + goal.completed_at)
         return "\n".join(lines)

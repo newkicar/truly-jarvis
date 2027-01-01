@@ -1798,3 +1798,129 @@ def test_after_turn_time_exhausted_close_loop(goal_dir, _home):
     assert st.status == g.GOAL_BUDGET_LIMITED
     assert st.budget_exhausted_kind == "time"
 
+
+# ---------------------------------------------------------------- #402 完成审计（两段式 complete 存储层）
+
+
+def test_request_audit_records_and_keeps_status(goal_dir):
+    """申请 → 记证据+申请时间，status 保持 active，结论字段空。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    goal = g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence=" pytest 全绿 ")
+    assert goal.status == g.GOAL_ACTIVE
+    assert goal.audit_evidence == "pytest 全绿"  # strip 落盘
+    assert goal.audit_requested_at
+    assert goal.audit_conclusion is None and goal.audit_details is None
+    assert goal.goal_id == 1  # goal_id 不变（非状态迁移）
+
+
+def test_request_audit_allows_paused(goal_dir):
+    """paused 目标亦可申请（与 goal_complete 接受集对齐：非终态即可）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    goal = g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e")
+    assert goal.status == g.GOAL_PAUSED and goal.audit_requested_at
+
+
+def test_request_audit_idempotent_replay(goal_dir):
+    """幂等重放：同证据且无结论 → 不重写时间戳；有结论/证据变化 → 新周期。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    first = g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e1")
+    second = g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e1")
+    assert second.audit_requested_at == first.audit_requested_at
+    g.goal_record_audit_result(path=goal_dir, thread_id="t1", conclusion="FAIL", details="x")
+    third = g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e1")
+    assert third.audit_requested_at != first.audit_requested_at  # 有结论 → 新周期刷新
+    assert third.audit_conclusion is None  # 旧结论清空
+
+
+def test_request_audit_guards(goal_dir):
+    """守卫与 goal_complete 同门：无记录 / 终态 / 空证据。"""
+    with pytest.raises(g.NoGoalError):
+        g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e")
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    with pytest.raises(g.EvidenceRequiredError):
+        g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="   ")
+    g.goal_complete(path=goal_dir, thread_id="t1", audit_evidence="e")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e")
+
+
+def test_record_audit_result_fail_and_error(goal_dir):
+    """FAIL/ERROR 结论落盘：status 不变、goal_id 不变、checked_at 记录。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e")
+    st = g.goal_record_audit_result(path=goal_dir, thread_id="t1", conclusion="FAIL", details="未达条目 x")
+    assert st.status == g.GOAL_ACTIVE and st.goal_id == 1
+    assert st.audit_conclusion == "FAIL" and st.audit_details == "未达条目 x"
+    assert st.audit_checked_at
+    st = g.goal_record_audit_result(path=goal_dir, thread_id="t1", conclusion="ERROR", details="")
+    assert st.audit_conclusion == "ERROR" and st.audit_details is None  # 空 details 不写键
+
+
+def test_record_audit_result_guards(goal_dir):
+    """守卫：无记录 / 空结论 / 终态。"""
+    with pytest.raises(g.NoGoalError):
+        g.goal_record_audit_result(path=goal_dir, thread_id="t1", conclusion="FAIL")
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    with pytest.raises(g.GoalError):
+        g.goal_record_audit_result(path=goal_dir, thread_id="t1", conclusion="  ")
+    g.goal_complete(path=goal_dir, thread_id="t1", audit_evidence="e")
+    with pytest.raises(g.TerminalGoalError):
+        g.goal_record_audit_result(path=goal_dir, thread_id="t1", conclusion="FAIL")
+
+
+def test_complete_with_audit_conclusion_keeps_cycle(goal_dir):
+    """PASS 落 complete：证据+结论+申请时间完整周期记录。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    req = g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e")
+    done = g.goal_complete(
+        path=goal_dir, thread_id="t1", audit_evidence="e",
+        audit_conclusion="PASS", audit_details="逐条核对通过",
+    )
+    assert done.status == g.GOAL_COMPLETE
+    assert done.audit_conclusion == "PASS" and done.audit_details == "逐条核对通过"
+    assert done.audit_requested_at == req.audit_requested_at  # 申请时间保留
+    assert done.completed_at
+
+
+def test_complete_without_audit_conclusion_backward_compat(goal_dir):
+    """旧行为（开关关）：不传结论 → 盘上无审计键（回归基线）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    done = g.goal_complete(path=goal_dir, thread_id="t1", audit_evidence="e")
+    assert done.audit_conclusion is None and done.audit_requested_at is None
+    raw = g.load_goals(goal_dir)["t1"]
+    assert "audit_conclusion" not in raw and "audit_requested_at" not in raw
+
+
+def test_audit_fields_roundtrip_and_legacy_record(goal_dir):
+    """审计字段 to_dict/from_dict 往返；旧记录（无键）加载 → 全 None 不炸。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_request_audit(path=goal_dir, thread_id="t1", audit_evidence="e")
+    g.goal_record_audit_result(path=goal_dir, thread_id="t1", conclusion="FAIL", details="x")
+    loaded = g.goal_status(goal_dir, "t1")
+    assert loaded.audit_conclusion == "FAIL" and loaded.audit_details == "x"
+    assert loaded.audit_requested_at and loaded.audit_checked_at
+    raw = g.load_goals(goal_dir)
+    raw["t2"] = {"thread_id": "t2", "goal_id": 1, "objective": "old", "status": "active", "turns_used": 0, "max_turns": 5}
+    legacy = g.Goal.from_dict(raw["t2"], "t2")
+    assert legacy.audit_requested_at is None and legacy.audit_conclusion is None
+    assert legacy.audit_details is None and legacy.audit_checked_at is None
+
+
+@pytest.mark.parametrize("goals_section, expected", [
+    ({}, True),
+    ({"complete_audit": True}, True),
+    ({"complete_audit": False}, False),
+    ({"complete_audit": "false"}, True),  # 非布尔 → 回落默认 + warning（严格布尔判定）
+    ({"complete_audit": "x"}, True),
+])
+def test_config_goals_complete_audit(goals_section, expected, monkeypatch):
+    """#402: jarvis.json goals.complete_audit 解析（缺省 True；非布尔回落 True）。"""
+    with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
+        monkeypatch.setenv("JARVIS_HOME", str(home))
+        json_file = Path(proj) / "jarvis.json"
+        data = {"goals": goals_section} if goals_section else {}
+        json_file.write_text(json.dumps(data), encoding="utf-8")
+        cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
+        assert cfg.goals_complete_audit == expected
+

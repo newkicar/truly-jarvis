@@ -102,7 +102,7 @@ _HELP_COMMANDS = """\
   /mode [assistant|coding]  运行中切模式（无参显示当前；编码模式=短提示词+工具裁剪+explore/general 子代理；重建生效、重启回配置）
   /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件工具受信区写/改/删随 /proxy 交 AI 判定（区外/递归删除/超大内容地板回落审批）（仅当前会话、重启即关）
   /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
-  /goal <objective>|status|pause|resume|clear|edit|budget <额度|off>|timeout <时长|off>  持久目标：创建（可带 --budget/--timeout flag）/查询/暂停/恢复/清除/变更/预算调整（预算内自动续跑、跨重启持久、终态自动关旧建新）
+  /goal <objective>|status|pause|resume|clear|edit|budget <额度|off>|timeout <时长|off>|confirm  持久目标：创建（可带 --budget/--timeout flag）/查询/暂停/恢复/清除/变更/预算调整/人工确认完成（预算内自动续跑、跨重启持久、终态自动关旧建新）
   /worktree [list]｜/worktree create <issue#> [fix|feature] [基线分支]｜/worktree remove <issue#> [--force]  worktree 隔离层（issue 级隔离工作区；--force = 确认丢弃未提交变更）
   /side | /side close  开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）
   /compact [提示]  压缩当前会话历史为一条延续性摘要写回（可选文字提示压缩倾向）
@@ -2880,7 +2880,7 @@ def proxy_log_text(
 _GOAL_USAGE = (
     "用法: /goal [--budget <额度|off>] [--timeout <时长|off>] <objective>"
     " | status | pause | resume | clear | edit <objective>"
-    " | budget <500k|off> | timeout <2h|off>"
+    " | budget <500k|off> | timeout <2h|off> | confirm"
 )
 # #401: 创建路径前导 flag 解析（--budget/--timeout 必须带值；值非法 → invalid）
 _GOAL_FLAG_RE = re.compile(r"\s*(--budget|--timeout)\s+(\S+)\s*")
@@ -2975,6 +2975,26 @@ def _goal_budget_kick(goals_path: Path | None, thread_id: str, dispatch_text: st
     return g.continuation_prompt(goal, goal.turns_used + 1)
 
 
+def _goal_audit_segment(goal) -> str:
+    """#402: /goal status 审计尾注（无审计痕迹返回 ""；不改既有状态行结构）。
+
+    待审计（active + 已申请无结论）/ FAIL（未达继续干）/ ERROR（人工确认指路）/
+    终态目标的审计结论（PASS/PASS+NOTES/人工确认）。
+    """
+    from src import goals as g
+
+    conclusion = str(getattr(goal, "audit_conclusion", None) or "")
+    if goal.status == g.GOAL_ACTIVE and getattr(goal, "audit_requested_at", None) and not conclusion:
+        return "｜待审计：complete 已申请（verify 逐条核对中）"
+    if conclusion == "FAIL":
+        return "｜审计未通过：verify 判定未达成（按未达条目继续，完成后重新 complete_goal）"
+    if conclusion == "ERROR":
+        return "｜审计异常：不自动放行不自动判失败（/goal confirm 人工确认）"
+    if conclusion and goal.status in (g.GOAL_COMPLETE, g.GOAL_BUDGET_LIMITED):
+        return f"｜审计结论：{conclusion}"
+    return ""
+
+
 def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     """#goal 03: goal 状态行：objective + 状态 + turns N/M（无 goal = 引导文案）。
 
@@ -3001,6 +3021,8 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}{tokens_seg}{time_seg}：{goal.objective}"
     if goal.status == g.GOAL_COMPLETE and goal.audit_evidence:
         line += f"｜证据: {goal.audit_evidence}"
+    # #402: 完成审计尾注（待审计 / FAIL / ERROR / 审计结论）
+    line += _goal_audit_segment(goal)
     # #47: 待审批注记（源 B）——不指路 /goal resume（该线程下条消息自动续跑），与 last_stop_reason 互斥
     if goal.status == g.GOAL_ACTIVE and getattr(goal, "pending_approval", False):
         line += "｜待审批：该轮以审批未决收尾，该线程下条消息自动续跑"
@@ -3029,6 +3051,43 @@ def _goal_edit_objective(raw_command: str) -> str:
     """
     rest = raw_command[len("/goal"):].strip()
     return "" if rest.lower() == "edit" else rest[4:].strip()
+
+
+def _goal_confirm_note(raw_command: str) -> str:
+    """#402: /goal confirm 的可选备注解析（"confirm" 之后剩余；裸 /goal confirm → ""）。"""
+    rest = raw_command[len("/goal"):].strip()
+    parts = rest.split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _goal_confirm_run(goals_path: Path | None, thread_id: str, note: str = "") -> str:
+    """#402 /goal confirm——人类 override 手动确认完成（审计异常/超时兜底，不经 verify）。
+
+    记录为人工确认（audit_conclusion=人工确认，备注入 audit_details）；无目标 → 指路
+    新建；终态 → 指路 clear；成功后自动续跑链关闭（终态）。"""
+    from src import goals as g
+    from src.goal_audit import AUDIT_CONCLUSION_MANUAL
+
+    evidence = "人工确认（/goal confirm）" + ("：" + note if note else "")
+    try:
+        done = g.goal_complete(
+            path=goals_path,
+            thread_id=thread_id,
+            audit_evidence=evidence,
+            audit_conclusion=AUDIT_CONCLUSION_MANUAL,
+            audit_details=note or None,
+        )
+    except g.NoGoalError:
+        return "本会话无目标，无需确认；新建 /goal <objective>"
+    except g.TerminalGoalError:
+        return _goal_terminal_hint(thread_id, goals_path, "confirm")
+    except g.GoalError as exc:
+        return str(exc)
+    return (
+        f"目标已人工确认完成（#{done.goal_id}）：'{done.objective}'"
+        "（记录为人工确认；自动续跑链关闭）"
+    )
+
 
 class GoalChangeConfirm:
     """#34: 非终态目标（active/paused/blocked 经动态 TERMINAL_STATUSES 自动覆盖，#27）
@@ -3098,6 +3157,8 @@ def goal_command_text(  # noqa: C901
     #34: 非终态（动态 TERMINAL_STATUSES）/goal <新> 走 goal_confirm 确认面——
     确认 → _goal_edit_run 同 seam 原地变更；取消 / 无确认面 / 同 objective 短路
     → 保留旧目标 + 指路文案（fail-closed，#33 基线文案不变）。
+    #402: /goal confirm = 人类 override 手动确认完成（审计异常/超时兜底，记录为
+    人工确认；可选备注入 audit_details；无续跑 kick）。
     """
     from src import goals as g
 
@@ -3120,6 +3181,10 @@ def goal_command_text(  # noqa: C901
         if len(parts) != 3:
             return _GOAL_USAGE
         return _goal_budget_adjust_run(goals_path, thread_id, second, parts[2])
+    if second == "confirm":
+        # #402: 人类 override——手动确认完成（审计异常/超时兜底；记录为人工确认）。
+        # 可选备注：/goal confirm <备注>（入 audit_details）。
+        return _goal_confirm_run(goals_path, thread_id, _goal_confirm_note(raw_command))
     if sub == "pause":
         try:
             paused = g.goal_pause(path=goals_path, thread_id=thread_id)
@@ -3293,6 +3358,8 @@ def goal_kick_prompt(  # noqa: C901
         # #401: 预算调整后的链重启手柄——成功前缀（目标已复活/预算已调整）才 kick，
         # 按调整后状态出续跑轮或收尾交接轮（仍耗尽时）；非法值/无目标/终态 → None
         return _goal_budget_kick(goals_path, thread_id, dispatch_text)
+    if second == "confirm":
+        return None  # #402: 手动确认完成 = 终态，无续跑 kick
     goal = g.goal_status(path=goals_path, thread_id=thread_id)
     if goal is None:
         return None

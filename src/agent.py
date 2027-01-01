@@ -989,7 +989,7 @@ def _apply_profile_tool_filter(tools: list, profile_spec) -> list:
     ]
 
 
-def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant", worktree_occupancy=None, jump_in_registry=None):
+def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant", worktree_occupancy=None, jump_in_registry=None, audit_enabled: bool = True, audit_runner=None):
     """构造主代理工具清单（快搜 + MCP + /goal + worktree + 合并队列；ticket 02 allow/deny 过滤）。
 
     #346: coding 模式裁剪——quick_search 与 goal×4 不注入（编码任务干扰项），
@@ -1003,6 +1003,8 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
     #379: 合并队列 + PR/CI 状态工具 ×5 两模式都注入（verify-SHA 绑定 / CI 全绿 /
     # HITL 确认红线全在 runner 内部；auto 档位与合并方法只读 config，工具面不
     # 暴露参数——档位只能用户显式写 jarvis.json）；ci_wait 通知走 jump_in 通道。
+    #402: goal 工具完成审计两段式——audit_enabled/audit_runner 透传
+    # build_goal_tools（runner 由 build_agent 构造，verify 包装器装配后挂入）。
     """
     main_tools: list = []
     if mode != "coding":
@@ -1014,7 +1016,14 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
     if mode != "coding":
         from src.goal_tools import build_goal_tools
 
-        main_tools.extend(build_goal_tools(permission_state, default_max_turns=config.goals_max_turns))
+        main_tools.extend(
+            build_goal_tools(
+                permission_state,
+                default_max_turns=config.goals_max_turns,
+                audit_enabled=audit_enabled,
+                audit_runner=audit_runner,
+            )
+        )
     # #356: structured question tool — assistant/coding both modes (issue requirement);
     # still subject to the profile allow/deny filter below (profile can deny it).
     from src.question_tool import build_question_tool
@@ -1386,10 +1395,22 @@ def build_agent(
 
     _wt_occupancy = default_occupancy()
     _wt_manager = WorktreeManager(config.project_root, occupancy=_wt_occupancy)
+    # #402: 完成审计独立化——verify 审计链 holder（wrap_subagents_with_hitl 之后挂入
+    # verify 包装器；runner 调用时读取——goal 工具触发必在装配完成后）。
+    # coding 模式无 goal 工具/工作流角色，holder 恒 None（不注入审计 runner）。
+    audit_holder: dict = {"runnable": None}
+    audit_enabled = bool(getattr(config, "goals_complete_audit", True))
+    audit_runner = None
+    if audit_enabled and mode != "coding":
+        from src.goal_audit import build_verify_audit_runner
+
+        audit_runner = build_verify_audit_runner(lambda: audit_holder["runnable"], config.project_root)
     main_tools = _build_main_tools(
         config, mcp_tools, permission_state, profile_spec, mode,
         worktree_occupancy=_wt_occupancy,
         jump_in_registry=jump_in_registry,
+        audit_enabled=audit_enabled,
+        audit_runner=audit_runner,
     )
     # #355: edit_file/grep 同名替换（容错匹配 + 正则），仅注入主代理 tools=——
     # file_tools 不进 default_tools（subagent_default_tools），子代理维持上游
@@ -1444,6 +1465,10 @@ def build_agent(
         for s in wrapped
         if isinstance(s, dict) and isinstance(s.get("runnable"), SubAgentHitlWrapper)
     }
+    # #402: 挂入完成审计用 verify 包装器（audit_runner 调用时经 holder 读取；
+    # coding 模式无 goal 工具，holder 保持 None）
+    if mode != "coding":
+        audit_holder["runnable"] = bg_wrappers.get("verify")
     if background_registry is None:
         background_registry = BackgroundTaskRegistry(
             max_background=bg_max,

@@ -321,6 +321,14 @@ class Goal:
     # #47: 待审批标记（源 B：轮以悬挂 HITL 审批收尾且放弃——被拒/未响应；goal 保持 active，
     # 状态行带「待审批」尾注，该线程下条用户消息自动续跑；true 时落盘，false 不写键）
     pending_approval: bool = False
+    # #402: 完成审计（两段式 complete）追加字段（纯追加，不改状态机；None 不写键）：
+    # audit_requested_at = complete_goal 申请时间（待审计期间 goal 保持原状态）；
+    # audit_conclusion = 最近一次审计结论（PASS/PASS+NOTES/FAIL/ERROR/人工确认）；
+    # audit_details = FAIL 原因与未达条目 / NOTES / ERROR 信息；audit_checked_at = 结论落盘时间。
+    audit_requested_at: str | None = None
+    audit_conclusion: str | None = None
+    audit_details: str | None = None
+    audit_checked_at: str | None = None
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -350,6 +358,14 @@ class Goal:
             d["budget_exhausted_kind"] = self.budget_exhausted_kind
         if self.pending_approval:
             d["pending_approval"] = True
+        if self.audit_requested_at is not None:
+            d["audit_requested_at"] = self.audit_requested_at
+        if self.audit_conclusion is not None:
+            d["audit_conclusion"] = self.audit_conclusion
+        if self.audit_details is not None:
+            d["audit_details"] = self.audit_details
+        if self.audit_checked_at is not None:
+            d["audit_checked_at"] = self.audit_checked_at
         return d
 
     @classmethod
@@ -377,6 +393,10 @@ class Goal:
                 str(d["budget_exhausted_kind"]) if d.get("budget_exhausted_kind") else None
             ),
             pending_approval=bool(d.get("pending_approval", False)),
+            audit_requested_at=d.get("audit_requested_at"),
+            audit_conclusion=d.get("audit_conclusion"),
+            audit_details=d.get("audit_details"),
+            audit_checked_at=d.get("audit_checked_at"),
         )
 
 
@@ -709,10 +729,14 @@ def goal_complete(
     thread_id: str = "",
     audit_evidence: str = "",
     expected_goal_id: int | None = None,
+    audit_conclusion: str | None = None,
+    audit_details: str | None = None,
 ) -> Goal:
     """唯一 complete 写路径：active/paused → complete，记 audit_evidence + completed_at（UTC ISO）。
 
     evidence strip 后为空 → EvidenceRequiredError；终态 → TerminalGoalError；无记录 → NoGoalError。
+    #402: audit_conclusion/audit_details 可选（完成审计结论 PASS/PASS+NOTES/人工确认 与
+    verify 报告/未达条目一并记录；goal_request_audit 已写的 audit_requested_at 保留 = 完整审计周期）。
     """
     evidence = (audit_evidence or "").strip()
     if not evidence:
@@ -725,7 +749,80 @@ def goal_complete(
     rec["status"] = GOAL_COMPLETE
     rec["completed_at"] = datetime.now(timezone.utc).isoformat()
     rec["audit_evidence"] = evidence
+    if audit_conclusion and str(audit_conclusion).strip():
+        rec["audit_conclusion"] = str(audit_conclusion).strip()
+    if audit_details and str(audit_details).strip():
+        rec["audit_details"] = str(audit_details).strip()
     _close_active_segment(rec)  # #401: 终态结算当前 active 段
+    goals[thread_id] = rec
+    _atomic_write(target, goals)
+    return Goal.from_dict(rec, thread_id)
+
+
+def goal_request_audit(
+    path: Path | None = None,
+    thread_id: str = "",
+    audit_evidence: str = "",
+    expected_goal_id: int | None = None,
+) -> Goal:
+    """#402 两段式 complete 第一段：complete 申请 → 待审计（goal 保持原状态不翻）。
+
+    记 audit_evidence + audit_requested_at（UTC ISO），并清旧审计结论（新申请 = 新审计周期）。
+    幂等重放安全：已待审计（requested_at 在、无结论、同证据）→ 不重写时间戳原样返回
+    （HITL 挂起/恢复会让工具层重入 complete_goal，不得重复记账）。
+    证据空 → EvidenceRequiredError；终态 → TerminalGoalError；无记录 → NoGoalError（与 goal_complete 同门）。
+    """
+    evidence = (audit_evidence or "").strip()
+    if not evidence:
+        raise EvidenceRequiredError("complete 必须附审计证据（命令输出/测试结果/文件变更清单）；无证据不得标记完成")
+    goals, rec, target = _require_record(path, thread_id)
+    status = str(rec.get("status", GOAL_ACTIVE))
+    _check_version(rec, expected_goal_id)
+    if status in TERMINAL_STATUSES:
+        raise TerminalGoalError("goal 已终态（" + status + "）；/goal clear 后重建")
+    if (
+        rec.get("audit_requested_at")
+        and not rec.get("audit_conclusion")
+        and str(rec.get("audit_evidence") or "") == evidence
+    ):
+        return Goal.from_dict(rec, thread_id)  # 幂等重放：不重写申请时间戳
+    rec["audit_evidence"] = evidence
+    rec["audit_requested_at"] = datetime.now(timezone.utc).isoformat()
+    rec.pop("audit_conclusion", None)
+    rec.pop("audit_details", None)
+    rec.pop("audit_checked_at", None)
+    goals[thread_id] = rec
+    _atomic_write(target, goals)
+    return Goal.from_dict(rec, thread_id)
+
+
+def goal_record_audit_result(
+    path: Path | None = None,
+    thread_id: str = "",
+    conclusion: str = "",
+    details: str = "",
+    expected_goal_id: int | None = None,
+) -> Goal:
+    """#402 两段式 complete：审计结论落盘（FAIL/ERROR 路径——goal 保持原状态，goal_id 不变）。
+
+    纯追加字段（status/turns_used 不动）：audit_conclusion/audit_details/audit_checked_at。
+    conclusion 空 → GoalError；终态 → TerminalGoalError（完成后不再追加）；无记录 → NoGoalError。
+    """
+    conclusion = str(conclusion or "").strip()
+    if not conclusion:
+        raise GoalError("审计结论为空，不记录")
+    goals, rec, target = _require_record(path, thread_id)
+    status = str(rec.get("status", GOAL_ACTIVE))
+    _check_version(rec, expected_goal_id)
+    if status in TERMINAL_STATUSES:
+        raise TerminalGoalError("goal 已终态（" + status + "），不再记录审计结论")
+    rec["audit_conclusion"] = conclusion
+    details = str(details or "").strip()
+    if details:
+        rec["audit_details"] = details
+    else:
+        rec.pop("audit_details", None)
+    rec["audit_checked_at"] = datetime.now(timezone.utc).isoformat()
     goals[thread_id] = rec
     _atomic_write(target, goals)
     return Goal.from_dict(rec, thread_id)
