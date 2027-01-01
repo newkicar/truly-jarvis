@@ -68,6 +68,26 @@ def _clear_empty_turn_counters():
         clear2()
 
 
+@pytest.fixture(autouse=True)
+def _stop_checkpoint_gc_daemons():
+    """#397: checkpoint GC daemon 线程每测试统一 teardown 清理（#143/#253 族复发）。
+
+    spawn_gc 对每个 checkpoint 目录注册一个 daemon 线程进模块级 _REGISTRY；GUI
+    装配测试（build_runtime_for_config）各用独立临时目录 → 线程跨测试累积
+    （#397：本机全量数出 78 个），gc.collect() 遍历原生帧时 0xC0000005 崩溃
+    （test_issue_253_lifecycle.py:345）。每测试后 stop_gc()（None = 全部目录）
+    停止并摘注册表；残留断言把「偶发原生崩溃」变成「确定性红」。泄漏断言钉测：
+    tests/test_checkpoint_gc_thread_leak.py；规则台账：docs/RULES.md
+    `checkpoint-gc-thread-hygiene`。
+    """
+    yield
+    from src import checkpoint_gc
+
+    checkpoint_gc.stop_gc()
+    leaked = checkpoint_gc.gc_thread_names()
+    assert not leaked, f"#397: stop_gc 后仍残留 jarvis-checkpoint-gc-* 线程: {leaked}"
+
+
 def stub_subagent_capture(monkeypatch) -> None:
     """#364: 桩装 create_deep_agent / 真实装配的测试用捕获缝。
 
