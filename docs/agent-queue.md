@@ -1,3 +1,40 @@
+# Agent 队列状态表（第四批：#395，2027-01-01 开工）
+
+> 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
+
+## 队列总览
+
+| Worktree | 泳道 | Issue | 依赖（前置，已合入） | 状态 |
+|---|---|---|---|---|
+| `wt-395-thinking` | A：GUI 思考展示 | #395 GUI 思考过程展示：增量接线 + 默认折叠可展开 | #343（reasoning 捕获+回传，已在 main） | 🔵 进行中 |
+
+## 并行度与冲突分析
+
+- 开放 Issue 仅 #395 一个，无依赖链、无文件面冲突 → **并行度 1**（1 worktree / 1 泳道 / 1 PR）。
+- 涉及文件面：`src/streaming.py`（装配面，必跑 `check_surface.py`）、`src/gui/pane.py`（ThinkingBox）、测试文件。红线：不碰 `src/model_client.py` 捕获语义、不改 TUI `on_reasoning_end` 行为。
+
+## 验收标准（#395 AC 摘要，完整版以 Issue 正文为准）
+
+1. GUI 集成测试：思考块出现、默认折叠、按钮带进行中状态；展开见完整思考且流式追加正常；再点折叠；回答正文不受影响。
+2. 同一段思考不重复显示（投影与 additional_kwargs 双来源只显一遍，测试覆盖）。
+3. 折叠态不渲染 body（增量只进缓冲），展开渲染全文（测试断言可见性与内容）。
+4. 无思考的模型/轮次不出现空思考块。
+5. `python scripts/check.py --fast` 全绿；全量测试不新增失败（预存已知失败族除外）；TUI 思考显示既有测试全绿。
+
+## 执行顺序与 PR 策略
+
+1. 分支 `feat/thinking-display-folded`（Issue 执行须知约定，优先于通用命名），基于最新 main。
+2. 交付链：开发 Agent（worktree 内）→ `check.py --fast` 绿 + 装配面 `check_surface.py` → 提 PR（`Fixes #395`，含 AC 逐条勾选 + 证据 + 检查结果 + 遗留）→ **独立验证 Agent**（不同实例，实跑逐条核 AC，结论绑定 head SHA）→ CI 三绿 → 合并队列（**人工确认卡点**，仓库约定）→ 合并后验证 main → 清理 worktree/分支 → 回填本表与交付报告。
+3. 纠错记 `docs/agent-mistakes.md`；同类错误第二次出现须附自动检查并登记 `docs/RULES.md`。
+
+## 交付记录（合并后回填）
+
+| Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
+|---|---|---|---|---|---|
+| _待回填_ | | | | | |
+
+---
+
 # Agent 队列状态表（#375 第三批：多 Agent 并行）
 
 > 计划与状态追踪。每行 = 一条泳道；开工前在 worktree 内补 AC 细节。
