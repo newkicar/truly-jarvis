@@ -6,7 +6,7 @@
 
 | Worktree | 泳道 | Issue | 依赖（前置，已合入） | 状态 |
 |---|---|---|---|---|
-| `wt-395-thinking` | A：GUI 思考展示 | #395 GUI 思考过程展示：增量接线 + 默认折叠可展开 | #343（reasoning 捕获+回传，已在 main） | 🟡 待验证——[PR #396](https://github.com/newkicar/truly-jarvis/pull/396) 已提（head `1660ccf`，9 文件 +683/−14），lint ✅，test 两 job 进行中；独立验证 Agent 派出 |
+| `wt-395-thinking` | A：GUI 思考展示 | #395 GUI 思考过程展示：增量接线 + 默认折叠可展开 | #343（reasoning 捕获+回传，已在 main） | 🟢 **已交付**——[PR #396](https://github.com/newkicar/truly-jarvis/pull/396) squash 合并 `c2f0991`（2027-01-01T07:29Z），Issue #395 经 `Fixes` 自动关闭（COMPLETED），worktree/分支已清理 |
 
 ## 并行度与冲突分析
 
@@ -31,7 +31,7 @@
 
 | Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
 |---|---|---|---|---|---|
-| _待回填_ | | | | | |
+| #395 | [#396](https://github.com/newkicar/truly-jarvis/pull/396)（head `ece040b`，rebase 自 `1660ccf`，range-diff `=` + SHA256 双补丁等价） | **`c2f0991`**（squash，2027-01-01T07:29:55Z） | **PASS+NOTES @ `ece040be…fee0c`**（重签发，评论 issuecomment-8275920264；完整 AC 报告 issuecomment-8275608502 @ `1660ccf`：5 AC 全过 + 自写探针 34/34 真实控件链 + 范围审计 6 项 + 声称抽查无虚报；NOTES 仅环境性事项） | 新测试 13 条 + GUI 套件 63 passed；`check.py --fast` PASSED；CI 三绿（run 53105156958 @ ece040b：lint 12s / ubuntu 16m2s / windows 2m40s）；本机全量预存崩溃点前 1799 条零失败（37% 处 `test_issue_253_lifecycle` gc.collect 0xC0000005，3/3 基线复现 + 隔离 5/5 + 78 泄漏 GC 线程四重印证预存）；**合并后 main 复验全绿**（`c2f0991` 上 check.py --fast PASSED + 核心套件 63 passed/27.4s） | checkpoint GC daemon 线程跨测试累积（预存测试卫生问题，本机全量崩溃触发面之一，建议立项）；`.gitignore` 运行时自动追加弄脏 worktree（候选：用户级 ignore / 幂等去重；本批两 worktree + 主仓库均再现）；子代理思考架构上不流经主通道（钉测保持）；会话导出不含思考块（保守语义） |
 
 ---
 
