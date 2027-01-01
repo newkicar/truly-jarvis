@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -69,13 +70,118 @@ def runtime_ignore_rules(root: Path) -> tuple[str, ...]:
     return tuple(rules)
 
 
+def _git_ignored_targets(root: Path, targets: list[str]) -> set[str] | None:
+    """#398: git check-ignore 实证哪些目标路径 git 本就会忽略（完整 gitignore 语义）.
+
+    --no-index 批量经 --stdin 查询（不查 index、不要求路径存在；读工作树
+    .gitignore，未提交/未跟踪也生效）。返回 None = git 不可用 / 非 git 仓库 /
+    执行失败（调用方回落前缀包含）；返回 set = 被判忽略的 targets 子集
+    （rc=1「全部未忽略」是有效回答 → 空集；rc=128 等 = fatal → None）。
+    防御性解析：stdout 按 isinstance bytes 解码（测试 mock 可能返回 str stdout，
+    CI 实证 test_time_travel_git_error 的 _FakeGit 全局替换 subprocess.run）；
+    意外 SubprocessError（mock 触发 raise 等）同样 → None 降级。
+    """
+    if not targets:
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "--no-index", "--stdin"],
+            input="\n".join(targets).encode("utf-8"),
+            cwd=str(root),
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 1:
+        return set()
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout
+    text = (
+        raw.decode("utf-8", "replace")
+        if isinstance(raw, (bytes, bytearray))
+        else str(raw or "")
+    )
+    return {line for line in text.splitlines() if line}
+
+
+def _shadows_negation(rule: str, existing_lines: list[str]) -> bool:
+    """#398: 追加目录规则 `rule` 是否会吞掉已有反选规则（git：父目录被排除 → 反选失效）.
+
+    字符串级尽力判定（不解析通配/锚定等完整 gitignore 语义）：对每条反选行（! 前缀）
+    取「反选指向的目录」——去 !、去前导 **/；含 / 取最后一段 / 前的部分，无 / 视为
+    任意层级可匹配该名——等于 rule 目录或是其子目录即判 shadow（保守不追加）。
+    仅目录规则（尾 /）可能吞反选；文件规则（如 .env）不适用。
+    """
+    if not rule.endswith("/"):
+        return False
+    rule_dir = _norm_gitignore_rule(rule)
+    for line in existing_lines:
+        s = line.strip()
+        if not s.startswith("!"):
+            continue
+        p = s[1:].strip()
+        if p.startswith("**/"):
+            p = p[3:]
+        if not p:
+            continue
+        d = p.rsplit("/", 1)[0] if "/" in p else p
+        if d == rule_dir or d.startswith(rule_dir + "/"):
+            return True
+    return False
+
+
+def _covered_by_prefix(rule_norm: str, have: set[str]) -> bool:
+    """#398 兜底（git 不可用时）：精确相等或已有规则是规则目录的父级前缀.
+
+    如 `.jarvis` 覆盖 `.jarvis/checkpoints`。不解析通配/negation/锚定（手写
+    gitignore 语义易漏，见 #398），只覆盖「目录规则包含」这一最常见情形；
+    判不准时宁多追加（冗余规则无害，漏规则才留运行时产物可被跟踪的洞）。
+    """
+    for e in have:
+        if e == rule_norm or rule_norm.startswith(e + "/"):
+            return True
+    return False
+
+
+def _select_added_rules(
+    root: Path, rules: tuple[str, ...], existing: list[str], have: set[str]
+) -> list[str]:
+    """#398: 筛出本次应追加的规则（精确去重 → negation shadow 防护 → 覆盖判定）.
+
+    覆盖判定：git 实证（_git_ignored_targets 非 None）优先；None（git 不可用 /
+    非 git 仓库）回落目录前缀包含。会吞已有反选规则的目录规则一律不追加（AC2）。
+    """
+    pending = [
+        (r, _norm_gitignore_rule(r))
+        for r in rules
+        if _norm_gitignore_rule(r) not in have
+    ]
+    if not pending:
+        return []
+    ignored = _git_ignored_targets(root, [rn for _, rn in pending])
+    added: list[str] = []
+    for r, rn in pending:
+        if _shadows_negation(r, existing):
+            continue
+        covered = rn in ignored if ignored is not None else _covered_by_prefix(rn, have)
+        if not covered:
+            added.append(r)
+    return added
+
+
 def ensure_gitignore(root: Path, rules: tuple[str, ...] | None = None) -> list[str]:
-    """#216: 幂等补充 JARVIS 运行时排除规则到项目 .gitignore。
+    """#216/#398: 幂等补充 JARVIS 运行时排除规则到项目 .gitignore。
 
     绝不覆盖用户已有规则；重跑零写入。返回本次追加的规则行（空 = 已全部就位）。
     已被 git 跟踪的运行时产物补 ignore 不生效（须 git rm --cached），由
     time_travel 的 tracked 预检拦截并给出手动处置指引。
     rules 缺省 = runtime_ignore_rules(root)（基础 + 自定义 memory_dir）。
+
+    #398: 覆盖判定识别包含——规则已被现有规则语义覆盖（如 `.jarvis/` 覆盖
+    `.jarvis/checkpoints/`）不重复追加；会吞掉已有反选规则（! 前缀）的目录
+    规则也不追加（筛选逻辑见 _select_added_rules）。
     """
     if rules is None:
         rules = runtime_ignore_rules(root)
@@ -88,7 +194,7 @@ def ensure_gitignore(root: Path, rules: tuple[str, ...] | None = None) -> list[s
         for line in existing
         if line.strip() and not line.lstrip().startswith("#")
     }
-    added = [r for r in rules if _norm_gitignore_rule(r) not in have]
+    added = _select_added_rules(root, rules, existing, have)
     if not added:
         return []
     if gitignore.is_file():
