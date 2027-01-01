@@ -66,6 +66,11 @@ def _clear_empty_turn_counters():
     clear2 = getattr(_goals, "clear_execute_failures", None)
     if clear2 is not None:
         clear2()
+    # #403: 压缩后提醒旗（goals._COMPACTION_NOTED，thread_id 作用域）同款纪律，
+    # 一并清空防测试间泄漏（getattr 兼容实现前红灯态）
+    clear3 = getattr(_goals, "clear_compactions", None)
+    if clear3 is not None:
+        clear3()
 
 
 @pytest.fixture(autouse=True)
