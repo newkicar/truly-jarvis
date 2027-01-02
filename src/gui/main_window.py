@@ -30,6 +30,7 @@ from src import clipboard_image, commands, slash_policy
 from src.esc_phase import EscPhaseMachine
 from src.gui.completion import CompletionPopup, accept_suggestion, resolve_for_input
 from src.gui.events import UiBridge
+from src.gui.goal_card import GoalCard
 from src.gui.image_strip import build_image_submit, save_clipboard_image_to_temp
 from src.gui.image_widgets import ImageStrip
 from src.gui.input_bar import InputBar
@@ -312,6 +313,10 @@ class MainWindow(QMainWindow):
         ll = QVBoxLayout(left_slot)
         ll.setContentsMargins(4, 4, 4, 4)
         ll.setSpacing(2)
+        # #400: 目标卡片（嵌对话区上方，非弹窗）——无目标 = 整卡隐藏；按钮只合成
+        # /goal slash 文本经 _goal_card_run 转发既有命令面（零新状态写路径）
+        self.goal_card = GoalCard(lambda text: self._goal_card_run("main", text))
+        ll.addWidget(self.goal_card)
         self.stack = QStackedWidget()
         ll.addWidget(self.stack, stretch=1)
 
@@ -350,6 +355,9 @@ class MainWindow(QMainWindow):
         self.side_pill.hide()
         self.side_pill.clicked.connect(self._on_side_pill_clicked)
         rl.addWidget(self.side_pill)
+        # #400: 侧槽目标卡片——显示主线目标（#119 口径；goal 线程由 _goal_card_tid 解析）
+        self.side_goal_card = GoalCard(lambda text: self._goal_card_run("side", text))
+        rl.addWidget(self.side_goal_card)
         self.side_stack = QStackedWidget()
         rl.addWidget(self.side_stack, stretch=1)
 
@@ -804,6 +812,7 @@ class MainWindow(QMainWindow):
             if first == "/goal":
                 b.status.emit(tid, commands.goal_text(tid))
                 b.sync_modes.emit()
+                b.goal_changed.emit(tid)  # #400: 目标卡片与状态行/徽标同点刷新
                 # #401: 传 dispatch_text——budget/timeout 调整仅在成功前缀时 kick（非法值不重开一轮）
                 kick = commands.goal_kick_prompt(tid, raw, dispatch_text=text)
                 if kick is not None:
@@ -1411,6 +1420,87 @@ class MainWindow(QMainWindow):
             f"color: {tok.get(tok_key, tok['text'])}; font-size: {_theme_mod.scaled_px(12)}px; font-weight: bold;"
         )
 
+    # ---- #400: 目标卡片（进度可见 + 卡上 pause/resume/edit/clear）
+    def _goal_card_tid(self, slot: str) -> str | None:
+        """槽位目标卡片绑定的目标线程：主槽 = 当前主线会话；侧槽 = 其主线（#119 口径，
+        side 自身无 goal 记录——无主线回自身 tid 兜底）。"""
+        tid = self._slot_tid(slot)
+        if not tid:
+            return None
+        if slot == "side" and self.presenter is not None:
+            tid = self.presenter.side_parent(tid) or tid
+        return tid
+
+    def _goal_card_run(self, slot: str, text: str) -> None:
+        """卡片按钮唯一出口：合成 /goal slash 文本 → 既有命令面（_execute_slash——
+        #410 kick 分流 / 状态行 / 徽标 / goal_changed 卡片刷新全部复用，零新状态写路径）。"""
+        tid = self._goal_card_tid(slot)
+        if tid:
+            self._execute_slash(text, tid)
+
+    def _refresh_goal_cards(self, _tid: str = "") -> None:
+        """双槽目标卡片刷新（goal_changed / 回合结束 / 切会话 / 空态同点调用）。
+
+        数据读 goals.goal_status（与状态行同源不另算）；无目标 / 空态 / 读取异常
+        → set_goal(None) 整卡隐藏。_tid 形参仅为兼容 Signal(str) 直连。"""
+        from src import goals as _goals
+
+        presenter = getattr(self, "presenter", None)
+        for slot, card in (
+            ("main", getattr(self, "goal_card", None)),
+            ("side", getattr(self, "side_goal_card", None)),
+        ):
+            if card is None:
+                continue  # __new__ 空态测试面：卡片未装配
+            tid = None if presenter is None else self._goal_card_tid(slot)
+            goal = None
+            if tid:
+                try:
+                    goal = _goals.goal_status(thread_id=tid)
+                except Exception:  # noqa: BLE001 — 卡片是增强：读取异常按无目标隐藏，不崩
+                    goal = None
+            card.set_goal(goal, tid or "")
+
+    def _on_goal_hint(self, tid: str, prompt: str) -> None:
+        """#400: goal 续跑提示行——消息流安静提示（如「goal · 目标续跑 3/5」）。
+
+        去重（AC：连续 3 轮续跑至多 1 行）：签名 = (goal_id, status, 提示类别)——
+        同一签名 → 就地更新既有行文案（rebind 不新增行）；签名变化（目标状态变化 /
+        新目标 / 续跑↔收尾↔变更类别切换）→ 追加新行（「状态变化时才再提示」）。"""
+        from src import goals as _g
+
+        label = _g.goal_input_label(prompt)
+        if label is None or not self._tid_owned(tid):
+            return  # #43：外部项目 tid 不写当前视图
+        pane = getattr(self, "panes", {}).get(tid)
+        if pane is None:
+            return  # 会话从未打开（无 pane）→ 不为提示冷建 pane
+        sigs = self.__dict__.setdefault("_goal_hint_sig", {})
+        labels = self.__dict__.setdefault("_goal_hint_labels", {})
+        kind = label.split(" ", 1)[0]  # 目标续跑 / 目标收尾 / 目标变更
+        try:
+            goal = _g.goal_status(thread_id=tid)
+        except Exception:  # noqa: BLE001 — 签名降级（无 goal 字段全缺省），不崩提示路径
+            goal = None
+        sig = (
+            (getattr(goal, "goal_id", 0), getattr(goal, "status", ""), kind)
+            if goal is not None
+            else (0, "", kind)
+        )
+        text = f"goal · {label}"
+        handle = labels.get(tid)
+        alive = False
+        if handle is not None:
+            try:
+                alive = handle.parent() is not None
+            except RuntimeError:
+                alive = False  # pane 重建/销毁后 C++ 对象已删 → 视作无句柄，重新追加
+        if sigs.get(tid) == sig and alive:
+            pane.update_goal_hint(handle, text)
+            return
+        sigs[tid] = sig
+        labels[tid] = pane.append_goal_hint(text)
+
     # ---- 会话栈
     def _ensure_pane(self, tid: str) -> ChatPane:
         if tid in self.panes:
@@ -1642,6 +1732,7 @@ class MainWindow(QMainWindow):
         if self._tid_owned(tid) and _goals.goal_status(thread_id=gtid) is not None:
             self._slot_set_persistent(self._slot_of_tid(tid), commands.goal_text(gtid))
         self._refresh_mode_badges()
+        self._refresh_goal_cards()  # #400: 切会话/切项目 → 卡片随当前主线会话的目标刷新
         self._refresh_running_badge()
         # #1: 恢复目标会话的未提交草稿（无记录 = 清空输入区与图片条）；
         # gui-ux22 工单 02：双槽各按自身 tid 恢复（tid=None 槽跳过、无草稿则清空该槽）
@@ -1949,6 +2040,7 @@ class MainWindow(QMainWindow):
         self._notifier.policy = self._active_policy()
         self._teardown_panes()
         self._update_title()
+        self._refresh_goal_cards()  # #400: 空态（presenter=None）→ 双卡隐藏
 
     # ---- 项目右键菜单（重命名 / 置顶 / 资源管理器打开 / 移除）
     def _build_project_menu(self, root):
@@ -2533,6 +2625,8 @@ class MainWindow(QMainWindow):
         b.queued_flush.connect(self._on_queued_flush)
         b.sync_modes.connect(self._on_sync_modes)
         b.side_open_finished.connect(self._on_side_open_done)
+        b.goal_changed.connect(self._refresh_goal_cards)  # #400: /goal 族 → 卡片刷新
+        b.goal_hint.connect(self._on_goal_hint)  # #400: 续跑提示行（去重渲染）
 
     def _on_create_card(self, tid: str, payload, card_id: str) -> None:
         if not self._tid_owned(tid):  # #43：外部项目卡片事件不得冷建当前视图 pane（卡片送达属 #41）
@@ -2624,6 +2718,7 @@ class MainWindow(QMainWindow):
         self.input_bar.set_cancel_enabled(bool(self._main_slot_tid) and gate.is_running(self._main_slot_tid))
         self.side_input_bar.set_cancel_enabled(bool(self._side_slot_tid) and gate.is_running(self._side_slot_tid))
         self.refresh_sessions()
+        self._refresh_goal_cards()  # #400: 回合收口（after_turn 记账后）→ 卡片进度数字跟进
         self._refresh_queue_strip()
         # Issue #71：回合结束 → 该 tid「已排队」chip 一次清除（排队命令随锁释放依次执行）
         if self._queued_slash_cmds.pop(tid, None):

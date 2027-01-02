@@ -715,6 +715,12 @@ class GuiPresenter:
         # goal_block / after_turn bookkeeping / prompt reinjection) all route to the mainline thread
         # (the single source of truth for goals); for mainline sessions kick_tid == tid, so original behavior is unchanged.
         kick_tid = self.side_parent(tid) or tid
+        # #400: 续跑提示行——本回合输入是 goal 续跑/收尾/变更标签行（[目标续跑 n/m] 等）时
+        # 通知前端在消息流渲染安静提示（main_window 去重：同一目标连续续跑不刷屏）。
+        # goal_input_label 纯函数（startswith+regex），普通回合零成本；side 回合收敛主线
+        # （kick_tid 同 #119 口径）。
+        if goals.goal_input_label(user_text) is not None:
+            b.goal_hint.emit(kick_tid, user_text)
         t0 = time.monotonic()
         ok = False
         turn = None

@@ -57,4 +57,9 @@ class UiBridge(QObject):
     # 定时任务面板历史列刷新（工单 05）：立即运行 on_done（worker 线程）→ queued →
     # 面板 _refresh（UI 线程）；载荷空，面板自行重读 runs.jsonl
     refresh_scheduler = Signal()
+    # #400: goal 状态变化（tid）→ 目标卡片刷新（/goal 命令面后置处理块与状态行/徽标同点发）
+    goal_changed = Signal(str)
+    # #400: goal 续跑提示（tid, prompt 原文）→ 消息流安静提示行（main_window 去重：
+    # 同一目标连续续跑就地更新不刷屏；goal_input_label 纯函数在 worker 侧先筛，普通回合零成本）
+    goal_hint = Signal(str, str)
 

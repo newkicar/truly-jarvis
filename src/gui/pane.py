@@ -491,6 +491,26 @@ class ChatPane(QScrollArea):
         self._insert(label)
         self._follow()
 
+    def append_goal_hint(self, text: str) -> "ReflowLabel":
+        """#400: goal 续跑安静提示行（小字淡色；去重/就地更新由 main_window 负责）。
+
+        返回 label 句柄——同一目标连续续跑走 update_goal_hint 就地改文案，
+        不再追加新行（AC：连续 3 轮续跑至多 1 行）。"""
+        self._hide_placeholder()
+        label = ReflowLabel(lambda e: md_render.soft_break(text, e), 80)
+        label.setObjectName("goal-hint")
+        label.setTextInteractionFlags(Qt.TextInteractionFlags.TextSelectableByMouse)
+        label.setWordWrap(True)
+        label.render()
+        self._insert(label)
+        self._follow()
+        return label
+
+    def update_goal_hint(self, label: "ReflowLabel", text: str) -> None:
+        """#400: 提示行就地更新（rebind source + 重渲；不新增行、不刷屏）。"""
+        label.rebind(lambda e: md_render.soft_break(text, e))
+        label.render()
+
     # ---- 思考块（工单 06；小字淡色，回答上方，默认展开可折叠）
     def thinking_delta(self, delta: str) -> None:
         if self._thinking_box is None:
