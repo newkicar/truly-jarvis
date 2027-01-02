@@ -437,12 +437,14 @@ def load_archived_proposals(schedules_dir: Path) -> list[dict]:
 # ---------- APScheduler 注册（与 register_dream_job 同路） ----------
 
 
-def _meta_job(_config=None) -> None:
-    """周度元规划进程内任务：每次执行前重读 jarvis.json；异常不炸穿调度器（同 _dream_job 惯例）。"""
+def _meta_job(config=None) -> None:
+    """周度元规划进程内任务：消费注册时注入的属主 Config（#429，不再执行时裸读）；
+    仅 config=None 回落裸读 jarvis.json（保旧行为）；异常不炸穿调度器（同 _dream_job 惯例）。"""
     try:
-        from src.config import load_config
+        if config is None:
+            from src.config import load_config
 
-        config = load_config()
+            config = load_config()
         print(f"[sched-meta] {run_meta_planning(config.schedules_dir)}", file=sys.stderr)
     except Exception:  # noqa: BLE001
         traceback.print_exc(file=sys.stderr)
