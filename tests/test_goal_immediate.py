@@ -38,6 +38,7 @@ from src.gui.events import UiBridge
 from src.gui.main_window import MainWindow
 from src.gui.runtime import GuiPresenter
 from src.jump_in_queue import JumpInRegistry
+from tests._tui_wait import wait_until as wait_until_pilot
 from tests.test_gui_presenter import _fake_runtime, wait_until
 from tests.test_tui import FakeAgent, _FakeStream, _type_and_enter
 from tests.test_tui_goal import _kick_text, _RecordingAgent
@@ -473,8 +474,6 @@ async def test_tui_goal_pause_mid_turn_immediate_chain_broken(monkeypatch, goal_
 async def test_tui_goal_edit_mid_turn_kick_queued_once(monkeypatch, goal_store):
     """AC②：运行中 /goal edit → 状态即时写盘 + kick 经插队缓存（queue.push）恰一次、
     不走 _goal_kick（不重复启动）；门释放后 kick 重投、恰一次到达模型层。"""
-    import asyncio
-
     from src.tui import JarvisApp
 
     tid = "default"
@@ -492,24 +491,22 @@ async def test_tui_goal_edit_mid_turn_kick_queued_once(monkeypatch, goal_store):
         # 持门模拟回合运行中（即时族命令不入门，照常分发）
         app._turn_gate.try_start(tid, "占位")
         await _type_and_enter(pilot, "/goal edit 新目标B")
-        # 状态即时写盘 + kick 入插队缓存
-        deadline = time.monotonic() + 10.0
-        while not any("[目标变更]" in m for _, m in pushed) and time.monotonic() < deadline:
-            await pilot.pause()
-            await asyncio.sleep(0.05)
-        assert any("[目标变更]" in m for _, m in pushed), "kick 应推入插队缓存"
+        # 状态即时写盘 + kick 入插队缓存（#420：有界等待收口共享 helper）
+        queued = await wait_until_pilot(
+            pilot, lambda: any("[目标变更]" in m for _, m in pushed), timeout=10.0
+        )
+        assert queued, "kick 应推入插队缓存"
         assert kick_calls == [], "运行中不得走 _goal_kick（避免重复启动回合）"
         g = goals.goal_status(thread_id=tid)
         assert g.objective == "新目标B" and g.status == goals.GOAL_ACTIVE and g.goal_id == 2
         assert app._turn_gate.is_running(tid), "命令不得动回合门"
-        # 门释放 → 插队缓存队首重投 → kick 恰一次到达模型层
+        # 门释放 → 插队缓存队首重投 → kick 恰一次到达模型层（#420：有界等待收口共享 helper）
         app._release_turn_gate(tid)
-        deadline = time.monotonic() + 10.0
-        while (
-            not any("[目标变更]" in _kick_text(i) for i in agent.recorded_inputs)
-            and time.monotonic() < deadline
-        ):
-            await pilot.pause()
-            await asyncio.sleep(0.05)
+        delivered = await wait_until_pilot(
+            pilot,
+            lambda: any("[目标变更]" in _kick_text(i) for i in agent.recorded_inputs),
+            timeout=10.0,
+        )
+        assert delivered, "kick 未到达模型层"
         kick_turns = [i for i in agent.recorded_inputs if "[目标变更]" in _kick_text(i)]
         assert len(kick_turns) == 1, "kick 应恰一次到达模型层（不重复）"
