@@ -1,3 +1,70 @@
+# Agent 队列状态表（第九批：#435 压缩按 token 保留 + #436 goal 测试族 .env 隔离，2027-01-02 规划）
+
+> 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
+> **执行模式已定案（2027-01-02，用户决定）**：**模式 A 串行流水线**——#436 → #435 依次派发（第八批先例 + 本机 pytest 不并发纪律）。两票零文件交叠、结构上可并行，但模式 B（双泳道并行）评估过未采用：测试相位重叠 → 负载 flaky 归属歧义（第八批同因定案）。
+
+## 队列总览
+
+| Worktree | 泳道 | Issue | 依赖 | 状态 |
+|---|---|---|---|---|
+| `wt-goal-env`（分支 `fix/issue-436`） | A：测试卫生 | #436 test_commands.py goal 测试族 .env 发现链未隔离——无 .env 环境（新 worktree/便携版/CI）假红 KeyError 族 | 无（独立票；基于开工时最新 main `c6ab402`） | 🔵 **dev 已派发**（2027-01-02）——AC 6 条已备（Issue 正文），满足「无 AC 不开工」 |
+| `wt-keep-tokens`（分支 `feat/issue-435`） | B：压缩保留量 | #435 压缩逐字保留量改为按 token 保留（对齐 opencode keep.tokens=15000），治理长任务失忆 | 无硬依赖（零文件交叠；#436 先行为加固非阻塞——#435 定向测试经核实不触 .env 发现链）；基于 #436 合并后 main | ⬜ **待派工**（#436 合并后接续）——AC 9 条见下（Issue 正文验收节偏薄，按第八批口径补全） |
+
+## 并行度与冲突分析
+
+- **依赖图**：#435 与 #436 互不依赖、零文件交叠（规划方逐文件核对：#435 触 `src/config.py`/`src/context_compaction.py`/`src/agent.py` + 压缩测试族；#436 仅触 `tests/_goal_harness.py` + 必要 fixture）。
+- **并行度**：结构上 = 2 泳道可并行。**执行模式定案 = 模式 A 串行**（用户决定 2027-01-02）：① AGENTS.md 本机纪律「两个 pytest 不并发（SqliteSaver 锁竞争 + drain 流式 flaky）」；② 第八批模式 B 评估先例（测试相位避让协调成本高）；③ #436 体量小，串行代价低。顺序 #436 → #435：小票快交付 + harness 修复合入后 #435 干净 worktree 基线无假红族（加固非硬依赖）。
+- **#435 定向测试 .env 敏感性核实**（规划方读码实证，2027-01-02）：`tests/test_context_compaction.py` / `test_issue403_goal_compaction_pin.py` 等仅 import `src.context_compaction`/`src.goals`，无 `load_config`/`_goal_harness` 耦合 → #436 的假红族不波及 #435 定向测试；#435 dev 在干净 worktree 可正常跑绿。
+- **#436 红复现环境核实**（规划方读码实证）：`install_root()` = `Path(__file__).resolve().parent.parent`（`src/` 上级目录，src/project_paths.py L219-226）；`resolve_env_file` 候选序 = 项目根 `.env` → 安装根 `.env`（L283-289）。worktree 内 pytest 经 rootdir sys.path 首位解析到 **worktree 自己的 src** → install_root = worktree 根（无 .env，gitignored 不入 worktree）→ 干净 worktree 即 AC1 所需「无 .env 环境」，红可复现。**陷阱警示**（RULES.md `probe-import-root-lock` 同族）：editable install 下若 `src` 被主仓 finder 供给则红绿结论无效——dev/verify 跑红绿前须先核 `src.project_paths.__file__` 落在 worktree 内（pytest 承载免疫；独立探针须经 `scripts/probe_guard.py lock_import_root`）。
+- **装配面/工具面**：#435 触 `src/agent.py`（装配面清单内，`_build_compaction_middleware` L1106/L1197 调用点）→ 必跑 `check_surface.py` + 工具面冻结集测试（RULES.md `agent-assembly-surface-search`/`agent-tool-surface-frozen`）；#436 零 src → 无需。
+- **开源参考（AGENTS.md 强制要求 1，规划方已登记，dev 开工复核）**：#435 = opencode `compaction.keep.tokens=15000`（Issue 正文已引）；#436 = pytest monkeypatch/hermetic 测试范式 + 本仓 #72 JARVIS_HOME 隔离先例 + #433 `monkeypatch.setattr` 全局根隔离先例（纯测试卫生，dev 在 PR 说明参考结论）。**强制要求 2（deepagents 经 docs-langchain 确认）**：#435 须确认 `SummarizationMiddleware` `keep=("tokens", n)` 当前版本语义（dev 开工必做，Issue 正文称上游已支持）；#436 N/A。
+- **已知预存失败族**（不计入本批新增失败）：test_config×3、test_rag native 崩、GUI 退出期崩族（rc=139 容忍）、宿主 temp 中毒史（新测试禁 `tmp_path`/`tempfile.mkdtemp`）。
+- **测试纪律**：自建目录（`os.makedirs` + uuid + finally rmtree）；并发用 `threading.Event/Barrier` 不用 sleep；C901 ≤10 不加 noqa；本机 pytest 不并发（模式 A 天然满足）；全量留 CI，本机只跑定向 + `check.py --fast`。
+
+## 验收标准（AC 摘要，完整版以 Issue 正文为准；两票正文均已具备 AC，满足「无 AC 不开工」，以下按第八批口径补全证据/门禁条款）
+
+### #436 goal 测试族 .env 隔离（泳道 A，`fix/issue-436`，基于 main `c6ab402`）
+
+Issue 正文 AC 6 条全文为准，要点：
+
+1. **无 .env 环境全绿**：干净 worktree（无仓库根 .env 与安装根 .env）`tests/test_commands.py` 全量（含 goal 族）零 setup error / 零 KeyError——实测输出为证。
+2. **有 .env 环境行为不变**：主仓（有根 .env）跑 `tests/test_commands.py` 全绿，与修复前逐条一致（对照输出）。
+3. **零 src 触碰**：`git diff --stat` 仅 `tests/`；不改 `src/config.py`/`src/commands.py` 任何行为。
+4. **测试纪律**：不新增 `tmp_path`/`tempfile.mkdtemp`（沿用 `_goal_harness` 的 `os.makedirs` + uuid + finally rmtree 形态）；不删测试/不弱化断言；harness 隔离必须 finally 还原（monkeypatch 上下文或 fixture teardown），防跨测试/跨文件泄漏（CI 单进程全量纪律）。
+5. **红→绿证据**：干净 worktree 先跑出修复前 goal 族失败清单（条数与形态），修复后全绿——两段输出附 PR。
+6. **统一门禁**：`python scripts/check.py --fast --tests tests/test_commands.py` 两环境各一次全绿；全量留 CI。
+
+### #435 压缩按 token 保留（泳道 B，`feat/issue-435`，基于 #436 合并后 main）
+
+Issue 正文验收节 + 第八批口径补全：
+
+1. **keep 按 token 保留生效**：`build_compaction_middleware` 构造的中间件 `keep == ("tokens", keep_tokens)`（缺省 ~15000）；证据 = 构造探针/单测断言 keep 元组形态。
+2. **配置可读写 + 优先级钉测**：新增 `compaction.keep_tokens`（jarvis.json）解析进 Config（新字段）；与 `keep_recent` 兼容——**建议语义（dev 定死并钉测）**：显式 `keep_tokens` → tokens 模式；仅显式 `keep_recent` → 旧 messages 模式（兼容存量配置）；皆未配 → 新缺省 15000 tokens。形态钉测：只配 keep_tokens / 只配 keep_recent / 都不配 / 两者都配。
+3. **缺省行为变化如实声明**：未配置时缺省从 6 条消息 → 15000 token（用户可见行为变化，PR 正文显著声明 + opencode 对齐依据）。
+4. **既有压缩测试零回归**：test_context_compaction / test_issue360_compaction_shape / test_issue403_goal_compaction_pin / test_issue194_compaction_single_layer 全绿（断言零改动或随 keep 形态同步的最小改动，逐条说明）。
+5. **装配面/工具面门禁**：触 `src/agent.py` → `python scripts/check_surface.py src/agent.py src/context_compaction.py src/config.py` 消费清单核查 + 工具面冻结集测试全绿（RULES.md 两规则）。
+6. **deepagents API 确认**：开工经 docs-langchain 确认 `SummarizationMiddleware` `keep=("tokens", n)` 语义与当前版本一致（AGENTS.md 强制要求 2），结论录 PR。
+7. **统一门禁**：`python scripts/check.py --fast --tests <定向>` 全绿；全量留 CI 不新增失败（预存族除外）。
+8. **范围红线**：限 `src/config.py` + `src/context_compaction.py` + `src/agent.py`（仅 keep 传参处）+ `tests/`；**不触** `auto_compaction` 阈值（正交，Issue 正文明示）；不删测试/不关 lint/不降标准；禁 tmp_path；C901 ≤10。
+9. **证据要求（PR 必附）**：keep 形态断言输出、配置形态钉测输出、红→绿基线、check.py/check_surface 输出、开源参考复核结论、遗留问题。
+
+## 执行顺序与 PR 策略
+
+1. **开工（模式 A 串行，已定案）**：① 建 `wt-goal-env`（`fix/issue-436`，基于 main `c6ab402`）派 #436 dev → ② #436 合并后建 `wt-keep-tokens`（`feat/issue-435`，基于合并后 main）派 #435 dev。
+2. **每票交付链**：dev Agent（worktree 内；开源参考复核 → 开发 → `python scripts/check.py --fast --tests <定向>` 绿 + 装配面票加 `check_surface.py` → push + PR）→ **独立验证 Agent**（与 dev 不同实例、只读、实跑逐条核 AC，结论 `PASS / PASS+NOTES / FAIL @ <head sha>`）→ CI 三绿（ubuntu test / windows test-windows / lint）→ **人工确认合并**（仓库约定，squash）→ main 复验（check.py + 定向套件）→ 清理 worktree/分支 → 回填本表与交付记录。
+3. **PR 策略**：一票一 PR（`Fixes #436` / `Fixes #435`），正文含 AC 逐条勾选 + 验证证据 + 统一检查结果 + 遗留问题 + 缺省行为变化说明（#435）。
+4. **FAIL 处理**：退回原 dev Agent 修复后重验（代码变更旧结论作废）；CI 红先分诊预存 flaky vs 本 PR 回归。
+5. **错误转化**：纠错记 `docs/agent-mistakes.md`；同类第二次须附自动检查并登记 `docs/RULES.md`。
+6. **收尾**：两票合并后输出第九批总交付报告。
+
+## 交付记录（合并后回填）
+
+| Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
+|---|---|---|---|---|---|
+| _待回填_ | | | | | |
+
+---
+
 # Agent 队列状态表（第八批：#426 族配置读取面治理，#427/#428/#429，2027-01-02 规划）
 
 > 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
