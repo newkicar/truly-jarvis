@@ -12,7 +12,9 @@
 
 有意分叉（编码不改）vs 已统一 vs 疑似漂移：
 - 有意：/compact GUI 运行中拒绝 = ADR-0014；side 白名单 = #120；
-  只读/内存开关 8 条即时 = Issue #70（GUI tid 收敛主线等前端细节不入表）。
+  只读/内存开关 8 条即时 = Issue #70（GUI tid 收敛主线等前端细节不入表）；
+  /goal GUI 即时 = #410（状态类子命令立即执行；create/edit/resume 的 kick
+  分流——运行中 jump_in 注入 / 空闲 start_turn——留前端 _execute_slash）。
 - 已统一（#316，#300 方案 A 拍板）：/replay /undo /use /compact /dream /model 六命令
   「回合中排队、回合结束后执行」（TUI 独立回合队列重投 / GUI lock_wait 观察对齐）。
 - 疑似漂移（#300 决策范围外，另票跟进）：/approve-for-me（TUI 立即分发 vs GUI 锁等待；
@@ -218,8 +220,12 @@ POLICY: dict[str, SlashPolicy] = {
         note="默认路由（内置定时任务模板）",
     ),
     "/goal": SlashPolicy(
-        tui=TUI_IMMEDIATE, gui=GUI_LOCK_WAIT, side=None,
-        note="默认路由；另有 GUI 后置处理（status/kick/badge，前端）与 side 专属拒绝指引（#120）",
+        tui=TUI_IMMEDIATE, gui=GUI_IMMEDIATE, side=None,
+        note="#410 即时化（对齐 TUI）：状态类子命令（status/pause/clear/budget/timeout）"
+        "运行中立即执行不等回合锁，状态行/徽标当场刷新；create/edit/resume 状态即时写盘，"
+        "kick 经 jump_in 通道注入（运行中 registry.push → 下次模型调用前 drain；空闲仍 "
+        "start_turn 立即开跑），回合结束后由既有 after_turn 续跑链接上、不重复启动"
+        "（分流细节留前端 _execute_slash，表只管路由一维）；side 专属拒绝指引（#120）",
     ),
     "/worktree": SlashPolicy(
         tui=TUI_IMMEDIATE, gui=GUI_LOCK_WAIT, side=None,

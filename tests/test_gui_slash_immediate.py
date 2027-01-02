@@ -26,11 +26,12 @@ from src.gui.runtime import GuiPresenter
 from src.permissions import yolo_active
 from tests.test_gui_presenter import _fake_runtime, wait_until
 
-# Issue #70 路由口径：即时族恰为 8 条只读/内存开关命令（#110 /diff + #109 /usage）
+# Issue #70 路由口径：即时族 = 只读/内存开关命令（#110 /diff + #109 /usage）
 # #362 +/permissions（模式清单/删除，permission_state 规则集读写 + jarvis.json 写回）
+# #410 +/goal（状态类子命令运行中立即执行；create/edit/resume kick 分流留前端）
 _IMMEDIATE_EXPECTED = frozenset({
     "/skills", "/history", "/snapshots", "/sessions", "/diff", "/yolo", "/proxy",
-    "/usage", "/permissions",
+    "/usage", "/permissions", "/goal",
 })
 # 锁敏感样例：首 token 必须都不在即时族表内
 _LOCKED_SAMPLES = [
@@ -68,7 +69,7 @@ def _hermetic(monkeypatch, rt) -> None:
 
 
 def test_immediate_family_membership():
-    """族表断言：即时族恰为 8 条只读/内存开关命令（#110 /diff 与 #109 /usage 并入），/approve-for-me 与锁敏感命令均不入表。"""
+    """族表断言：即时族 = 只读/内存开关命令 + #410 /goal（/approve-for-me 与锁敏感命令均不入表）。"""
     assert IMMEDIATE_SLASH == _IMMEDIATE_EXPECTED
     assert "/approve-for-me" not in IMMEDIATE_SLASH  # 锁敏感，不入即时表
     for raw in _LOCKED_SAMPLES:
@@ -121,7 +122,7 @@ def test_locked_path_still_waits_for_lock(qapp):
 
 
 def test_idle_and_mid_turn_outputs_equal(qapp, monkeypatch):
-    """核心验收：7 条即时族命令「回合中（持锁）输出 == 空闲输出」，不排队不延迟。"""
+    """核心验收：即时族命令「回合中（持锁）输出 == 空闲输出」，不排队不延迟（含 #410 /goal）。"""
     win, p, rt = _win(qapp)
     _hermetic(monkeypatch, rt)
     notes: list = []

@@ -65,11 +65,12 @@ def test_unknown_command_returns_defaults():
 
 
 def test_gui_immediate_property_and_issue70_set_frozen():
-    """gui_immediate 成员判定 = Issue #70 八命令集 + #362 /permissions（防漂移冻结）。"""
+    """gui_immediate 成员判定 = Issue #70 八命令集 + #362 /permissions + #410 /goal（防漂移冻结）。"""
     immediate = {n for n, p in slash_policy.POLICY.items() if p.gui_immediate}
-    assert immediate == _GUI_IMMEDIATE_LEGACY | {"/permissions"}
+    assert immediate == _GUI_IMMEDIATE_LEGACY | {"/permissions", "/goal"}
     assert slash_policy.POLICY["/skills"].gui_immediate is True
     assert slash_policy.POLICY["/undo"].gui_immediate is False
+    assert slash_policy.POLICY["/goal"].gui_immediate is True  # #410 即时化
     assert "/approve-for-me" not in immediate  # 锁敏感，不入即时表（#70 口径）
 
 
