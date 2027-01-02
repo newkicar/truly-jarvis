@@ -818,7 +818,10 @@ class MainWindow(QMainWindow):
                 b.sync_modes.emit()
                 b.goal_changed.emit(tid)  # #400: 目标卡片与状态行/徽标同点刷新
                 # #401: 传 dispatch_text——budget/timeout 调整仅在成功前缀时 kick（非法值不重开一轮）
-                kick = commands.goal_kick_prompt(tid, raw, dispatch_text=text)
+                kick = commands.goal_kick_prompt(
+                    tid, raw, dispatch_text=text,
+                    root=self.presenter.runtime.config.project_root,
+                )
                 if kick is not None:
                     if self.presenter.gate.is_running(tid):
                         self.presenter.runtime.registry.push(tid, kick)

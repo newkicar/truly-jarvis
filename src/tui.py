@@ -2971,7 +2971,10 @@ class JarvisApp(App):
         # 门释放时若未及 drain 由 _release_turn_gate pop 重投，语义同普通插队消息）；
         # 回合结束后由既有 after_turn 续跑链按新状态自然接上（不重复启动）。
         # 空闲保持 _goal_kick 立即开跑（旧行为不退化）。
-        kick = commands.goal_kick_prompt(self.thread_id, text, goal_confirm=goal_confirm, dispatch_text=result)
+        kick = commands.goal_kick_prompt(
+            self.thread_id, text, goal_confirm=goal_confirm, dispatch_text=result,
+            root=self.permission_state.get("project_root"),
+        )
         if kick:
             if self._turn_gate.is_running(self.thread_id):
                 self._queue.push(self.thread_id, kick)

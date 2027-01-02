@@ -201,6 +201,26 @@ def project_root() -> Path:
     return get_project_root()
 
 
+def _state_root(permission_state: dict | None) -> Path:
+    """会话绑定项目根：permission_state["project_root"] 优先（三前端 runtime 构造时
+    写入、每轮 sync_permission_context 同步）；缺省回落进程全局（单项目 CLI/TUI 与旧测试）。
+
+    GUI 多项目下进程全局会被任意裸 load_config() 踩成 cwd 发现目录，命令层必须读
+    会话绑定根（对标 codex thread cwd / opencode InstanceState context）。"""
+    root = (permission_state or {}).get("project_root")
+    if root is not None:
+        return Path(root)
+    return project_root()
+
+
+def _session_root(permission_state: dict | None) -> tuple[Path, str]:
+    """_state_root + 根来源标签（/init 等文案向用户解释根怎么来的）。"""
+    root = (permission_state or {}).get("project_root")
+    if root is not None:
+        return Path(root), "会话绑定项目根"
+    return project_root(), "启动目录发现（jarvis.json 向上查找）"
+
+
 def content_to_text(content) -> str:
     """把 AI message content（str 或 content blocks 列表）转为可展示纯文本。"""
     if content is None:
@@ -285,7 +305,7 @@ def resolve_checkpoint_id(agent, thread_id: str, raw: str):
 
 
 def _rollback_resolve(
-    agent, thread_id: str, raw: str
+    agent, thread_id: str, raw: str, root: Path | None = None
 ) -> tuple[str | None, str | None]:
     """#202: /rollback 三分诊断解析，返回 (full_id, err_text)。
 
@@ -322,7 +342,7 @@ def _rollback_resolve(
             f"歧义: 前缀 '{raw}' 匹配 {len(prefix_matches)} 个 live checkpoint，未执行回退。"
             "请用更长前缀或完整 id（/history 查序号清单）"
         )
-    return _rollback_mapping_match(raw)
+    return _rollback_mapping_match(raw, root)
 
 
 def _live_checkpoint_matches(agent, thread_id: str, raw: str) -> tuple[str | None, list[str]]:
@@ -340,9 +360,9 @@ def _live_checkpoint_matches(agent, thread_id: str, raw: str) -> tuple[str | Non
     return exact, prefix_matches
 
 
-def _rollback_mapping_match(raw: str) -> tuple[str | None, str | None]:
+def _rollback_mapping_match(raw: str, root: Path | None = None) -> tuple[str | None, str | None]:
     """#202: live 历史无命中时对照文件快照映射表（GC 清理后记录仍可用）。"""
-    status, commit = time_travel.snapshot_checkpoint_match(project_root(), raw)
+    status, commit = time_travel.snapshot_checkpoint_match(root or project_root(), raw)
     if status in ("exact", "unique") and commit is not None:
         return None, (
             f"checkpoint {raw} 已不在会话历史（GC 清理；策略仅保留最近 "
@@ -1203,7 +1223,7 @@ def _delete_session_extras(inbox_count: int, snap_count: int, bg_cancelled: int)
     return f"（一并清理: {', '.join(extras)}）" if extras else ""
 
 
-def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str | None]:
+def delete_session(agent, target: str, current_thread_id: str, root: Path | None = None) -> tuple[str, str | None]:
     """删除指定会话 checkpoint；若删的是当前会话则返回新 thread_id。"""
     if target.startswith("sched-"):
         return "不能删除定时任务会话 sched-*", None
@@ -1229,7 +1249,7 @@ def delete_session(agent, target: str, current_thread_id: str) -> tuple[str, str
 
     from src import inbox_snapshots
 
-    root = project_root()
+    root = root or project_root()
     inbox_count = inbox_snapshots.delete_writes_for_thread(root, resolved)
     snap_count = time_travel.delete_snapshots_for_thread(root, resolved)
     invalidate_undo_layer(resolved)  # #361: 会话删除 → undo/redo 栈作废
@@ -1290,7 +1310,7 @@ def resume_session(agent, thread_id: str, target: str | None) -> tuple[str, str 
 
 
 def archive_session(
-    agent, thread_id: str, target: str | None, *, confirm: bool = False
+    agent, thread_id: str, target: str | None, *, confirm: bool = False, root: Path | None = None
 ) -> tuple[str, str | None]:
     """/archive 内核：归档会话到 archived/（逻辑停用；默认需 --yes 确认，零写预览）。"""
     if target is None:
@@ -1310,7 +1330,7 @@ def archive_session(
     if resolved == thread_id:
         from src import inbox_snapshots
 
-        root = project_root()
+        root = root or project_root()
         inbox_count = inbox_snapshots.delete_writes_for_thread(root, resolved)
         snap_count = time_travel.delete_snapshots_for_thread(root, resolved)
         invalidate_undo_layer(resolved)  # #361: 会话删除/归档 → undo/redo 栈作废
@@ -1707,7 +1727,7 @@ def _undo_file_hint(messages, cut: int) -> str:
     )
 
 
-def undo(agent, thread_id: str, n: int = 1) -> str:
+def undo(agent, thread_id: str, n: int = 1, root: Path | None = None) -> str:
     """#361 语义合并：/undo 一键回退。
 
     - 自动快照可用（snapshot.auto 开 且 该线程有快照行）→ **文件+会话对齐**回退到
@@ -1727,7 +1747,7 @@ def undo(agent, thread_id: str, n: int = 1) -> str:
     if snapshot_auto_enabled():
         if thread_id in _UNDO_LAYERS:
             return "本会话已回退到上一快照；/redo 恢复，或开始新回合后再 /undo"
-        text = _undo_snapshot(agent, thread_id)
+        text = _undo_snapshot(agent, thread_id, root)
         if text is not None:
             return text
         # None = 无可用自动快照（非 git / 线程无记录 / 探测异常）→ 回落消息层
@@ -1795,7 +1815,7 @@ def _undo_backup_current(agent, thread_id: str, root: Path, head_cid: str) -> di
     return backup
 
 
-def _undo_snapshot(agent, thread_id: str) -> str | None:
+def _undo_snapshot(agent, thread_id: str, root: Path | None = None) -> str | None:
     """#361: 文件+会话对齐回退到最近快照行（/undo 主路径）。
 
     返回 None = 无可用目标（调用方回落消息层）；否则返回以「已撤回」开头的文本
@@ -1806,7 +1826,7 @@ def _undo_snapshot(agent, thread_id: str) -> str | None:
     update_state 把 head 移到目标 checkpoint 的 values（langgraph 1.2.16 实证：
     新 head 终态 next=()、source=update，undo-terminal 不变量保持）。
     """
-    root = project_root()
+    root = root or project_root()
     try:
         head = agent.get_state(thread_config(thread_id))
         head_cid = ((getattr(head, "config", None) or {}).get("configurable") or {}).get(
@@ -1862,7 +1882,7 @@ def _undo_snapshot(agent, thread_id: str) -> str | None:
     )
 
 
-def redo(agent, thread_id: str) -> str:
+def redo(agent, thread_id: str, root: Path | None = None) -> str:
     """#361: 恢复上一次 /undo（文件+会话对齐回备份状态）。
 
     仅在本进程内 /undo 后、且该线程尚无新回合/手动快照时可用（_UNDO_LAYERS 单层
@@ -1872,7 +1892,7 @@ def redo(agent, thread_id: str) -> str:
     layer = _UNDO_LAYERS.get(thread_id)
     if layer is None:
         return "没有可恢复的撤回（/redo 仅在 /undo 后、新回合开始前可用）"
-    root = project_root()
+    root = root or project_root()
     backup = layer["backup"]
     try:
         time_travel.rollback_commit(root, backup["commit_hash"])
@@ -2215,7 +2235,7 @@ def _tracked_runtime_text(
     return "\n".join(lines)
 
 
-def snapshot(agent, thread_id: str) -> str:
+def snapshot(agent, thread_id: str, root: Path | None = None) -> str:
     # #361: 手动快照 = 用户新的主动作 → 作废 undo/redo 栈（redo 语义失效）
     invalidate_undo_layer(thread_id)
     state = agent.get_state(thread_config(thread_id))
@@ -2223,7 +2243,7 @@ def snapshot(agent, thread_id: str) -> str:
     if not cid:
         return "快照失败: 无法确定当前 checkpoint"
     try:
-        commit = time_travel.snapshot(project_root(), thread_id, cid)
+        commit = time_travel.snapshot(root or project_root(), thread_id, cid)
     except time_travel.TrackedRuntimeFilesError as exc:
         # #216: 运行时产物已被跟踪 → 诊断 + 手动指引（不自动删/不改历史）
         return _tracked_runtime_text(exc, tail="确认工作区干净后重跑 /snapshot。")
@@ -2240,12 +2260,12 @@ _MARKER_TAGS = {
 }
 
 
-def list_snapshots() -> str:
-    rows = time_travel.list_snapshots(project_root())
+def list_snapshots(root: Path | None = None) -> str:
+    rows = time_travel.list_snapshots(root or project_root())
     if not rows:
         return "（暂无文件快照）"
     existing = time_travel.commits_existing(
-        project_root(), [row[2] for row in rows]
+        root or project_root(), [row[2] for row in rows]
     )
     lines = ["文件快照 (从旧到新):"]
     for i, (cid, tid, commit, ts, marker) in enumerate(rows):
@@ -2267,7 +2287,7 @@ def list_snapshots() -> str:
     return "\n".join(lines)
 
 
-def diff_review(file: str | None = None) -> str:
+def diff_review(file: str | None = None, root: Path | None = None) -> str:
     """Issue #110: /diff 会话文件变更审查——工作区 vs 最近一条快照行基线。
 
     基线 = 最新一条快照行（rows[-1]，从旧到新排序）：手动 /snapshot、回合边界
@@ -2278,7 +2298,7 @@ def diff_review(file: str | None = None) -> str:
     无参 = 文件级 M/A/D 清单（含未跟踪）；带文件 = 单文件 diff
     （复用 diff_view.aligned_diff 内核，零新 diff 逻辑）。
     """
-    root = project_root().resolve()
+    root = (root or project_root()).resolve()
     rows = time_travel.list_snapshots(root)
     if not rows:
         return "无 /snapshot 基线：请先 /snapshot 建立基线（项目目录需为 git 仓库），再 /diff 查看变更"
@@ -2394,18 +2414,21 @@ def _diff_render_lines(baseline: str, rel_path: str, old_text: str, new_text: st
     return "\n".join(out)
 
 
-def rollback(agent, thread_id: str, checkpoint_id: str, vault_path: Path | None = None) -> str:
-    full_id, err = _rollback_resolve(agent, thread_id, checkpoint_id)
+def rollback(
+    agent, thread_id: str, checkpoint_id: str, vault_path: Path | None = None, root: Path | None = None
+) -> str:
+    full_id, err = _rollback_resolve(agent, thread_id, checkpoint_id, root)
     if err is not None:
         return err
 
     lines: list[str] = []
-    commit = time_travel.resolve_commit(project_root(), full_id)
+    root = root or project_root()
+    commit = time_travel.resolve_commit(root, full_id)
     if commit is None:
         lines.append(f"未找到 checkpoint {checkpoint_id} 的项目 git 快照（跳过项目文件回退）")
     else:
         try:
-            time_travel.rollback_commit(project_root(), commit)
+            time_travel.rollback_commit(root, commit)
         except time_travel.TrackedRuntimeFilesError as exc:
             # #216: 运行时产物已被跟踪 → reset --hard 未执行，诊断 + 手动指引
             return "\n".join(
@@ -2428,7 +2451,7 @@ def rollback(agent, thread_id: str, checkpoint_id: str, vault_path: Path | None 
         from src import inbox_snapshots
 
         actions = inbox_snapshots.restore_inbox_for_rollback(
-            project_root(), vault_path, agent, thread_id, full_id
+            root, vault_path, agent, thread_id, full_id
         )
         if actions:
             lines.append("Inbox/Reports 还原:")
@@ -2531,7 +2554,7 @@ def always_approve(
         apply_permission_override(permission_state, tool, "allow")
     dump_permissions_json(
         current_permissions(permission_state),
-        project_root() / "jarvis.json",
+        _state_root(permission_state) / "jarvis.json",
     )
     return True
 
@@ -2569,7 +2592,7 @@ def permissions_command_text(permission_state: dict | None, raw_command: str) ->
             try:
                 dump_permissions_json(
                     current_permissions(permission_state),
-                    project_root() / "jarvis.json",
+                    _state_root(permission_state) / "jarvis.json",
                 )
             except OSError as exc:
                 return f"模式已从内存删除，但 jarvis.json 写回失败: {exc}"
@@ -3189,7 +3212,7 @@ def _goal_file_is_absolute(path_text: str) -> bool:
     return bool(_DRIVE_PATH_RE.match(path_text)) or Path(path_text).is_absolute()
 
 
-def _goal_resolve_candidate(path_text: str, validated: str) -> Path:
+def _goal_resolve_candidate(path_text: str, validated: str, root: Path | None = None) -> Path:
     """#407：@文件路径 → 候选 Path（path_policy 门已过，.. 与 ~ 已拦截）。
 
     - 绝对路径（盘符 / 平台原生绝对）原样解析——#10「绝对路径按原样解析」契约；
@@ -3197,10 +3220,10 @@ def _goal_resolve_candidate(path_text: str, validated: str) -> Path:
     """
     if _goal_file_is_absolute(path_text):
         return Path(path_text)
-    return project_root() / validated.lstrip("/")
+    return (root or project_root()) / validated.lstrip("/")
 
 
-def _goal_objective_from_file(text: str) -> tuple[str, str | None]:
+def _goal_objective_from_file(text: str, root: Path | None = None) -> tuple[str, str | None]:
     """#407: "@<路径>" → (文件内容 strip 后, None)；失败 → ("", 提示文案)（目标保持不变）。
 
     - 路径门 = path_policy.validate_path（拒绝 .. 与 ~；#10 trusted-local 同款语义）；
@@ -3216,7 +3239,7 @@ def _goal_objective_from_file(text: str) -> tuple[str, str | None]:
         validated = path_policy.validate_path(path_text)
     except ValueError:
         return "", f"路径 '{path_text}' 不合法（不允许 .. 与 ~）；目标未变更"
-    candidate = _goal_resolve_candidate(path_text, validated)
+    candidate = _goal_resolve_candidate(path_text, validated, root)
     content, err = _goal_read_file_text(candidate)
     if err:
         return "", err
@@ -3332,6 +3355,7 @@ def goal_command_text(  # noqa: C901
     raw_command: str,
     goals_path: Path | None = None,
     goal_confirm: GoalChangeConfirm | None = None,
+    root: Path | None = None,
 ) -> str:
     """#goal 03: /goal <objective>|status|pause|resume|clear|edit <objective>——线程级持久目标（goals.json 跨重启持久）。
 
@@ -3371,7 +3395,7 @@ def goal_command_text(  # noqa: C901
         if not new_objective:
             return _GOAL_USAGE
         if new_objective.startswith("@"):
-            new_objective, file_err = _goal_objective_from_file(new_objective)
+            new_objective, file_err = _goal_objective_from_file(new_objective, root)
             if file_err:
                 return file_err
         return _goal_edit_run(goals_path, thread_id, new_objective)
@@ -3433,7 +3457,7 @@ def goal_command_text(  # noqa: C901
     objective = rest.strip()
     # #407: objective 以 @ 开头 → 从 UTF-8 文件读入（≤4000 字符；失败提示、不写盘）
     if objective.startswith("@"):
-        objective, file_err = _goal_objective_from_file(objective)
+        objective, file_err = _goal_objective_from_file(objective, root)
         if file_err:
             return file_err
     if not objective:
@@ -3517,6 +3541,7 @@ def goal_kick_prompt(  # noqa: C901
     goals_path: Path | None = None,
     goal_confirm: GoalChangeConfirm | None = None,
     dispatch_text: str | None = None,
+    root: Path | None = None,
 ) -> str | None:
     """#goal diagnosing-bugs 修复：/goal create & resume 的链重启手柄（纯只读，调用方在
     dispatch 已写盘后调用——paused→active 已生效可读；#33 起终态 create 已自动建新目标，
@@ -3555,7 +3580,7 @@ def goal_kick_prompt(  # noqa: C901
             return None
         if new_objective.startswith("@"):
             # #407: 文件读入失败 → dispatch 已给提示、目标未变更，不注入变更轮
-            new_objective, file_err = _goal_objective_from_file(new_objective)
+            new_objective, file_err = _goal_objective_from_file(new_objective, root)
             if file_err:
                 return None
         goal = g.goal_status(path=goals_path, thread_id=thread_id)
@@ -3577,7 +3602,7 @@ def goal_kick_prompt(  # noqa: C901
     new_objective = raw_command[len("/goal"):].strip()
     if new_objective.startswith("@"):
         # #407: create 面 @文件 → 与 dispatch 同法读入后再比对（读失败 → fail-closed 不 kick）
-        new_objective, _file_err = _goal_objective_from_file(new_objective)
+        new_objective, _file_err = _goal_objective_from_file(new_objective, root)
         if _file_err:
             return None
     is_resume = len(parts) == 2 and parts[1].lower() == "resume"
@@ -3628,11 +3653,18 @@ def goal_confirm_if_goal(
     return GoalChangeConfirm(ask=ask) if is_goal_command(text) else None
 
 
-def init_project() -> str:
-    """生成 {project_root}/AGENTS.md 项目指令草稿（确定性扫描，非 LLM）；已存在则不覆盖。"""
+def init_project(
+    target_root: Path | None = None, source: str = "启动目录发现（jarvis.json 向上查找）"
+) -> str:
+    """生成 {root}/AGENTS.md 项目指令草稿（确定性扫描，非 LLM）；已存在则不覆盖。
+
+    target_root = 会话绑定项目根（dispatch 传 permission_state["project_root"]）；
+    None 回落进程全局（单项目 CLI/TUI 与旧测试）。文案附根来源行（对标 codex 报错带 workspace root）。"""
     from src import project_init
 
-    return project_init.init_project_instructions(project_root())
+    root = Path(target_root) if target_root is not None else project_root()
+    text = project_init.init_project_instructions(root)
+    return f"{text}\n当前项目根: {root}（判定来源: {source}）"
 
 
 def dispatch_command(  # noqa: C901
@@ -3653,6 +3685,9 @@ def dispatch_command(  # noqa: C901
     """
     parts = command.split()
     cmd = parts[0]
+    # 会话绑定项目根：permission_state["project_root"] 优先（三前端 runtime 构造时写入、
+    # 每轮同步）；进程全局仅单项目入口回落（GUI 多项目下全局会被裸 load_config() 踩偏）。
+    root, root_src = _session_root(permission_state)
 
     if cmd == "/sessions":
         return list_sessions(agent), None, None
@@ -3660,7 +3695,7 @@ def dispatch_command(  # noqa: C901
         if len(parts) > 2:
             return "用法: /delete-session [thread_id]", None, None
         target = parts[1] if len(parts) == 2 else thread_id
-        text, new_thread = delete_session(agent, target, thread_id)
+        text, new_thread = delete_session(agent, target, thread_id, root)
         return text, new_thread, None
     if cmd == "/copy-session":
         return copy_session_id_text(thread_id), None, None
@@ -3711,19 +3746,19 @@ def dispatch_command(  # noqa: C901
     if cmd == "/undo":
         if len(parts) > 1:
             return "用法: /undo（无参）；自动快照可用时 = 文件+会话回退到上一快照（/redo 恢复）", None, None
-        return undo(agent, thread_id, 1), None, None
+        return undo(agent, thread_id, 1, root), None, None
     if cmd == "/redo":
         if len(parts) > 1:
             return "用法: /redo（无参）；恢复上一次 /undo（文件+会话）", None, None
-        return redo(agent, thread_id), None, None
+        return redo(agent, thread_id, root), None, None
     if cmd == "/snapshot":
-        return snapshot(agent, thread_id), None, None
+        return snapshot(agent, thread_id, root), None, None
     if cmd == "/snapshots":
-        return list_snapshots(), None, None
+        return list_snapshots(root), None, None
     if cmd == "/diff":
         if len(parts) > 2:
             return "用法: /diff [file]", None, None
-        return diff_review(parts[1] if len(parts) == 2 else None), None, None
+        return diff_review(parts[1] if len(parts) == 2 else None, root), None, None
     if cmd == "/rollback":
         if len(parts) != 2:
             return (
@@ -3738,7 +3773,7 @@ def dispatch_command(  # noqa: C901
                 vp = load_config().vault_path
             except Exception:
                 vp = None
-        return rollback(agent, thread_id, parts[1], vp), None, None
+        return rollback(agent, thread_id, parts[1], vp, root), None, None
     if cmd == "/reload-schedules":
         if sched is None:
             return "调度器未启动，无法重载", None, None
@@ -3880,7 +3915,7 @@ def dispatch_command(  # noqa: C901
     if cmd == "/proxy-log":
         return proxy_log_text(permission_state, thread_id, command, rich=rich), None, None
     if cmd == "/goal":
-        return goal_command_text(thread_id, command, goal_confirm=goal_confirm), None, None
+        return goal_command_text(thread_id, command, goal_confirm=goal_confirm, root=root), None, None
     if cmd == "/worktree":
         from src.worktrees import worktree_command_text
 
@@ -3900,7 +3935,7 @@ def dispatch_command(  # noqa: C901
             return text, new_thread, None
         return "用法: /side | /side close（关闭即删除 side 会话）", None, None
     if cmd == "/init":
-        return init_project(), None, None
+        return init_project(root, root_src), None, None
     if cmd == "/profiles":
         from src.profiles.diagnostics import profiles_cli
 
@@ -3923,7 +3958,7 @@ def dispatch_command(  # noqa: C901
         if len(targets) > 1:
             return "用法: /archive [序号或 thread_id] [--yes]", None, None
         text, new_thread = archive_session(
-            agent, thread_id, targets[0] if targets else None, confirm=bool(flags)
+            agent, thread_id, targets[0] if targets else None, confirm=bool(flags), root=root
         )
         return text, new_thread, None
     if cmd == "/usage":

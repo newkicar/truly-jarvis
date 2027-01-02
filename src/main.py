@@ -109,7 +109,7 @@ def _run_session(agent, thread_id: str, sched=None, permission_state: dict | Non
                 # 以续跑 prompt 立即重开一轮（不打印 prompt 原文——回合内 _cli_goal_step 会打印目标行）
                 kick = commands.goal_kick_prompt(
                     thread_id, user_input, goal_confirm=goal_confirm,
-                    dispatch_text=text,
+                    dispatch_text=text, root=config.project_root,
                 )
                 if kick is not None:
                     _stream_turn(agent, thread_id, kick, permission_state, config)

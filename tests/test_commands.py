@@ -329,7 +329,7 @@ def test_dispatch_delete_session_command(monkeypatch, tmp_path):
     monkeypatch.setattr(
         commands,
         "delete_session",
-        lambda agent, target, current: (f"deleted {target}", None),
+        lambda agent, target, current, root=None: (f"deleted {target}", None),
     )
 
     text, new_thread, replay = commands.dispatch_command(
