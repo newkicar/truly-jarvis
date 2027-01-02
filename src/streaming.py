@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from src import commands, resilience, usage
@@ -1282,6 +1283,26 @@ def _turn_outcome(
     return TurnOutcome(ok, why, state.tool_call_count["n"], usage, termination_source)
 
 
+def _turn_session_root(state: "_TurnState") -> Path | None:
+    """#433: 当前回合会话绑定的项目根（None = 回合上下文无根）。
+
+    取值链（纯回合上下文，不引入新的进程全局依赖、不写 set_runtime_project_root）：
+    1. ``state.project_root``——run_agent_turn 显式入参（GUI=rt.config.project_root /
+       TUI=app._workspace_root() / CLI=config.project_root，三前端均已传）；
+    2. ``state.permission_state["project_root"]``——runtime 构造时
+       build_permission_interrupts 写入、_bind_turn_context → sync_permission_context
+       每轮同步（与 commands._state_root 同一判定源）。
+
+    两者皆无 → None：调用方回落旧版无根裸读（进程全局根仅作回落、绝不回写；
+    CLI/TUI 单项目与旧测试语义逐字节不变）。对标 codex thread cwd /
+    opencode InstanceState context：项目根是会话绑定属性，不是进程可变全局。
+    """
+    if state.project_root is not None:
+        return Path(state.project_root)
+    root = (state.permission_state or {}).get("project_root")
+    return Path(root) if root is not None else None
+
+
 def _auto_snapshot_turn(state: _TurnState) -> None:
     """#361: 回合边界自动快照（fresh user turn 才拍；replay/HITL resume 轮不拍）。
 
@@ -1295,15 +1316,20 @@ def _auto_snapshot_turn(state: _TurnState) -> None:
 
     新回合开始同时作废该线程 undo/redo 栈（用户继续前进，/redo 语义失效）。
     失败只 warn 不抛：自动快照是增强层，任何异常不得吞掉用户回合。
+
+    #433: snapshot.auto / git 目录 / checkpoint_keep 三者均取**回合会话绑定根**
+    （_turn_session_root；GUI 多项目下不再读进程全局根——全局根可能是另一项目的根，
+    导致读错配置 + commit 进错误 git 仓库）；无根回落旧版无根裸读，逐字节一致。
     """
     if state.user_input is None or state.checkpoint_id is not None:
         return  # 非交互回合（HITL resume 复用入口）或 replay 轮：不拍
     try:
-        if not commands.snapshot_auto_enabled():
+        root = _turn_session_root(state)
+        if not commands.snapshot_auto_enabled(root):
             return
         from src import time_travel
 
-        root = commands.project_root()
+        git_root = root if root is not None else commands.project_root()
         head = state.agent.get_state(commands.thread_config(state.thread_id))
         head_cid = (
             (getattr(head, "config", None) or {}).get("configurable") or {}
@@ -1311,11 +1337,11 @@ def _auto_snapshot_turn(state: _TurnState) -> None:
         if not head_cid:
             return
         row = time_travel.auto_snapshot(
-            root,
+            git_root,
             state.thread_id,
             head_cid,
             marker=time_travel.MARKER_AUTO,
-            keep=commands.checkpoint_keep(),
+            keep=commands.checkpoint_keep(root),
         )
         commands.invalidate_undo_layer(state.thread_id)
         status_cb = state.callbacks.get("on_status")
@@ -1590,7 +1616,11 @@ def _handle_stream_exception(state: _TurnState, exc: Exception) -> None:
     if _try_image_fallback(state, exc):
         return
     if _auto_compact_applies(state, exc):
-        compact_result = commands.compact(state.agent, state.thread_id)
+        # #433: permission_state 透传 _compact_token_budget（会话绑定读 context_limit，
+        # GUI 多项目不裸读进程全局配置；None = 旧无根路径逐字节不变）。
+        compact_result = commands.compact(
+            state.agent, state.thread_id, permission_state=state.permission_state
+        )
         state.auto_compact_used += 1
         if compact_result.startswith("已压缩上下文"):
             status_cb = state.callbacks.get("on_status") or state.on_fallback_message

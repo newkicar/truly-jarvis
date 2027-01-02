@@ -114,18 +114,25 @@ class TimeTravelDialog(QDialog):
     def _snapshot(self) -> None:
         agent = self.presenter.runtime.agent
         tid = self.tid
+        root = self.presenter.runtime.config.project_root  # #433: 会话绑定根
 
         def _run() -> str:
-            return commands.snapshot(agent, tid)
+            return commands.snapshot(agent, tid, root=root)
 
         self.presenter.run_command(_run, tid)
 
     def _list_snapshots(self) -> None:
-        text = commands.list_snapshots()
+        # #433: 会话绑定根（GUI 多项目快照清单读对项目的 git 目录）
+        text = commands.list_snapshots(
+            root=self.presenter.runtime.config.project_root
+        )
         self._show_text("文件快照", text)
 
     def _diff_review(self) -> None:
-        text = commands.diff_review()
+        # #433: 会话绑定根（变更审查基线取对项目的快照行）
+        text = commands.diff_review(
+            root=self.presenter.runtime.config.project_root
+        )
         self._show_text("变更审查", text)
 
     def _compact(self) -> None:
@@ -134,7 +141,12 @@ class TimeTravelDialog(QDialog):
         guide = self.guide_edit.text().strip() or None
 
         def _run() -> str:
-            return commands.compact(agent, tid, guide)
+            # #433: permission_state 透传（#427 seam：token 预算会话绑定读，
+            # GUI 多项目不裸读进程全局配置）
+            return commands.compact(
+                agent, tid, guide,
+                permission_state=self.presenter.runtime.permission_state,
+            )
 
         self.presenter.run_command(_run, tid)
 
