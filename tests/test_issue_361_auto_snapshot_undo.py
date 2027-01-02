@@ -163,7 +163,9 @@ def _patch_root(monkeypatch, root: Path) -> None:
 
 
 def _force_snapshot_auto(monkeypatch, on: bool) -> None:
-    monkeypatch.setattr(commands, "snapshot_auto_enabled", lambda: on)
+    # #428: snapshot_auto_enabled 增加可选 root 参（会话绑定）；lambda 收 *a/**k 保持
+    # seam 签名兼容（断言不变，仅适配调用形态）。
+    monkeypatch.setattr(commands, "snapshot_auto_enabled", lambda *a, **k: on)
 
 
 # ---------------------------------------------------------------- AC1: 自动快照触发

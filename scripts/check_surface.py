@@ -65,6 +65,7 @@ SURFACE_MANIFEST: dict[str, tuple[str, ...]] = {
         "tests/test_slash_completion.py",
         "tests/test_undo.py",
         "tests/test_side.py",
+        "tests/test_issue_428_scoped_keep_cache.py",
     ),
     # GUI 装配面（GuiPresenter / GuiRuntime / build_runtime / _wire_bg_registry）
     "src/gui/runtime.py": (

@@ -36,33 +36,64 @@ def thread_config(thread_id: str, checkpoint_id: str | None = None) -> dict:
 
 
 # #143: checkpoint 保留策略（execution.checkpoint_keep，GC 保留最近 N 个边界点）。
-# 惰性读 config + 进程内缓存：本模块被 CLI/TUI/GUI 共用于启动前路径，避免顶部
-# 触发 load_config；异常回落默认 50，永不阻断命令分发。
-_CHECKPOINT_KEEP_CACHE: int | None = None
+# #428: 缓存按项目根键控（dict，键 = resolve 后的 Path 或无根哨兵）——GUI 多项目下
+# 各项目值互不污染（旧实现为进程级单值，先读的项目值永久生效）；无根读取走哨兵键，
+# 等价旧进程级单值语义（单项目 CLI/TUI 零回归）。键控经 resolve 归一大小写/分隔符/
+# `.`/`..` 段（RULES path-compare-normalize）。
+# 惰性读 config：本模块被 CLI/TUI/GUI 共用于启动前路径，避免顶部触发 load_config；
+# 异常回落默认 50，永不阻断命令分发。
+_CHECKPOINT_KEEP_CACHE: dict = {}
+_UNROOTED_CACHE_KEY = object()  # 无根 legacy 裸读的缓存键（非 Path，不与任何项目根碰撞）
 
 
-def checkpoint_keep() -> int:
-    global _CHECKPOINT_KEEP_CACHE
-    if _CHECKPOINT_KEEP_CACHE is not None:
-        return _CHECKPOINT_KEEP_CACHE
+def _keep_cache_key(root: Path | None):
+    """checkpoint_keep 缓存键：root 给出 → resolve 归一路径；无根 → 哨兵。"""
+    if root is None:
+        return _UNROOTED_CACHE_KEY
+    try:
+        return Path(root).resolve()
+    except OSError:
+        return Path(root)
+
+
+def checkpoint_keep(root: Path | None = None) -> int:
+    """#143/#428: execution.checkpoint_keep（按项目根缓存）。
+
+    root 给出（会话绑定，#427 纯读 seam sync_runtime=False）→ 读该项目 jarvis.json、
+    按根键控缓存、不踩进程全局根；缺省 → 旧版无根裸读回落（逐字节一致，缓存走哨兵键）。
+    异常回落默认 50，永不阻断命令分发。
+    """
+    key = _keep_cache_key(root)
+    cached = _CHECKPOINT_KEEP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    value = 50
     try:
         from src.config import load_config
 
-        _CHECKPOINT_KEEP_CACHE = int(load_config().execution_checkpoint_keep)
+        if root is not None:
+            cfg = load_config(project_root=Path(root), sync_runtime=False)
+        else:
+            cfg = load_config()
+        value = int(cfg.execution_checkpoint_keep)
     except Exception:  # noqa: BLE001
-        _CHECKPOINT_KEEP_CACHE = 50
-    return _CHECKPOINT_KEEP_CACHE
+        value = 50
+    _CHECKPOINT_KEEP_CACHE[key] = value
+    return value
 
 
-def snapshot_auto_enabled() -> bool:
-    """#361: 回合边界自动快照开关（jarvis.json snapshot.auto，缺省 True）。
+def snapshot_auto_enabled(root: Path | None = None) -> bool:
+    """#361/#428: 回合边界自动快照开关（jarvis.json snapshot.auto，缺省 True）。
 
-    不缓存（undo/回合入口低频调用；缓存会毒化测试）。配置读取失败（缺 .env 等）
-    → False（保守回落消息层撤回语义，不在诊断不可用时做文件回退）。
+    不缓存（undo/回合入口低频调用；缓存会毒化测试）。#428：root 给出（会话绑定）→
+    sync_runtime=False 纯读、不踩进程全局根；缺省 → 旧版无根裸读回落。配置读取失败
+    （缺 .env 等）→ False（保守回落消息层撤回语义，不在诊断不可用时做文件回退）。
     """
     try:
         from src.config import load_config
 
+        if root is not None:
+            return bool(load_config(project_root=Path(root), sync_runtime=False).snapshot_auto)
         return bool(load_config().snapshot_auto)
     except Exception:  # noqa: BLE001
         return False
@@ -348,7 +379,7 @@ def _rollback_resolve(
             )
         return None, (
             f"无效序号 {raw}：当前会话有 {len(checkpoints)} 个边界点"
-            f"（GC 策略仅保留最近 {checkpoint_keep()} 个）。该点可能已被 GC 清理；"
+            f"（GC 策略仅保留最近 {checkpoint_keep(root)} 个）。该点可能已被 GC 清理；"
             "/snapshots 查看是否仍留有文件快照记录"
         )
     exact, prefix_matches = _live_checkpoint_matches(agent, thread_id, raw)
@@ -385,7 +416,7 @@ def _rollback_mapping_match(raw: str, root: Path | None = None) -> tuple[str | N
     if status in ("exact", "unique") and commit is not None:
         return None, (
             f"checkpoint {raw} 已不在会话历史（GC 清理；策略仅保留最近 "
-            f"{checkpoint_keep()} 个边界点），未执行回退。"
+            f"{checkpoint_keep(root)} 个边界点），未执行回退。"
             f"文件快照记录仍在: commit {commit[:10]}（/snapshots 可查）。"
             f"如需手动恢复项目文件: git reset --hard {commit[:10]}"
             "（会话层不可用，checkpoint 已清理）"
@@ -1375,7 +1406,8 @@ def continue_most_recent(agent) -> str | None:
     return main_tids[0] if main_tids else None
 
 
-def list_history(agent, thread_id: str) -> str:
+def list_history(agent, thread_id: str, root: Path | None = None) -> str:
+    """#428: root = 会话绑定项目根（checkpoint_keep 文案按根读取；缺省 = 旧无根回落）。"""
     checkpoints = boundary_checkpoints(agent, thread_id)
     if not checkpoints:
         return "（暂无历史）"
@@ -1408,7 +1440,7 @@ def list_history(agent, thread_id: str) -> str:
         lines.append(f"  {i}. [{src:5s}] {label:<60} {short}")
     last = len(checkpoints)
     lines.append(f"   → /replay {last} 或 /fork {last}（也可用短 id / 完整 id）")
-    lines.append(f"   注：GC 保留策略只保留最近 {checkpoint_keep()} 个边界点，更早的已自动清理")
+    lines.append(f"   注：GC 保留策略只保留最近 {checkpoint_keep(root)} 个边界点，更早的已自动清理")
     lines.append(
         "   注：input 边界=该轮提问瞬间（用户消息自其后第一个 checkpoint 起生效）；"
         "末轮未结束时标签回落上一轮，/replay 会从该边界重跑"
@@ -1416,13 +1448,18 @@ def list_history(agent, thread_id: str) -> str:
     return "\n".join(lines)
 
 
-def prepare_replay(agent, thread_id: str, checkpoint_id: str) -> tuple[str | None, str | None]:
-    """解析 /replay 目标 checkpoint。返回 (error_message, full_checkpoint_id)。"""
+def prepare_replay(
+    agent, thread_id: str, checkpoint_id: str, root: Path | None = None
+) -> tuple[str | None, str | None]:
+    """解析 /replay 目标 checkpoint。返回 (error_message, full_checkpoint_id)。
+
+    #428: root = 会话绑定项目根（无效序号文案的 checkpoint_keep 按根读取）。
+    """
     full_id = resolve_checkpoint_id(agent, thread_id, checkpoint_id)
     if full_id is None:
         if checkpoint_id.strip().isdigit():
             n = len(boundary_checkpoints(agent, thread_id))
-            return f"重跑失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点；GC 策略仅保留最近 {checkpoint_keep()} 个边界点）", None
+            return f"重跑失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点；GC 策略仅保留最近 {checkpoint_keep(root)} 个边界点）", None
         return f"重跑失败: 找不到 checkpoint {checkpoint_id}", None
     return None, full_id
 
@@ -1457,14 +1494,17 @@ def completed_turn_checkpoint(agent, thread_id: str, checkpoint_id: str):
     return end
 
 
-def fork(agent, thread_id: str, checkpoint_id: str):  # noqa: C901
-    """从指定 checkpoint 分叉出新分支，返回 (提示文本, 新 thread_id 或 None)。"""
+def fork(agent, thread_id: str, checkpoint_id: str, root: Path | None = None):  # noqa: C901
+    """从指定 checkpoint 分叉出新分支，返回 (提示文本, 新 thread_id 或 None)。
+
+    #428: root = 会话绑定项目根（无效序号文案的 checkpoint_keep 按根读取）。
+    """
     base = thread_config(thread_id)
     full_id = resolve_checkpoint_id(agent, thread_id, checkpoint_id)
     if full_id is None:
         if checkpoint_id.strip().isdigit():
             n = len(boundary_checkpoints(agent, thread_id))
-            return f"分叉失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点；GC 策略仅保留最近 {checkpoint_keep()} 个边界点）", None
+            return f"分叉失败: 无效序号「{checkpoint_id}」（当前共 {n} 个边界点；GC 策略仅保留最近 {checkpoint_keep(root)} 个边界点）", None
         return f"分叉失败: 找不到 checkpoint {checkpoint_id}", None
     try:
         target = None
@@ -1763,7 +1803,7 @@ def undo(agent, thread_id: str, n: int = 1, root: Path | None = None) -> str:
     「没有可撤回的消息」= 空白无目标；其余文案（含「撤回失败」）= 失败。
     UI 仅在成功且 last_user_input 非空时回填输入框。
     """
-    if snapshot_auto_enabled():
+    if snapshot_auto_enabled(root):
         if thread_id in _UNDO_LAYERS:
             return "本会话已回退到上一快照；/redo 恢复，或开始新回合后再 /undo"
         text = _undo_snapshot(agent, thread_id, root)
@@ -3749,18 +3789,18 @@ def dispatch_command(  # noqa: C901
         mcp_tools = load_mcp_tools(cfg.mcps)
         return format_doctor_report(cfg, agent, thread_id, mcp_tool_count=len(mcp_tools)), None, None
     if cmd == "/history":
-        return list_history(agent, thread_id), None, None
+        return list_history(agent, thread_id, root), None, None
     if cmd == "/replay":
         if len(parts) != 2:
             return "用法: /replay <checkpoint_id>", None, None
-        err, full_id = prepare_replay(agent, thread_id, parts[1])
+        err, full_id = prepare_replay(agent, thread_id, parts[1], root)
         if err:
             return err, None, None
         return None, None, full_id
     if cmd == "/fork":
         if len(parts) != 2:
             return "用法: /fork <checkpoint_id>（序号 / 短 id / 完整 id；/history 查清单）", None, None
-        text, new_thread = fork(agent, thread_id, parts[1])
+        text, new_thread = fork(agent, thread_id, parts[1], root)
         return text, new_thread, None
     if cmd == "/undo":
         if len(parts) > 1:
