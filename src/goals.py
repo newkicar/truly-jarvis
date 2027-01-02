@@ -11,7 +11,9 @@
 - continuation_decision 为纯函数（续跑判定唯一事实源，#302 收口）；turn 鸭子类型
   （.outcome/.tool_calls_count/.last_usage），与 streaming.TurnOutcome 结构兼容但本模块
   不 import streaming。ctx 约定：{"thread_id": str, "plan_mode": bool,
-  "pending_interrupt": bool, "empty_turn_count": int}，缺键视为 False/空。
+  "pending_interrupt": bool, "empty_turn_count": int, "bg_inflight": list[str]}，
+  缺键视为 False/空（#405 bg_inflight = 在途后台子代理名清单，非空 → 续跑
+  prompt 附等待明示）。
 - 收口：after_turn（文件尾「回合后收口」区）把 判定→记账→预算终态标记
   序列统一成单一入口（CLI/TUI/GUI 三前端只做薄适配：入队/打印/重投留在
   适配器），active 门控记账+出 prompt，预算终态标记无门控。
@@ -505,6 +507,12 @@ class Goal:
     # #404: 上一份进度汇报（同格式；新汇报落盘时旧最新降级到此——只保留最新 +
     # 上一份，不建历史流水存储，历史归 #407）
     progress_prev: str | None = None
+    # #405: token 构成记账——main_tokens = 主代理事件流路径（after_turn last_usage），
+    # sub_tokens = 流外子代理路径（后台子代理任务 / verify 审计，registry/runner 记账）。
+    # 两桶各自记实际消耗（不钳）；tokens_used 仍为钳顶后的总量（钳顶时两桶之和可大于它，
+    # 构成行展示真实消耗）。仅在 >0 时写键（旧记录/默认 goal 序列化零漂移）。
+    main_tokens: int = 0
+    sub_tokens: int = 0
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -526,6 +534,11 @@ class Goal:
             ],
         )
         d["tokens_used"] = self.tokens_used
+        # #405: 构成桶仅 >0 写键（同 active_seconds 纪律——无数据零漂移）
+        if self.main_tokens:
+            d["main_tokens"] = self.main_tokens
+        if self.sub_tokens:
+            d["sub_tokens"] = self.sub_tokens
         _put_opt(
             d,
             [
@@ -571,6 +584,8 @@ class Goal:
             if d.get("token_budget") is not None
             else None,
             tokens_used=_as_int(d.get("tokens_used", 0), 0),
+            main_tokens=_as_int(d.get("main_tokens", 0), 0),
+            sub_tokens=_as_int(d.get("sub_tokens", 0), 0),
             time_budget=_as_int(d.get("time_budget"), 0)
             if d.get("time_budget") is not None
             else None,
@@ -1272,18 +1287,29 @@ def goal_note_pending_approval(path: Path | None = None, thread_id: str = "") ->
     return Goal.from_dict(out[-1], thread_id)
 
 
-def goal_note_tokens(path: Path | None = None, thread_id: str = "", delta: int | float = 0) -> Goal:
+def goal_note_tokens(
+    path: Path | None = None,
+    thread_id: str = "",
+    delta: int | float = 0,
+    *,
+    source: str = "main",
+) -> Goal:
     """#24: token 记账（事件级汇总含子代理 LLM 调用）：tokens_used += delta（有预算时钳顶）。
 
     范式同 goal_note_stop_reason（纯追加字段，不改 status/turns_used）。
     - delta=int(delta) 失败 -> GoalError（消息带指引）；负数/零 -> no-op 不写盘
     - 记录缺 token_budget 键（旧记录）视为 0=不钳
     - 无记录 -> NoGoalError；终态 -> TerminalGoalError；非 active（paused）-> GoalError
+    - #405: source ∈ {"main", "sub"}——构成桶记账（main=主代理事件流 / sub=流外子代理：
+      后台任务与 verify 审计）；两桶记实际消耗不钳，tokens_used 钳顶口径不变；
+      非法 source -> GoalError（代码级契约错误，响亮失败）
     """
     try:
         d = int(delta)
     except (TypeError, ValueError):
         raise GoalError("token delta 非数字（" + repr(delta) + "）；传整数 delta 或省略")
+    if source not in ("main", "sub"):
+        raise GoalError("token source 非法（" + repr(source) + "）；仅支持 main/sub")
     d = max(0, d)
     out: list[dict] = []
 
@@ -1298,6 +1324,9 @@ def goal_note_tokens(path: Path | None = None, thread_id: str = "", delta: int |
         used = _as_int(rec.get("tokens_used", 0), 0)
         b = _as_int(rec.get("token_budget", 0), 0)
         rec["tokens_used"] = min(used + d, b) if b > 0 else used + d
+        # #405: 构成桶记实际消耗不钳（tokens_used 钳顶口径不变；source 校验已外提到护栏前）
+        bucket = "sub_tokens" if source == "sub" else "main_tokens"
+        rec[bucket] = _as_int(rec.get(bucket, 0), 0) + d
         goals[thread_id] = rec
         out.append(rec)
         return True
@@ -1358,6 +1387,64 @@ def goal_note_progress(
     note_progress_reported(thread_id, goal.goal_id)
     _PROGRESS_STREAKS.setdefault(str(thread_id), {})[goal.goal_id] = 0
     return goal
+
+
+def goal_tokens_composition(goal: Goal | None) -> str:
+    """#405: token 构成行（「主代理 X + 子代理 Y」）；无构成数据返回 ""（展示端跳过）。
+
+    数据门 = sub_tokens > 0：子代理记账（后台任务/verify 审计）存在时才区分构成；
+    纯主代理消耗（旧记录/未派活）不显示——展示面零漂移。
+    """
+    if goal is None or goal.sub_tokens <= 0:
+        return ""
+    return "主代理 {0} + 子代理 {1}".format(goal.main_tokens, goal.sub_tokens)
+
+
+# ---------------------------------------------------------------- #405 在途后台子代理台账
+#
+# 内存台账（main_tid -> {task_id: 子代理名}）：BackgroundTaskRegistry.submit 登记、
+# _finalize 清除（含取消早退路径）；continuation_decision 经 ctx["bg_inflight"] 读取，
+# 有在途任务时续跑 prompt 附「等待明示」（bg_wait_note）——防续跑轮重复派发同类任务。
+# 纪律同 _COMPACTION_NOTED：仅内存、thread 作用域、生产不主动回收；进程重启即清空
+# （在途任务线程同样不存活，台账与事实一致）。
+
+
+_BG_INFLIGHT: dict[str, dict[str, str]] = {}
+
+
+def note_bg_task(thread_id: str, task_id: str, subagent_name: str = "") -> None:
+    """登记一个在途后台子代理任务（#405；registry.submit 调用）。"""
+    tid = str(thread_id or "")
+    if not tid or not str(task_id or ""):
+        return
+    _BG_INFLIGHT.setdefault(tid, {})[str(task_id)] = str(subagent_name or "")
+
+
+def clear_bg_task(thread_id: str, task_id: str) -> None:
+    """清除一个已终结后台任务的在途登记（#405；registry._finalize 调用，幂等）。"""
+    tid = str(thread_id or "")
+    entry = _BG_INFLIGHT.get(tid)
+    if entry is None:
+        return
+    entry.pop(str(task_id or ""), None)
+    if not entry:
+        _BG_INFLIGHT.pop(tid, None)
+
+
+def bg_inflight_names(thread_id: str) -> list[str]:
+    """该会话在途后台子代理名清单（#405；排序去重——prompt 文本稳定可测）。"""
+    entry = _BG_INFLIGHT.get(str(thread_id or ""))
+    if not entry:
+        return []
+    return sorted({name for name in entry.values() if str(name).strip()})
+
+
+def clear_bg_inflight(thread_id: str | None = None) -> None:
+    """清在途台账：thread_id=None 全清；否则仅清该会话。用于测试清理；生产不主动回收。"""
+    if thread_id is None:
+        _BG_INFLIGHT.clear()
+    else:
+        _BG_INFLIGHT.pop(str(thread_id), None)
 
 
 # ---------------------------------------------------------------- 触发判定（纯函数）
@@ -1502,6 +1589,19 @@ def progress_request_nudge(goal: Goal | None, ctx: dict | None) -> str | None:
     )
 
 
+def bg_wait_note(names) -> str:
+    """#405: 有在途后台子代理任务时的续跑等待明示（附续跑 prompt 尾部）。
+
+    不改续跑纪律文案本身（continuation_prompt 原文不动），只附在途事实与
+    「不要重复派活」指令——任务结果由 registry 经 jump_in 自动注入主会话。
+    """
+    shown = "、".join(str(n) for n in names if str(n).strip()) or "（未标注）"
+    return (
+        f"[等待后台子代理] 本会话有在途后台子代理任务（{shown}），结果会自动注入本会话；"
+        "不要重复派发同类任务；本轮只核对已完成条目并汇报现状，待结果注入后再继续。"
+    )
+
+
 def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> ContinuationDecision:  # noqa: C901
     """续跑判定唯一事实源（#302 D2 收口）：给出 kind + prompt + new_turns_used。"""
     ctx = ctx or {}
@@ -1547,6 +1647,10 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
     nudge = progress_request_nudge(goal, ctx)
     if nudge:
         prompt = prompt + "\n" + nudge
+    # #405: 在途后台子代理 → 等待明示（防续跑轮重复派活；结果由 jump_in 自动注入）
+    bg_names = [str(n) for n in (ctx.get("bg_inflight") or []) if str(n).strip()]
+    if bg_names:
+        prompt = prompt + "\n" + bg_wait_note(bg_names)
     return ContinuationDecision("continuation", prompt=prompt, new_turns_used=next_used)
 
 
@@ -1867,6 +1971,8 @@ def after_turn(  # noqa: C901
             "empty_turn_count": empty_count,
             "progress_streak": progress_count,
             "progress_every_turns": progress_every_turns,
+            # #405: 在途后台子代理名清单（内存台账；有在途 → 续跑 prompt 附等待明示）
+            "bg_inflight": bg_inflight_names(thread_id),
         },
     )
     prompt: str | None = None
@@ -1880,6 +1986,8 @@ def after_turn(  # noqa: C901
     if _budget_mark_text(user_input).startswith("[目标预算耗尽 "):
         budget_marked = _bookkeep(goal_mark_budget_exhausted, thread_id=thread_id)
     # #24: token 记账（事件级汇总，last_usage 由 streaming 跨 HITL resume 轮累积）
+    # #405: 主流水线路径记 source="main"（构成桶主代理）；流外子代理消耗
+    # （后台任务/审计）由 src.background_subagents / src.goal_tools 记 source="sub"
     lu = getattr(turn, "last_usage", None)
     if isinstance(lu, dict) and active and goal is not None and goal.status == GOAL_ACTIVE:
         try:
@@ -1887,7 +1995,9 @@ def after_turn(  # noqa: C901
         except (TypeError, ValueError):
             tdelta = 0
         if tdelta > 0:
-            _bookkeep(goal_note_tokens, thread_id=thread_id, delta=tdelta)
+            # #410: 经 _bookkeep（StaleGoalVersion warning 留痕跳过；GoalError 族吞没）；
+            # #405: source="main" 显式（构成桶主代理；缺省同值，显式表意）
+            _bookkeep(goal_note_tokens, thread_id=thread_id, delta=tdelta, source="main")
     # #24 防死循环：token 耗尽是稳定态——收尾轮标记终态后 decision 仍为 budget，
     # 若 prompt 重排则无限循环；终态已落盘即置 None（turns 流 budget_marked 时
     # decision 恒 none，零影响）。#401: 时间预算耗尽同构（成因=time 同样稳定）

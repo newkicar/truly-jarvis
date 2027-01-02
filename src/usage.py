@@ -23,6 +23,8 @@ __all__ = [
     "render_usage",
     "reset",
     "snapshot",
+    "usage_delta",
+    "usage_delta_from_messages",
     "usage_text",
 ]
 
@@ -89,6 +91,43 @@ def _cached_tokens(um: dict) -> int:
     if cr is not None:
         return _as_int(cr)
     return 0
+
+
+def usage_delta(um: dict) -> int:
+    """#405（自 streaming._usage_delta 原样迁入，公式单一出处）：per-LLM-call token delta。
+
+    = max(0, input - cached + output)；非数值回落 0（cached 取 input_token_details.cached_tokens）。
+    """
+
+    def _safe_int(value) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    inp = _safe_int(um.get("input_tokens"))
+    out_t = _safe_int(um.get("output_tokens"))
+    details = um.get("input_token_details")
+    cached = _safe_int(details.get("cached_tokens", 0)) if isinstance(details, dict) else 0
+    return max(0, inp - cached + out_t)
+
+
+def usage_delta_from_messages(messages, after: int = 0) -> int:
+    """#405: 消息列表第 ``after`` 位起全部 AI 消息的 token delta 总和（增量记账口径）。
+
+    后台子代理 / verify 审计的子线程 invoke 返回**全量历史** messages（checkpointer
+    累积），直接全量求和会在 resume 追问 / HITL 恢复重入时把旧消息重复计账——
+    调用方记住上次已计位置（after=len(上次messages)），只计新增尾部。
+    非 dict usage_metadata / 无 usage_metadata 的消息（Human/Tool）自然跳过。
+    """
+    total = 0
+    seq = list(messages or [])
+    start = after if isinstance(after, int) and after > 0 else 0
+    for msg in seq[start:]:
+        um = getattr(msg, "usage_metadata", None)
+        if isinstance(um, dict):
+            total += usage_delta(um)
+    return total
 
 
 def record(thread_id: str, label, um) -> None:
