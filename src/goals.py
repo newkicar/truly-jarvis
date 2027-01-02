@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -286,6 +287,88 @@ class EvidenceRequiredError(GoalError):
     """complete 未附审计证据。"""
 
 
+# ---------------------------------------------------------------- #410 并发护栏
+# /goal 子命令即时化后，命令 worker 线程（状态类子命令立即执行）与回合 worker 线程
+# （after_turn 记账/预算标记）会在同进程内并发写 goals.json（TUI/GUI 命令 worker ×
+# turn worker）；跨进程同理（~/.jarvis/goals.json 全局存储，TUI+GUI 可并跑）。
+# 护栏两道（#410 竞态契约「禁止静默覆盖」）：
+# - _GOALS_WRITE_LOCK（RLock）：同进程读-改-写串行化，命令写与记账写不再交错；
+# - 锁内 mutate 后重读盘比对 mutate 前记录全量快照：间隙内被其他进程改写 →
+#   携新快照重试一次；再撞 → StaleGoalVersion 显式失败（记账侧经 _bookkeep
+#   降级为 warning + 跳过——人类命令的写入存活，不得被记账静默覆盖）。
+# 注意：goal_pause/resume/block 不 bump goal_id（既有契约），纯 goal_id 比对抓不到
+# 这类并发写，故快照比对用记录全量内容（json 规范化序列化）。
+
+_GOALS_WRITE_LOCK = threading.RLock()
+
+
+def _canonical(obj) -> str:
+    """快照比对用规范化序列化（sort_keys 消除键序/缩进差异；int 墓碑与 dict 可区分）。"""
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True)
+
+
+def _guarded_mutate(
+    path: Path | None,
+    thread_id: str,
+    mutate,
+    *,
+    require_record: bool = True,
+):
+    """#410: goals.json 读-改-写串行化 + 乐观并发护栏（全部 mutator 的唯一写入口）。
+
+    mutate(goals, rec) -> bool 回调约定：
+    - goals = 刚读盘的原始顶层 dict（保留 int 墓碑等非 dict 值）；
+    - rec = 该线程当前记录（require_record=False 且无记录/墓碑时为 {}）；
+    - 回调负责把结果写回 goals[thread_id]（原地改 rec 或整体替换），返回 True；
+    - 返回 False = no-op 不写盘（如 goal_note_tokens delta==0）；
+    - 抛 GoalError 族（含 StaleGoalVersion）= 显式失败，立即透传不重试
+      （状态机拒绝不是并发冲突，重试没有意义）。
+    返回 mutate 后 goals[thread_id] 的最终值（调用方自行转 Goal；goal_clear 的
+    墓碑是 int，被删记录需回调内经闭包捕获）。require_record=True 时记录缺失/
+    墓碑 → NoGoalError（旧 _require_record 同款语义）。
+    """
+    target = _resolve_path(path)
+    with _GOALS_WRITE_LOCK:
+        for attempt in (0, 1):
+            goals = _load_raw_goals(target)
+            entry = goals.get(thread_id)
+            if require_record and not isinstance(entry, dict):
+                raise NoGoalError("该线程无 goal 记录，请先 /goal <objective> 创建")
+            before = _canonical(entry)
+            rec = entry if isinstance(entry, dict) else {}
+            if mutate(goals, rec) is False:
+                return rec
+            # 冲突检查：mutate 期间文件被其他进程改写（盘上条目 ≠ mutate 前快照）→
+            # 携新快照重试一次；第二次仍冲突 = 显式失败（禁止静默覆盖）
+            current = _load_raw_goals(target).get(thread_id)
+            if _canonical(current) != before:
+                if attempt == 0:
+                    continue
+                raise StaleGoalVersion(
+                    "goal 存储并发写冲突：变更期间文件被其他进程改写（已重试一次仍冲突）；"
+                    "请重试 /goal 命令"
+                )
+            _atomic_write(target, goals)
+            return goals.get(thread_id)
+
+
+def _bookkeep(fn, *args, **kwargs) -> bool:
+    """#410: after_turn best-effort 记账——成功 True；GoalError 族 False。
+
+    StaleGoalVersion（并发冲突，护栏内已重试一次仍撞）单独 warning 留痕：
+    记账跳过、人类命令的写入存活（禁止静默覆盖）；其余 GoalError（NoGoal/
+    Terminal 等）照旧吞没（存储异常时续跑链不断，既有契约）。
+    """
+    try:
+        fn(*args, **kwargs)
+        return True
+    except StaleGoalVersion as exc:
+        logging.warning("goal 记账跳过（并发写冲突，已重试仍冲突）: %s", exc)
+        return False
+    except GoalError:
+        return False
+
+
 def _as_int(value, default: int) -> int:
     """容错 int 转换（损坏记录不炸）。"""
     try:
@@ -466,14 +549,6 @@ def _load_raw_goals(path: Path | None) -> dict:
     return raw_map
 
 
-def _require_record(path: Path | None, thread_id: str) -> tuple[dict, dict, Path]:
-    goals = _load_raw_goals(path)
-    rec = goals.get(thread_id)
-    if not isinstance(rec, dict):
-        raise NoGoalError("该线程无 goal 记录，请先 /goal <objective> 创建")
-    return goals, rec, _resolve_path(path)
-
-
 def _check_version(rec: dict, expected_goal_id: int | None) -> None:
     """乐观版本校验：expected = 调用方所知"现存记录"的 goal_id（无记录视为 0）。"""
     if expected_goal_id is None:
@@ -486,7 +561,50 @@ def _check_version(rec: dict, expected_goal_id: int | None) -> None:
         )
 
 
-def goal_set(  # noqa: C901
+def _parse_budget(value: object, default: int | None, cap: int, label: str) -> int | None:
+    """#410: 预算/回合数参数解析（自 goal_set 拆出，降 C901）。
+
+    None → default；非数字 → warning 回落 default；数字 → 钳 [0, cap]。
+    """
+    if value is None:
+        return default
+    try:
+        return max(0, min(int(value), cap))
+    except (TypeError, ValueError):
+        logging.warning("goal_set %s 非数字，回落 %s: %r", label, default, value)
+        return default
+
+
+def _goal_set_goal_id(goals: dict, thread_id: str, expected_goal_id: int | None) -> int:
+    """#410: goal_set 写前状态校验 + goal_id 决议（自 goal_set 拆出，降 C901）。
+
+    无记录（含 int 墓碑）：expected 非 0 → StaleGoalVersion 显式失败；
+    goal_id = 墓碑 + 1（无墓碑 = 1）。已有记录：先乐观版本校验，再状态分流——
+    终态（动态 TERMINAL_STATUSES，#27 blocked/未知状态护栏均落入）→ TerminalGoalError；
+    非终态 → GoalExistsError（#34：交 commands.goal_command_text 确认路由 /goal edit 同 seam）；
+    否则 goal_id = 旧值 + 1。
+    """
+    entry = goals.get(thread_id)
+    if isinstance(entry, dict):
+        status = str(entry.get("status", GOAL_ACTIVE))
+        _check_version(entry, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError(
+                "该会话目标已终态（" + status + "）；先 /goal clear 再新建"
+            )
+        raise GoalExistsError(
+            "该会话已有在途目标（status=" + status + "），一会话一目标；/goal edit 变更目标，或先 /goal clear 再新建"
+        )
+    if expected_goal_id is not None and int(expected_goal_id) != 0:
+        raise StaleGoalVersion(
+            "goal 乐观版本不符：该线程无 goal 记录（无记录=0），"
+            + "但你引用了 goal_id=" + str(expected_goal_id) + "；请刷新引用后重试"
+        )
+    counter = entry if type(entry) is int else None
+    return counter + 1 if counter is not None else 1
+
+
+def goal_set(
     path: Path | None = None,
     thread_id: str = "",
     objective: str = "",
@@ -507,71 +625,30 @@ def goal_set(  # noqa: C901
     - token_budget（#24）缺省 None=不限；非数字 warning 回落 None；钳 [0, 9999999999]
     - time_budget（#401）缺省 None=不限；非数字 warning 回落 None；钳 [0, 一年]；
       新建即打开 active 时长段（active_since=now，paused 不计时的记账起点）
+
+    #410: 写盘经 _guarded_mutate（require_record=False——无记录/int 墓碑合法）。
     """
     obj = (objective or "").strip()
     if not obj:
         raise GoalError("goal 目标文本不能为空")
-    goals = _load_raw_goals(path)
-    target = _resolve_path(path)
-    entry = goals.get(thread_id)
-    prev = entry if isinstance(entry, dict) else None
-    counter = entry if isinstance(entry, int) and not isinstance(entry, bool) else None
-    goal_id = 1
-    if prev is None:
-        if counter is not None:
-            goal_id = counter + 1
-        if expected_goal_id is not None and int(expected_goal_id) != 0:
-            raise StaleGoalVersion(
-                "goal 乐观版本不符：该线程无 goal 记录（无记录=0），"
-                + "但你引用了 goal_id=" + str(expected_goal_id) + "；请刷新引用后重试"
-            )
-    else:
-        status = str(prev.get("status", GOAL_ACTIVE))
-        _check_version(prev, expected_goal_id)
-        if status not in TERMINAL_STATUSES:
-            # #34: 非终态动态引用（含 #27 blocked、未知状态护栏）→ 拒覆盖，
-            # 交 commands.goal_command_text 弹窗确认路由 /goal edit 同 seam（#29）
-            raise GoalExistsError(
-                "该会话已有在途目标（status=" + status + "），一会话一目标；/goal edit 变更目标，或先 /goal clear 再新建"
-            )
-        if status in TERMINAL_STATUSES:
-            raise TerminalGoalError(
-                "该会话目标已终态（" + status + "）；先 /goal clear 再新建"
-            )
-        goal_id = _as_int(prev.get("goal_id", 0), 0) + 1
-    n = DEFAULT_GOAL_MAX_TURNS
-    if max_turns is not None:
-        try:
-            n = int(max_turns)
-        except (TypeError, ValueError):
-            logging.warning("goal_set max_turns 非数字，回落默认 %d: %r", DEFAULT_GOAL_MAX_TURNS, max_turns)
-    n = max(0, min(n, 9999))
-    tb = None
-    if token_budget is not None:
-        try:
-            tb = int(token_budget)
-        except (TypeError, ValueError):
-            logging.warning("goal_set token_budget 非数字，回落不限: %r", token_budget)
-            tb = None
-        else:
-            tb = max(0, min(tb, 9999999999))
-    db = None
-    if time_budget is not None:
-        try:
-            db = int(time_budget)
-        except (TypeError, ValueError):
-            logging.warning("goal_set time_budget 非数字，回落不限: %r", time_budget)
-            db = None
-        else:
-            db = max(0, min(db, _MAX_TIME_BUDGET))
-    goal = Goal(
-        thread_id, goal_id, obj, GOAL_ACTIVE, 0, n,
-        token_budget=tb, tokens_used=0,
-        time_budget=db, active_since=_utcnow().isoformat(),
-    )
-    goals[thread_id] = goal.to_dict()
-    _atomic_write(target, goals)
-    return goal
+    n = _parse_budget(max_turns, DEFAULT_GOAL_MAX_TURNS, 9999, "max_turns")
+    tb = _parse_budget(token_budget, None, 9999999999, "token_budget")
+    db = _parse_budget(time_budget, None, _MAX_TIME_BUDGET, "time_budget")
+    out: list[Goal] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        goal_id = _goal_set_goal_id(goals, thread_id, expected_goal_id)
+        goal = Goal(
+            thread_id, goal_id, obj, GOAL_ACTIVE, 0, n,
+            token_budget=tb, tokens_used=0,
+            time_budget=db, active_since=_utcnow().isoformat(),
+        )
+        goals[thread_id] = goal.to_dict()
+        out.append(goal)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate, require_record=False)
+    return out[-1]
 
 
 def goal_pause(
@@ -585,22 +662,27 @@ def goal_pause(
     stop_reason 非空（#66）→ 同一次原子写内 last_stop_reason 落痕 + pop pending_approval
     （/goal resume 重启手柄可读原因，#27 blocked 同款留痕方式）。
     """
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不可暂停；/goal clear 后重建")
-    if status != GOAL_ACTIVE:
-        raise GoalError("goal 已暂停，无需再 pause；继续请 /goal resume")
     stop_reason = str(stop_reason).strip()
-    if stop_reason:
-        rec["last_stop_reason"] = stop_reason
-        rec.pop("pending_approval", None)
-    _close_active_segment(rec)  # #401: paused 期间不计时——结算当前 active 段
-    rec["status"] = GOAL_PAUSED
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不可暂停；/goal clear 后重建")
+        if status != GOAL_ACTIVE:
+            raise GoalError("goal 已暂停，无需再 pause；继续请 /goal resume")
+        if stop_reason:
+            rec["last_stop_reason"] = stop_reason
+            rec.pop("pending_approval", None)
+        _close_active_segment(rec)  # #401: paused 期间不计时——结算当前 active 段
+        rec["status"] = GOAL_PAUSED
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_edit(
@@ -620,16 +702,21 @@ def goal_edit(
     obj = (objective or "").strip()
     if not obj:
         raise GoalError("goal 目标文本不能为空")
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不可变更；/goal clear 后重建")
-    rec["objective"] = obj
-    rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不可变更；/goal clear 后重建")
+        rec["objective"] = obj
+        rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id: int | None = None) -> Goal:
@@ -638,24 +725,32 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
     已 active 显式报错；终态 → TerminalGoalError；无记录 → NoGoalError。
     重启成功时同一次原子写内 pop last_stop_reason 并清空回合计数 / execute 失败连击，
     自动续跑链全量重启。
+
+    #410: 内存计数清空（empty_turns/execute_failures/doom_pause）移到护栏成功之后——
+    写盘失败/并发冲突时不得白白清掉触发计数（重启未生效则计数应保持）。
     """
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不可恢复；/goal clear 后重建")
-    if status not in (GOAL_PAUSED, GOAL_BLOCKED):
-        raise GoalError("goal 已 active，无需 resume")
-    rec.pop("last_stop_reason", None)
-    rec.pop("pending_approval", None)  # #47
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不可恢复；/goal clear 后重建")
+        if status not in (GOAL_PAUSED, GOAL_BLOCKED):
+            raise GoalError("goal 已 active，无需 resume")
+        rec.pop("last_stop_reason", None)
+        rec.pop("pending_approval", None)  # #47
+        _open_active_segment(rec)  # #401: 重启即打开新的 active 时长段（paused 期间已结算，不计入）
+        rec["status"] = GOAL_ACTIVE
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
     clear_empty_turns(thread_id)
     clear_execute_failures(thread_id)
     clear_doom_pause(thread_id)  # #66: harness 拦截自动暂停 pending flag
-    _open_active_segment(rec)  # #401: 重启即打开新的 active 时长段（paused 期间已结算，不计入）
-    rec["status"] = GOAL_ACTIVE
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_block(path: Path | None = None, thread_id: str = "", reason: str = "") -> Goal:
@@ -669,19 +764,24 @@ def goal_block(path: Path | None = None, thread_id: str = "", reason: str = "") 
     reason = str(reason).strip()
     if not reason:
         raise GoalError("block reason 为空，不阻断")
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不可阻断；/goal clear 后重建")
-    if status != GOAL_ACTIVE:
-        raise GoalError("goal 非 active（status=" + status + "），无需阻断（/goal resume 重启或 /goal clear）")
-    rec["status"] = GOAL_BLOCKED
-    rec["last_stop_reason"] = reason
-    rec.pop("pending_approval", None)  # #47
-    _close_active_segment(rec)  # #401: blocked 非 active——结算当前 active 段（阻断期间不计时）
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不可阻断；/goal clear 后重建")
+        if status != GOAL_ACTIVE:
+            raise GoalError("goal 非 active（status=" + status + "），无需阻断（/goal resume 重启或 /goal clear）")
+        rec["status"] = GOAL_BLOCKED
+        rec["last_stop_reason"] = reason
+        rec.pop("pending_approval", None)  # #47
+        _close_active_segment(rec)  # #401: blocked 非 active——结算当前 active 段（阻断期间不计时）
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_update(
@@ -708,29 +808,39 @@ def goal_update(
     reason = str(reason or "").strip()
     if not reason:
         raise GoalError("blocked reason 为空，不记录")
-    goals, rec, target = _require_record(path, thread_id)
-    status_now = str(rec.get("status", GOAL_ACTIVE))
-    if status_now in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status_now + "），不可更新；/goal clear 后重建")
-    if status_now != GOAL_ACTIVE:
-        raise GoalError("goal 非 active（status=" + status_now + "）；/goal resume 重启或 /goal clear")
-    _check_version(rec, expected_goal_id)
-    rec["status"] = GOAL_BLOCKED
-    rec["last_stop_reason"] = reason
-    rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
-    _close_active_segment(rec)  # #401: blocked 非 active——结算当前 active 段
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status_now = str(rec.get("status", GOAL_ACTIVE))
+        if status_now in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status_now + "），不可更新；/goal clear 后重建")
+        if status_now != GOAL_ACTIVE:
+            raise GoalError("goal 非 active（status=" + status_now + "）；/goal resume 重启或 /goal clear")
+        _check_version(rec, expected_goal_id)
+        rec["status"] = GOAL_BLOCKED
+        rec["last_stop_reason"] = reason
+        rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
+        _close_active_segment(rec)  # #401: blocked 非 active——结算当前 active 段
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_clear(path: Path | None = None, thread_id: str = "", expected_goal_id: int | None = None) -> Goal:
     """任意状态删除该线程 goal 记录（留 int 墓碑保持 goal_id +1 序列），返回被删 Goal；无记录 → NoGoalError。"""
-    goals, rec, target = _require_record(path, thread_id)
-    _check_version(rec, expected_goal_id)
-    goals[thread_id] = _as_int(rec.get("goal_id", 0), 0)
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[Goal] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        _check_version(rec, expected_goal_id)
+        out.append(Goal.from_dict(rec, thread_id))
+        goals[thread_id] = _as_int(rec.get("goal_id", 0), 0)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return out[-1]
 
 
 def goal_status(path: Path | None = None, thread_id: str = "") -> Goal | None:
@@ -758,22 +868,29 @@ def goal_complete(
     evidence = (audit_evidence or "").strip()
     if not evidence:
         raise EvidenceRequiredError("complete 必须附审计证据（命令输出/测试结果/文件变更清单）；无证据不得标记完成")
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "）；/goal clear 后重建")
-    rec["status"] = GOAL_COMPLETE
-    rec["completed_at"] = datetime.now(timezone.utc).isoformat()
-    rec["audit_evidence"] = evidence
-    if audit_conclusion and str(audit_conclusion).strip():
-        rec["audit_conclusion"] = str(audit_conclusion).strip()
-    if audit_details and str(audit_details).strip():
-        rec["audit_details"] = str(audit_details).strip()
-    _close_active_segment(rec)  # #401: 终态结算当前 active 段
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "）；/goal clear 后重建")
+        rec["status"] = GOAL_COMPLETE
+        rec["completed_at"] = datetime.now(timezone.utc).isoformat()
+        rec["audit_evidence"] = evidence
+        # #402: 审计结论（PASS/PASS+NOTES/人工确认 + verify 报告/未达条目；
+        # goal_request_audit 已写的 audit_requested_at 保留 = 完整审计周期）
+        if audit_conclusion and str(audit_conclusion).strip():
+            rec["audit_conclusion"] = str(audit_conclusion).strip()
+        if audit_details and str(audit_details).strip():
+            rec["audit_details"] = str(audit_details).strip()
+        _close_active_segment(rec)  # #401: 终态结算当前 active 段
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_request_audit(
@@ -788,28 +905,37 @@ def goal_request_audit(
     幂等重放安全：已待审计（requested_at 在、无结论、同证据）→ 不重写时间戳原样返回
     （HITL 挂起/恢复会让工具层重入 complete_goal，不得重复记账）。
     证据空 → EvidenceRequiredError；终态 → TerminalGoalError；无记录 → NoGoalError（与 goal_complete 同门）。
+
+    #410: 写盘经 _guarded_mutate（幂等重放 = mutate 返回 False no-op 不写盘）。
     """
     evidence = (audit_evidence or "").strip()
     if not evidence:
         raise EvidenceRequiredError("complete 必须附审计证据（命令输出/测试结果/文件变更清单）；无证据不得标记完成")
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "）；/goal clear 后重建")
-    if (
-        rec.get("audit_requested_at")
-        and not rec.get("audit_conclusion")
-        and str(rec.get("audit_evidence") or "") == evidence
-    ):
-        return Goal.from_dict(rec, thread_id)  # 幂等重放：不重写申请时间戳
-    rec["audit_evidence"] = evidence
-    rec["audit_requested_at"] = datetime.now(timezone.utc).isoformat()
-    rec.pop("audit_conclusion", None)
-    rec.pop("audit_details", None)
-    rec.pop("audit_checked_at", None)
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "）；/goal clear 后重建")
+        if (
+            rec.get("audit_requested_at")
+            and not rec.get("audit_conclusion")
+            and str(rec.get("audit_evidence") or "") == evidence
+        ):
+            return False  # 幂等重放：不重写申请时间戳（#410 护栏语义——no-op 不写盘）
+        rec["audit_evidence"] = evidence
+        rec["audit_requested_at"] = datetime.now(timezone.utc).isoformat()
+        rec.pop("audit_conclusion", None)
+        rec.pop("audit_details", None)
+        rec.pop("audit_checked_at", None)
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    rec = _guarded_mutate(path, thread_id, _mutate)
+    if out:
+        return Goal.from_dict(out[-1], thread_id)
     return Goal.from_dict(rec, thread_id)
 
 
@@ -824,25 +950,32 @@ def goal_record_audit_result(
 
     纯追加字段（status/turns_used 不动）：audit_conclusion/audit_details/audit_checked_at。
     conclusion 空 → GoalError；终态 → TerminalGoalError（完成后不再追加）；无记录 → NoGoalError。
+
+    #410: 写盘经 _guarded_mutate（全部 mutator 唯一写入口不变量）。
     """
     conclusion = str(conclusion or "").strip()
     if not conclusion:
         raise GoalError("审计结论为空，不记录")
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不再记录审计结论")
-    rec["audit_conclusion"] = conclusion
-    details = str(details or "").strip()
-    if details:
-        rec["audit_details"] = details
-    else:
-        rec.pop("audit_details", None)
-    rec["audit_checked_at"] = datetime.now(timezone.utc).isoformat()
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    details = str(details or "").strip()  # 输入归一（纯字符串操作，#410 收口时外提避免嵌套作用域自引用）
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不再记录审计结论")
+        rec["audit_conclusion"] = conclusion
+        if details:
+            rec["audit_details"] = details
+        else:
+            rec.pop("audit_details", None)
+        rec["audit_checked_at"] = datetime.now(timezone.utc).isoformat()
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def _detect_exhausted_kind(rec: dict) -> str | None:
@@ -867,20 +1000,26 @@ def goal_mark_budget_exhausted(
     回合预算耗尽无标记）——状态行据此区分时间/token 耗尽，复活判定门控同源。
     kind 显式传入时以传入值为准（仅接受 "tokens"/"time"，其余忽略走自动判定）。
     """
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不可再标 budget_limited")
-    _close_active_segment(rec)
-    if kind not in ("tokens", "time"):
-        kind = _detect_exhausted_kind(rec)
-    if kind in ("tokens", "time"):
-        rec["budget_exhausted_kind"] = kind
-    rec["status"] = GOAL_BUDGET_LIMITED
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不可再标 budget_limited")
+        _close_active_segment(rec)
+        exhausted_kind = kind
+        if exhausted_kind not in ("tokens", "time"):
+            exhausted_kind = _detect_exhausted_kind(rec)
+        if exhausted_kind in ("tokens", "time"):
+            rec["budget_exhausted_kind"] = exhausted_kind
+        rec["status"] = GOAL_BUDGET_LIMITED
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def _clamp_budget_value(value, hi: int, field: str):
@@ -939,41 +1078,54 @@ def goal_adjust_budgets(
     """
     if token_budget is None and time_budget is None:
         raise GoalError("无预算维度可调整（token_budget/time_budget 至少传一个）")
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    _check_version(rec, expected_goal_id)
-    if status == GOAL_COMPLETE:
-        raise TerminalGoalError("goal 已完成（终态），预算不可调；/goal clear 清除后可新建")
-    # #401: 成因在新预算写入**前**捕获（旧记录无标记按旧已用值推断——写入后推断会被新预算污染）
-    cause = rec.get("budget_exhausted_kind")
-    if status == GOAL_BUDGET_LIMITED and cause not in ("tokens", "time"):
-        cause = _detect_exhausted_kind(rec)
-    tb = _clamp_budget_value(token_budget, _MAX_TOKEN_BUDGET, "token_budget")
-    db = _clamp_budget_value(time_budget, _MAX_TIME_BUDGET, "time_budget")
-    if tb is not None:
-        rec["token_budget"] = tb
-    if db is not None:
-        rec["time_budget"] = db
-    revived = status == GOAL_BUDGET_LIMITED and _try_revive_budget_limited(rec, cause)
-    rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id), revived
+    out: list[tuple[Goal, bool]] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        _check_version(rec, expected_goal_id)
+        if status == GOAL_COMPLETE:
+            raise TerminalGoalError("goal 已完成（终态），预算不可调；/goal clear 清除后可新建")
+        # #401: 成因在新预算写入**前**捕获（旧记录无标记按旧已用值推断——写入后推断会被新预算污染）
+        cause = rec.get("budget_exhausted_kind")
+        if status == GOAL_BUDGET_LIMITED and cause not in ("tokens", "time"):
+            cause = _detect_exhausted_kind(rec)
+        tb = _clamp_budget_value(token_budget, _MAX_TOKEN_BUDGET, "token_budget")
+        db = _clamp_budget_value(time_budget, _MAX_TIME_BUDGET, "time_budget")
+        if tb is not None:
+            rec["token_budget"] = tb
+        if db is not None:
+            rec["time_budget"] = db
+        revived = status == GOAL_BUDGET_LIMITED and _try_revive_budget_limited(rec, cause)
+        rec["goal_id"] = _as_int(rec.get("goal_id", 0), 0) + 1
+        goals[thread_id] = rec
+        out.append((Goal.from_dict(rec, thread_id), revived))
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return out[-1]
 
 
 def goal_note_turn(path: Path | None = None, thread_id: str = "") -> Goal:
     """turns_used = min(+1, max_turns)（续跑入队后调用；max_turns=0 不限档不钳顶）；无记录 → NoGoalError。
 
     续跑链活着 = 上次停止原因作废（last_stop_reason 清除，status 行不再带「已停」尾注）。
+
+    #410: 经并发护栏写入——与 /goal 命令写（pause/edit/clear）撞车时携新快照重试，
+    不得把已 pause/clear 的记录静默覆盖回旧值（clear → 重试命中墓碑 → NoGoalError）。
     """
-    goals, rec, target = _require_record(path, thread_id)
-    m = _as_int(rec.get("max_turns", DEFAULT_GOAL_MAX_TURNS), DEFAULT_GOAL_MAX_TURNS)
-    rec["turns_used"] = _as_int(rec.get("turns_used", 0), 0) + 1 if m == 0 else min(_as_int(rec.get("turns_used", 0), 0) + 1, m)
-    rec.pop("last_stop_reason", None)
-    rec.pop("pending_approval", None)  # #47: 续跑链活着 = 待审批注记同样作废
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        m = _as_int(rec.get("max_turns", DEFAULT_GOAL_MAX_TURNS), DEFAULT_GOAL_MAX_TURNS)
+        rec["turns_used"] = _as_int(rec.get("turns_used", 0), 0) + 1 if m == 0 else min(_as_int(rec.get("turns_used", 0), 0) + 1, m)
+        rec.pop("last_stop_reason", None)
+        rec.pop("pending_approval", None)  # #47: 续跑链活着 = 待审批注记同样作废
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_note_stop_reason(path: Path | None = None, thread_id: str = "", reason: str = "") -> Goal:
@@ -985,17 +1137,22 @@ def goal_note_stop_reason(path: Path | None = None, thread_id: str = "", reason:
     reason = str(reason).strip()
     if not reason:
         raise GoalError("stop reason 为空，不记录")
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不再记录停止原因")
-    if status != GOAL_ACTIVE:
-        raise GoalError("goal 非 active（status=" + status + "），无需记录停止原因")
-    rec["last_stop_reason"] = reason
-    rec.pop("pending_approval", None)  # #47: 新断链痕取代待审批注记（两标记互斥）
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不再记录停止原因")
+        if status != GOAL_ACTIVE:
+            raise GoalError("goal 非 active（status=" + status + "），无需记录停止原因")
+        rec["last_stop_reason"] = reason
+        rec.pop("pending_approval", None)  # #47: 新断链痕取代待审批注记（两标记互斥）
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_note_pending_approval(path: Path | None = None, thread_id: str = "") -> Goal:
@@ -1007,17 +1164,22 @@ def goal_note_pending_approval(path: Path | None = None, thread_id: str = "") ->
     outcome=abandon × src=interrupt-pending 路由不写断链痕，故自动续跑链不受此门影响）。
     无记录 → NoGoalError；终态 → TerminalGoalError；非 active → 显式 GoalError（与 goal_note_stop_reason 同门）。
     """
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不再记录待审批")
-    if status != GOAL_ACTIVE:
-        raise GoalError("goal 非 active（status=" + status + "），无需记录待审批")
-    rec["pending_approval"] = True
-    rec.pop("last_stop_reason", None)  # #47: 待审批注记取代旧断链痕（两标记互斥）
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
-    return Goal.from_dict(rec, thread_id)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不再记录待审批")
+        if status != GOAL_ACTIVE:
+            raise GoalError("goal 非 active（status=" + status + "），无需记录待审批")
+        rec["pending_approval"] = True
+        rec.pop("last_stop_reason", None)  # #47: 待审批注记取代旧断链痕（两标记互斥）
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    return Goal.from_dict(out[-1], thread_id)
 
 
 def goal_note_tokens(path: Path | None = None, thread_id: str = "", delta: int | float = 0) -> Goal:
@@ -1033,19 +1195,26 @@ def goal_note_tokens(path: Path | None = None, thread_id: str = "", delta: int |
     except (TypeError, ValueError):
         raise GoalError("token delta 非数字（" + repr(delta) + "）；传整数 delta 或省略")
     d = max(0, d)
-    goals, rec, target = _require_record(path, thread_id)
-    status = str(rec.get("status", GOAL_ACTIVE))
-    if status in TERMINAL_STATUSES:
-        raise TerminalGoalError("goal 已终态（" + status + "），不再记录 token")
-    if status != GOAL_ACTIVE:
-        raise GoalError("goal 非 active（status=" + status + "），无需记录 token")
-    if d == 0:
-        return Goal.from_dict(rec, thread_id)
-    used = _as_int(rec.get("tokens_used", 0), 0)
-    b = _as_int(rec.get("token_budget", 0), 0)
-    rec["tokens_used"] = min(used + d, b) if b > 0 else used + d
-    goals[thread_id] = rec
-    _atomic_write(target, goals)
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status = str(rec.get("status", GOAL_ACTIVE))
+        if status in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status + "），不再记录 token")
+        if status != GOAL_ACTIVE:
+            raise GoalError("goal 非 active（status=" + status + "），无需记录 token")
+        if d == 0:
+            return False  # no-op 不写盘（#410: 护栏语义——状态门已过，零增量不落盘）
+        used = _as_int(rec.get("tokens_used", 0), 0)
+        b = _as_int(rec.get("token_budget", 0), 0)
+        rec["tokens_used"] = min(used + d, b) if b > 0 else used + d
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    rec = _guarded_mutate(path, thread_id, _mutate)
+    if out:
+        return Goal.from_dict(out[-1], thread_id)
     return Goal.from_dict(rec, thread_id)
 
 
@@ -1456,14 +1625,16 @@ def after_turn(  # noqa: C901
        turn.termination_source=="interrupt-pending" 内核推导，前端不再传参）/
        empty_turn_count（#25 内存计数），前端不再手拼 ctx）
     2. kind ∈ {continuation, budget} 且 active=True → goal_note_turn 记账
-       （GoalError 吞没：存储异常时仍出 prompt，续跑链不断）
+       （#410: _bookkeep——GoalError 族吞没（NoGoal/Terminal 等）仍出 prompt，
+       续跑链不断；StaleGoalVersion（与 /goal 命令写撞车）warning 留痕后跳过，
+       人类命令的写入存活）
     2b. #47: 空回合计数口径——cancel / 源 B 待审批 / 旧式 abandon 轮不动计数；
        源 A 步数封顶（outcome=abandon × termination_source=step-cap）做了实际工作，走
        note_turn_activity 可清零/累计
     3. user_input（#302 D2 list 归一，见 _budget_mark_text）以 [目标预算耗尽] 开头 →
        goal_mark_budget_exhausted 后置终态
-       （独立于 kind 门与 active 门；GoalError 吞没——NoGoalError/TerminalGoalError
-       同为 GoalError 子类）
+       （独立于 kind 门与 active 门；#410: _bookkeep 吞没 GoalError 族——
+       NoGoalError/TerminalGoalError 同为 GoalError 子类，StaleGoalVersion 留痕跳过）
     4. #47: 断链留痕分流——kind=none 且 no_stop_mark=True（源 B 待审批）→
        goal_note_pending_approval（pending_approval 标记，不写 last_stop_reason）；
        其余断链 → goal_note_stop_reason；3 连空回合触发源升级 blocked（goal_block）
@@ -1503,19 +1674,14 @@ def after_turn(  # noqa: C901
     )
     prompt: str | None = None
     if decision.kind in ("continuation", "budget") and active:
-        try:
-            goal_note_turn(thread_id=thread_id)
-        except GoalError:
-            pass
+        # #410: 记账经 _bookkeep——StaleGoalVersion（与 /goal 命令写撞车、护栏重试
+        # 仍冲突）warning 留痕后跳过：人类命令的写入存活，不得静默覆盖
+        _bookkeep(goal_note_turn, thread_id=thread_id)
         # #403: 压缩后首轮续跑——附目标状态注记（消费一次性压缩旗；纪律文案不动）
         prompt = _maybe_append_compaction_note(thread_id, goal, decision.prompt)
     budget_marked = False
     if _budget_mark_text(user_input).startswith("[目标预算耗尽 "):
-        try:
-            goal_mark_budget_exhausted(thread_id=thread_id)
-            budget_marked = True
-        except GoalError:
-            pass
+        budget_marked = _bookkeep(goal_mark_budget_exhausted, thread_id=thread_id)
     # #24: token 记账（事件级汇总，last_usage 由 streaming 跨 HITL resume 轮累积）
     lu = getattr(turn, "last_usage", None)
     if isinstance(lu, dict) and active and goal is not None and goal.status == GOAL_ACTIVE:
@@ -1524,10 +1690,7 @@ def after_turn(  # noqa: C901
         except (TypeError, ValueError):
             tdelta = 0
         if tdelta > 0:
-            try:
-                goal_note_tokens(thread_id=thread_id, delta=tdelta)
-            except GoalError:
-                pass
+            _bookkeep(goal_note_tokens, thread_id=thread_id, delta=tdelta)
     # #24 防死循环：token 耗尽是稳定态——收尾轮标记终态后 decision 仍为 budget，
     # 若 prompt 重排则无限循环；终态已落盘即置 None（turns 流 budget_marked 时
     # decision 恒 none，零影响）。#401: 时间预算耗尽同构（成因=time 同样稳定）
@@ -1547,11 +1710,7 @@ def after_turn(  # noqa: C901
         and goal.status == GOAL_ACTIVE
         and doom_pause_flag(thread_id, goal.goal_id)
     ):
-        try:
-            goal_pause(thread_id=thread_id, stop_reason=DOOM_PAUSE_STOP_REASON)
-            paused = True
-        except GoalError:
-            pass
+        paused = _bookkeep(goal_pause, thread_id=thread_id, stop_reason=DOOM_PAUSE_STOP_REASON)
         clear_doom_pause(thread_id)
     # diagnosing-bugs /goal 修复：active 但本轮断链（kind=none、非存储/终态类）→ 留痕
     # （goal_text 带「已停」尾注 + /goal resume 重启手柄读此字段）；存储异常吞没（展示层 best-effort）。
@@ -1568,22 +1727,12 @@ def after_turn(  # noqa: C901
         and decision.reason
     ):
         if decision.reason == EMPTY_TURN_STOP_REASON:
-            try:
-                goal_block(thread_id=thread_id, reason=decision.reason)
-                blocked = True
-            except GoalError:
-                pass
+            blocked = _bookkeep(goal_block, thread_id=thread_id, reason=decision.reason)
         elif decision.no_stop_mark:
             # #47: 源 B 待审批——不记 last_stop_reason 失败痕，改 pending_approval 标记
-            try:
-                goal_note_pending_approval(thread_id=thread_id)
-            except GoalError:
-                pass
+            _bookkeep(goal_note_pending_approval, thread_id=thread_id)
         else:
-            try:
-                goal_note_stop_reason(thread_id=thread_id, reason=decision.reason)
-            except GoalError:
-                pass
+            _bookkeep(goal_note_stop_reason, thread_id=thread_id, reason=decision.reason)
     return AfterTurnResult(
         kind=decision.kind,
         prompt=prompt,

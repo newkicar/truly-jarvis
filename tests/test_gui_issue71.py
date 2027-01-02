@@ -32,17 +32,17 @@ def _win(qapp, monkeypatch, running: set[str], run_log: list) -> MainWindow:
 
 
 def test_mid_turn_submit_shows_chip(qapp, monkeypatch):
-    """验收①上半：回合中 /goal → chip 立即出现（1 条 + 原文 tooltip）。"""
+    """验收①上半：回合中锁敏感命令（/redo 样例；#410 起 /goal 改即时不再排队）→ chip 立即出现。"""
     running: set[str] = {"t-1"}
     log: list = []
     win = _win(qapp, monkeypatch, running, log)
-    win._execute_slash("/goal 修复 Issue #71")
+    win._execute_slash("/redo 修复 Issue #71")
     assert log and log[0][1] == "t-1"          # 命令仍走原 run_command 路径
-    assert win._queued_slash_cmds == {"t-1": ["/goal 修复 Issue #71"]}
+    assert win._queued_slash_cmds == {"t-1": ["/redo 修复 Issue #71"]}
     assert win.queue_hint.isVisibleTo(win)
     text = win.queue_hint.text()
     assert "已排队 1 条命令" in text and "回合结束后生效" in text
-    assert win.queue_hint.toolTip() == "/goal 修复 Issue #71"
+    assert win.queue_hint.toolTip() == "/redo 修复 Issue #71"
 
 
 def test_idle_submit_no_chip(qapp, monkeypatch):
@@ -60,12 +60,12 @@ def test_multiple_queued_accumulate_then_batch_clear(qapp, monkeypatch):
     """验收③+①下半：多条排队计数累加；_on_turn_done 一次清除全部。"""
     running, log = {"t-1"}, []
     win = _win(qapp, monkeypatch, running, log)
-    for cmd in ("/use pdf", "/compact", "/goal 继续"):
+    for cmd in ("/use pdf", "/compact", "/redo 继续"):
         win._execute_slash(cmd)
     assert len(log) == 3
-    assert win._queued_slash_cmds == {"t-1": ["/use pdf", "/compact", "/goal 继续"]}
+    assert win._queued_slash_cmds == {"t-1": ["/use pdf", "/compact", "/redo 继续"]}
     assert "已排队 3 条命令" in win.queue_hint.text()
-    assert win.queue_hint.toolTip() == "/use pdf\n/compact\n/goal 继续"
+    assert win.queue_hint.toolTip() == "/use pdf\n/compact\n/redo 继续"
     # 回合结束：锁释放、排队命令依次执行 → chip 一次清除
     running.clear()
     win._on_turn_done("t-1", True)

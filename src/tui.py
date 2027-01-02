@@ -2960,9 +2960,17 @@ class JarvisApp(App):
         if is_goal_cmd:
             self.call_from_thread(self._update_sub_title)
         # goal 修复：/goal create/resume 后自动重入一条续跑轮（经 tui-ux7 门控队列）
+        # #410: kick 分流——回合运行中不经 _handle_user_message 抢门，改投插队缓存
+        # （MessageQueueJumpInMiddleware 下次模型调用前 drain，模型即时感知目标变更；
+        # 门释放时若未及 drain 由 _release_turn_gate pop 重投，语义同普通插队消息）；
+        # 回合结束后由既有 after_turn 续跑链按新状态自然接上（不重复启动）。
+        # 空闲保持 _goal_kick 立即开跑（旧行为不退化）。
         kick = commands.goal_kick_prompt(self.thread_id, text, goal_confirm=goal_confirm, dispatch_text=result)
         if kick:
-            self.call_from_thread(self._goal_kick, kick)
+            if self._turn_gate.is_running(self.thread_id):
+                self._queue.push(self.thread_id, kick)
+            else:
+                self.call_from_thread(self._goal_kick, kick)
 
     def _gate_command_worker(self, text: str) -> None:
         """tui-ux15/#111: /compact、/dream、/model 门控 worker（模型调用可阻塞，完成后释放回合门）。"""

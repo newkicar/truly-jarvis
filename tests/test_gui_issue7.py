@@ -129,6 +129,9 @@ def test_goal_slash_reply_flows_once_via_worker(qapp, monkeypatch, goal_store):
     p = win.presenter
     monkeypatch.setattr(commands, "dispatch_command", lambda *a, **kw: ("已处理", None, None))
     monkeypatch.setattr(p, "run_command", lambda fn, tid: p._command_worker(fn, tid))
+    # #410: /goal 改即时族（run_command_now 路由）——同步打桩保持断言确定性
+    # （路由分岔本身由 test_gui_slash_immediate / test_goal_immediate 管辖）
+    monkeypatch.setattr(p, "run_command_now", lambda fn, tid: p._command_worker_now(fn, tid))
     kicks: list = []
     monkeypatch.setattr(p, "start_turn", lambda tid, kick, **kw: kicks.append((tid, kick)) or "started")
     goals.goal_set(thread_id="t-1", objective="测试目标")

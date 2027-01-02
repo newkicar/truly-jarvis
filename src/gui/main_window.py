@@ -796,14 +796,21 @@ class MainWindow(QMainWindow):
             if first in ("/yolo", "/proxy", "/mode"):
                 b.sync_modes.emit()
             # diagnosing-bugs /goal 修复：/goal 族 → 状态行常驻目标行（status 信号按槽路由，
-            # 非瞬态 notify）+ 徽标刷新（[GOAL]）+ 链重启（create/resume kick 经 start_turn）
+            # 非瞬态 notify）+ 徽标刷新（[GOAL]）+ 链重启（create/resume kick）
+            # #410: kick 分流——回合运行中不 start_turn 抢锁，改经 jump_in 通道注入
+            # （MessageQueueJumpInMiddleware 下次模型调用前 drain，模型即时感知目标变更）；
+            # 回合结束后由既有 after_turn 续跑链按新状态自然接上（不重复启动、不丢续跑）。
+            # 空闲保持 start_turn 立即开跑（旧行为不退化）。
             if first == "/goal":
                 b.status.emit(tid, commands.goal_text(tid))
                 b.sync_modes.emit()
                 # #401: 传 dispatch_text——budget/timeout 调整仅在成功前缀时 kick（非法值不重开一轮）
                 kick = commands.goal_kick_prompt(tid, raw, dispatch_text=text)
                 if kick is not None:
-                    self.presenter.start_turn(tid, kick)
+                    if self.presenter.gate.is_running(tid):
+                        self.presenter.runtime.registry.push(tid, kick)
+                    else:
+                        self.presenter.start_turn(tid, kick)
             return text or ""
 
         # Issue #70：非锁敏感命令族走无锁即时路径（回合中不排队）；
