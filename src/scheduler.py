@@ -1668,13 +1668,12 @@ def register_jobs(scheduler: BackgroundScheduler, agent, config: Config, on_done
 
 
 
-def _dream_job(agent):
-    """梦境沉淀进程内任务：每次执行前重读 jarvis.json；异常不炸穿调度器。"""
+def _dream_job(agent, config: Config):
+    """梦境沉淀进程内任务：消费注册时注入的属主 Config（#429，不再执行时裸读
+    load_config——GUI 多项目下 cwd 发现会读错属主配置）；异常不炸穿调度器。"""
     from src import dream
 
     try:
-        from src.config import load_config
-        config = load_config()
         enabled, _cron = dream.dream_job_config(config)
         if not enabled:
             return
@@ -1684,7 +1683,10 @@ def _dream_job(agent):
 
 
 def register_dream_job(scheduler: BackgroundScheduler, agent, config: Config) -> str:
-    """注册/替换/停用梦境沉淀 cron 任务（id=javis-dream），返回状态文本。"""
+    """注册/替换/停用梦境沉淀 cron 任务（id=javis-dream），返回状态文本。
+
+    #429：属主 config 注入 job args——执行时 _dream_job 消费注入值，不再裸读。
+    """
     from src import dream
 
     enabled, cron = dream.dream_job_config(config)
@@ -1698,7 +1700,7 @@ def register_dream_job(scheduler: BackgroundScheduler, agent, config: Config) ->
         trigger = CronTrigger.from_crontab(cron)
     except ValueError:
         return f"dream: cron 表达式无效（{cron!r}），未注册梦境任务"
-    scheduler.add_job(_dream_job, trigger, args=[agent], id="javis-dream", replace_existing=True)
+    scheduler.add_job(_dream_job, trigger, args=[agent, config], id="javis-dream", replace_existing=True)
     return f"dream({describe_cron(cron)})"
 
 

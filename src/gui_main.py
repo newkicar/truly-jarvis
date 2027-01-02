@@ -84,6 +84,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         llm = res.config
     else:
         try:
+            # #429 边界注释：启动期裸读是有意的——进程未切项目前，cwd 发现即唯一
+            # 信息源（Issue #426 正文明示）。per-project 配置由 _make_runtime 的
+            # load_config(project_root=...) 显式定位并注入 runtime/scheduler；#429 修复后
+            # 定时任务消费注册时注入的属主 config，不依赖此启动读取、不受启动 cwd 影响。
             config = load_config()
         except ConfigError as exc:
             return report_config_error(exc, argv, os.environ)
@@ -110,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 "TAVILY_KEY": "",
             }
         try:
+            # #429 边界：同上方注释——启动期裸读（未切项目前 cwd 即唯一信息源）；
+            # per-project 面由 _make_runtime 显式 project_root 定位，定时任务不再依赖此读。
             config = load_config(env_overrides=overrides)
         except ConfigError as exc:
             return report_config_error(exc, argv, os.environ)
