@@ -378,6 +378,27 @@ QLabel#card-deny { color: $negative; font-weight: bold; }
 /* Q5: approval card buttons compact so all 5 fit in one row */
 QFrame#approval-card QPushButton { padding: 2px 6px; font-size: 12px; }
 
+/* ---- #400 目标卡片 + 续跑提示行 ---- */
+QFrame#goal-card {
+    background-color: $raised; border: 1px solid $border; border-radius: 8px;
+}
+QLabel#goal-status { color: $warning; font-size: 12px; font-weight: bold; }
+QLabel#goal-objective { color: $text; font-size: 12px; }
+QLabel#goal-progress { color: $muted; font-size: 11px; }
+QLabel#goal-note { color: $faint; font-size: 11px; }
+QLabel#goal-hint { color: $faint; font-size: 11px; }
+QFrame#goal-card QPushButton {
+    color: $muted; background-color: transparent; border: 1px solid $border;
+    border-radius: 4px; padding: 1px 8px; font-size: 11px;
+}
+QFrame#goal-card QPushButton:hover { background-color: $active; }
+QFrame#goal-card QPushButton#goal-clear { color: $negative; border: 1px solid $negative; }
+QFrame#goal-card QPushButton#goal-clear:hover { background-color: $neg_soft; }
+QLineEdit#goal-edit-input {
+    background-color: $ground; color: $text; border: 1px solid $border;
+    border-radius: 4px; padding: 2px 6px; font-size: 12px;
+}
+
 /* ---- 图片附件条 ---- */
 QLabel#image-thumb { border: 1px solid $control; border-radius: 6px; background: $surface; }
 QPushButton#img-remove { color: $faint; background: transparent; border: none; font-size: 11px; }
