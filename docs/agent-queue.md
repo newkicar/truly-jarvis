@@ -1,7 +1,7 @@
 # Agent 队列状态表（第六批：#399 /goal 优化图 9 子任务，2027-01-01 开工）
 
 > ## 🏁 批次收官（2027-01-02）：9/9 全部合并，#399 已关闭
-> 合并链：#413→#412→#411→#415→#414→#417→#416→#418→#419（main 终态 `7d79949`，check PASSED + goal 全族 19 文件 850 passed）。#399 整图验收完成（总结评论见 issue）。3 个 worktree 与全部 feat/goal-* 分支（本地+远端）已清理。遗留清单与过程资产记录见 #399 关闭评论。
+> 合并链：#413→#412→#411→#415→#414→#417→#416→#418→#419（main 终态 `7d79949`，check PASSED + goal 全族 19 文件 850 passed）。#399 整图验收完成（总结评论见 issue）。3 个 worktree 与全部 feat/goal-* 分支（本地+远端）已清理。遗留清单与过程资产记录见 #399 关闭评论；flaky tracking issue 已开（[Issue #420](https://github.com/newkicar/truly-jarvis/issues/420)，needs-triage）。
 
 > 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
 
