@@ -2214,3 +2214,226 @@ def test_progress_every_turns_default_drift_guard():
             else:
                 _os.environ["JARVIS_HOME"] = old_home
 
+
+
+# ---------------------------------------------------------------- #406 无进展检测
+
+
+@pytest.fixture(autouse=True)
+def _clear_no_progress_state():
+    """#406: 内存计数不跨测试泄漏（clear_progress_streaks 同款纪律；autouse 覆盖全模块）。"""
+    g.clear_no_progress()
+    yield
+    g.clear_no_progress()
+
+
+_SIG_A = ("execute", '{"command": "pytest -q"}', "fp-same")
+_SIG_B = ("execute", '{"command": "pytest -q -x"}', "fp-same")
+
+
+def test_no_progress_observation_streak_and_reset():
+    """#406 检测 1: 同签名连击 +1；签名变化重新武装（=1）；goal_id None → 0 不写；thread 隔离。"""
+    assert g.note_tool_observation("t1", 1, _SIG_A) == 1
+    assert g.note_tool_observation("t1", 1, _SIG_A) == 2
+    assert g.note_tool_observation("t1", 1, _SIG_B) == 1  # 签名变化重新武装
+    assert g.note_tool_observation("t1", 1, _SIG_A) == 1  # 再变化再重新武装
+    assert g.note_tool_observation("t1", 1, _SIG_A) == 2  # 同签名连击 +1
+    assert g.note_tool_observation("t1", None, _SIG_A) == 0  # 无 goal_id 不写
+    assert g.no_progress_repeat_state("t1", None) == (0, 0)
+    assert g.no_progress_repeat_state("t2", 1) == (0, 0)  # thread 隔离
+    assert g.no_progress_repeat_state("t1", 2) == (0, 0)  # goal 隔离
+
+
+def test_is_file_change_pure():
+    """#406 检测 2: write/edit/delete 不论成败算变更；execute 只认 commit/push/gh pr 类命令。"""
+    assert g.is_file_change("write_file", {"file_path": "a.py"})
+    assert g.is_file_change("edit_file", {})
+    assert g.is_file_change("delete", {})
+    assert g.is_file_change("execute", {"command": "git commit -m x"})
+    assert g.is_file_change("execute", {"command": "git push origin main"})
+    assert g.is_file_change("execute", {"command": "gh pr create --base main"})
+    assert not g.is_file_change("execute", {"command": "git status"})
+    assert not g.is_file_change("execute", {"command": "pytest -q"})
+    assert not g.is_file_change("execute", None)
+    assert not g.is_file_change("read_file", {})
+    assert not g.is_file_change("task", {})
+
+
+def test_no_progress_repeat_nudge_then_pause(goal_dir, _home):
+    """#406 检测 1 两段式: 达阈值 → nudge 附续跑输入（不暂停、只一次）；nudge 后连击再增长 → paused + prompt=None 断链。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    for _ in range(g.NO_PROGRESS_REPEAT_DEFAULT):
+        g.note_tool_observation("t1", 1, _SIG_A)
+    # 达阈值首回合：nudge 附上，不暂停
+    r = g.after_turn("t1", _Turn(), "干活")
+    assert r.kind == "continuation" and r.paused is False
+    assert "[无进展提醒]" in r.prompt and "重复" in r.prompt
+    assert g.goal_status(path=goal_dir, thread_id="t1").status == g.GOAL_ACTIVE
+    # 无新观测 → 不重复 nudge、也不暂停（nudge 只一次，断链判定要新观测）
+    r = g.after_turn("t1", _Turn(), "干活")
+    assert r.paused is False and "[无进展提醒]" not in (r.prompt or "")
+    # nudge 后再重复一次（连击增长 = 仍触发）→ 暂停 + 断链
+    g.note_tool_observation("t1", 1, _SIG_A)
+    r = g.after_turn("t1", _Turn(), "干活")
+    assert r.paused is True
+    assert r.prompt is None  # #406 暂停路径真正断链（与 #66 并存语义不同）
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_PAUSED
+    assert st.last_stop_reason == g.no_progress_stop_reason("repeat", g.NO_PROGRESS_REPEAT_DEFAULT + 1)
+
+
+def test_no_progress_repeat_change_path_after_nudge_no_pause(goal_dir, _home):
+    """#406 检测 1: nudge 后签名变化（换路径）→ 重新武装，不暂停。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    for _ in range(g.NO_PROGRESS_REPEAT_DEFAULT):
+        g.note_tool_observation("t1", 1, _SIG_A)
+    r = g.after_turn("t1", _Turn(), "干活")
+    assert "[无进展提醒]" in r.prompt
+    g.note_tool_observation("t1", 1, _SIG_B)  # 换参数 = 换路径
+    r = g.after_turn("t1", _Turn(), "干活")
+    assert r.paused is False
+    assert g.no_progress_repeat_state("t1", 1) == (1, 0)  # 重新武装且 nudge 旗清
+
+
+def test_no_change_nudge_then_pause(goal_dir, _home):
+    """#406 检测 2 两段式: M 连轮 token 消耗零变更 → nudge；再一轮仍零变更 → paused + prompt=None。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    usage = {"delta_tokens": 100}
+    for _ in range(g.NO_CHANGE_TURNS_DEFAULT - 1):
+        r = g.after_turn("t1", _Turn(last_usage=usage), "干活")
+        assert r.paused is False
+    # 达阈值回合 → nudge
+    r = g.after_turn("t1", _Turn(last_usage=usage), "干活")
+    assert r.paused is False
+    assert "[无进展提醒]" in r.prompt and "零文件变更" in r.prompt
+    # 再一轮仍零变更（连击增长）→ 暂停 + 断链
+    r = g.after_turn("t1", _Turn(last_usage=usage), "干活")
+    assert r.paused is True and r.prompt is None
+    st = g.goal_status(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_PAUSED
+    assert st.last_stop_reason == g.no_progress_stop_reason("no_change", g.NO_CHANGE_TURNS_DEFAULT + 1)
+
+
+def test_no_change_reset_by_file_change(goal_dir, _home):
+    """#406 检测 2: 观测到文件变更动作 → 连击与 nudge 旗清零。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    usage = {"delta_tokens": 100}
+    for _ in range(5):
+        g.after_turn("t1", _Turn(last_usage=usage), "干活")
+    assert g.no_change_state("t1", 1)[0] == 5
+    g.note_file_change("t1")
+    r = g.after_turn("t1", _Turn(last_usage=usage), "干活")
+    assert g.no_change_state("t1", 1) == (0, 0)
+    assert r.paused is False
+
+
+def test_no_change_cancel_turn_does_not_count(goal_dir, _home):
+    """#406 检测 2: cancel/abandon 轮不动计数（note_turn_activity 同纪律）；变更旗仍消费防跨轮悬挂。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    usage = {"delta_tokens": 100}
+    g.after_turn("t1", _Turn(last_usage=usage), "干活")
+    assert g.no_change_state("t1", 1)[0] == 1
+    g.note_file_change("t1")  # cancel 轮带变更旗
+    g.after_turn("t1", _Turn(outcome="cancel", last_usage=usage), "取消")
+    assert g.no_change_state("t1", 1)[0] == 1  # 计数不动
+    assert g.consume_file_changes("t1") == 0  # 旗已消费不悬挂
+
+
+def test_no_change_zero_tokens_does_not_count(goal_dir, _home):
+    """#406 检测 2: 无 token 消耗且无变更 → 不动（没消耗没产出的轮不算「消耗了却没产出」）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    for _ in range(5):
+        g.after_turn("t1", _Turn(), "干活")  # last_usage=None → tdelta=0
+    assert g.no_change_state("t1", 1)[0] == 0
+
+
+def test_no_progress_thresholds_disable(goal_dir, _home):
+    """#406: 阈值 ≤0 = 对应检测禁用（连击照记但永不 nudge / 永不暂停）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    usage = {"delta_tokens": 100}
+    for _ in range(12):
+        g.note_tool_observation("t1", 1, _SIG_A)
+    r = None
+    for _ in range(12):
+        r = g.after_turn(
+            "t1", _Turn(last_usage=usage), "干活", no_progress_repeat=0, no_change_turns=0
+        )
+        assert r.paused is False
+    assert "[无进展提醒]" not in (r.prompt or "")
+
+
+def test_goal_resume_clears_no_progress(goal_dir):
+    """#406: /goal resume 重启清零两类连击 + nudge 旗 + 变更旗（与 #404 同款纪律）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.note_tool_observation("t1", 1, _SIG_A)
+    g.note_tool_observation("t1", 1, _SIG_A)
+    g.mark_no_progress_nudged("t1", 1, 2)
+    g.note_turn_no_change("t1", 1, False, True)
+    g.mark_no_change_nudged("t1", 1, 1)
+    g.note_file_change("t1")
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    st = g.goal_resume(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_ACTIVE
+    assert g.no_progress_repeat_state("t1", 1) == (0, 0)
+    assert g.no_change_state("t1", 1) == (0, 0)
+    assert g.consume_file_changes("t1") == 0
+
+
+@pytest.mark.parametrize("goals_section, expected", [
+    ({}, 4),
+    ({"no_progress_repeat": 6}, 6),
+    ({"no_progress_repeat": 0}, 0),
+    ({"no_progress_repeat": -5}, 0),
+    ({"no_progress_repeat": 99999}, 9999),
+    ({"no_progress_repeat": "x"}, 4),
+])
+def test_config_goals_no_progress_repeat(goals_section, expected, monkeypatch):
+    """#406: jarvis.json goals.no_progress_repeat 解析（缺省 4；钳 [0,9999]；0=禁用；非数字回落）。"""
+    with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
+        monkeypatch.setenv("JARVIS_HOME", str(home))
+        json_file = Path(proj) / "jarvis.json"
+        data = {"goals": goals_section} if goals_section else {}
+        json_file.write_text(json.dumps(data), encoding="utf-8")
+        cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
+        assert cfg.goals_no_progress_repeat == expected
+
+
+@pytest.mark.parametrize("goals_section, expected", [
+    ({}, 8),
+    ({"no_change_turns": 3}, 3),
+    ({"no_change_turns": 0}, 0),
+    ({"no_change_turns": -5}, 0),
+    ({"no_change_turns": 99999}, 9999),
+    ({"no_change_turns": "x"}, 8),
+])
+def test_config_goals_no_change_turns(goals_section, expected, monkeypatch):
+    """#406: jarvis.json goals.no_change_turns 解析（缺省 8；钳 [0,9999]；0=禁用；非数字回落）。"""
+    with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
+        monkeypatch.setenv("JARVIS_HOME", str(home))
+        json_file = Path(proj) / "jarvis.json"
+        data = {"goals": goals_section} if goals_section else {}
+        json_file.write_text(json.dumps(data), encoding="utf-8")
+        cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
+        assert cfg.goals_no_change_turns == expected
+
+
+def test_no_progress_defaults_drift_guard():
+    """#406: config 缺省与 goals.NO_PROGRESS_REPEAT_DEFAULT / NO_CHANGE_TURNS_DEFAULT 同源（防漂移）。"""
+    assert g.NO_PROGRESS_REPEAT_DEFAULT == 4
+    assert g.NO_CHANGE_TURNS_DEFAULT == 8
+    with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
+        import os as _os
+
+        old_home = _os.environ.get("JARVIS_HOME")
+        _os.environ["JARVIS_HOME"] = str(home)
+        try:
+            json_file = Path(proj) / "jarvis.json"
+            json_file.write_text("{}", encoding="utf-8")
+            cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
+            assert cfg.goals_no_progress_repeat == g.NO_PROGRESS_REPEAT_DEFAULT
+            assert cfg.goals_no_change_turns == g.NO_CHANGE_TURNS_DEFAULT
+        finally:
+            if old_home is None:
+                _os.environ.pop("JARVIS_HOME", None)
+            else:
+                _os.environ["JARVIS_HOME"] = old_home

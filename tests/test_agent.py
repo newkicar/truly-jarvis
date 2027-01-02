@@ -25,6 +25,7 @@ from src import jump_in_queue as jq
 from src.agent import (
     JARVIS_HARNESS_SUFFIX,
     _goal_execute_failure_watch,
+    _goal_no_progress_watch,
     build_agent,
     build_main_prompt,
 )
@@ -875,6 +876,43 @@ def test_goal_execute_failure_watch_no_goal_or_paused_is_noop(goal_store):
     for _ in range(5):
         watch(sig, True, "tx")
     assert g.goal_status(thread_id="tx").status == g.GOAL_PAUSED
+
+
+# ---------------------------------------------------------------------------
+# #406：_goal_no_progress_watch（无进展观测 → goal 检测计数）
+# ---------------------------------------------------------------------------
+
+
+def test_goal_no_progress_watch_records_observation_and_change(goal_store):
+    """#406: 观测 → 检测 1 连击 +1；write_file/execute commit 类 → 检测 2 变更旗。"""
+    g.goal_set(thread_id="tx406a", objective="o")
+    watch = _goal_no_progress_watch()
+    sig = ("execute", json.dumps({"command": "pytest -q"}, sort_keys=True))
+    watch(sig, {"command": "pytest -q"}, "fp1", "tx406a")
+    watch(sig, {"command": "pytest -q"}, "fp1", "tx406a")
+    assert g.no_progress_repeat_state("tx406a", 1)[0] == 2
+    watch(("write_file", "{}"), {"file_path": "a.py"}, "fp2", "tx406a")
+    assert g.consume_file_changes("tx406a") == 1
+    # execute 的 commit/push/gh pr 类命令也记变更；普通命令不记
+    watch(("execute", "{}"), {"command": "git commit -m x"}, "fp3", "tx406a")
+    assert g.consume_file_changes("tx406a") == 1
+    watch(("execute", "{}"), {"command": "git status"}, "fp4", "tx406a")
+    assert g.consume_file_changes("tx406a") == 0
+
+
+def test_goal_no_progress_watch_no_goal_or_paused_is_noop(goal_store):
+    """#406: 无 goal / goal 非 active → 观测忽略不崩（计数不落盘，goal_id 换代自然失效）。"""
+    watch = _goal_no_progress_watch()
+    sig = ("execute", "{}")
+    for _ in range(3):
+        watch(sig, {"command": "x"}, "fp", "ghost406")
+    assert g.no_progress_repeat_state("ghost406", 1) == (0, 0)
+    g.goal_set(thread_id="tx406b", objective="o")
+    g.goal_pause(thread_id="tx406b")
+    for _ in range(3):
+        watch(sig, {"command": "x"}, "fp", "tx406b")
+    assert g.no_progress_repeat_state("tx406b", 1) == (0, 0)
+    assert g.consume_file_changes("tx406b") == 0
 
 
 # ---------------------------------------------------------------------------

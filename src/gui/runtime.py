@@ -811,6 +811,21 @@ class GuiPresenter:
                                 _goals.PROGRESS_EVERY_TURNS_DEFAULT,
                             )
                         ),
+                        # #406: 无进展检测阈值（runtime.config 缺字段 → 内核缺省 4 / 8）
+                        no_progress_repeat=int(
+                            getattr(
+                                rt.config,
+                                "goals_no_progress_repeat",
+                                _goals.NO_PROGRESS_REPEAT_DEFAULT,
+                            )
+                        ),
+                        no_change_turns=int(
+                            getattr(
+                                rt.config,
+                                "goals_no_change_turns",
+                                _goals.NO_CHANGE_TURNS_DEFAULT,
+                            )
+                        ),
                     )
                     if result.prompt:
                         if self.gate.is_running(kick_tid):

@@ -353,6 +353,21 @@ class TurnPresenter:
                             goals.PROGRESS_EVERY_TURNS_DEFAULT,
                         )
                     ),
+                    # #406: 无进展检测阈值（config 缺字段 → 内核缺省 4 / 8）
+                    no_progress_repeat=int(
+                        getattr(
+                            self.app.config,
+                            "goals_no_progress_repeat",
+                            goals.NO_PROGRESS_REPEAT_DEFAULT,
+                        )
+                    ),
+                    no_change_turns=int(
+                        getattr(
+                            self.app.config,
+                            "goals_no_change_turns",
+                            goals.NO_CHANGE_TURNS_DEFAULT,
+                        )
+                    ),
                 )
                 if result.prompt:
                     self.app.call_from_thread(self.app._queue.push, turn_thread_id, result.prompt)

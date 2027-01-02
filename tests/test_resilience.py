@@ -335,6 +335,72 @@ def test_doom_loop_block_events():
                       (sig, "default", 7, True), (sig, "default", 8, True)]
 
 
+def test_doom_loop_on_call_observes_executed_calls():
+    """#406: on_call 每个实际执行的调用外发一次（sig/args/结果指纹/thread_id）；拦本次路径不触发。"""
+    calls = []
+    mw = resilience.DoomLoopMiddleware(
+        on_call=lambda sig, args, fp, tid: calls.append((sig, args, fp, tid)),
+    )
+
+    def fail(req):
+        return ToolMessage(content="boom\n[Command failed with exit code 1]", name="execute", tool_call_id="c1")
+
+    req = _tool_request("execute", {"command": "stuck"})
+    for _ in range(8):
+        mw.wrap_tool_call(req, fail)
+    sig = ("execute", json.dumps({"command": "stuck"}, sort_keys=True))
+    fp = resilience.result_fingerprint("boom\n[Command failed with exit code 1]")
+    # 前 4 次真实执行 → 4 次观测；第 5-8 次拦本次（不经过 _post）→ 无观测
+    assert calls == [(sig, {"command": "stuck"}, fp, "default")] * 4
+
+
+def test_doom_loop_on_call_success_and_fingerprint():
+    """#406: 成功调用同样触发 on_call；结果内容不同 → 指纹不同（result_fingerprint 同源复用）。"""
+    fps = []
+    mw = resilience.DoomLoopMiddleware(on_call=lambda sig, args, fp, tid: fps.append(fp))
+
+    def ok_a(req):
+        return ToolMessage(content="result-A", name="grep", tool_call_id="c1")
+
+    def ok_b(req):
+        return ToolMessage(content="result-B", name="grep", tool_call_id="c1")
+
+    req = _tool_request("grep", {"pattern": "x"})
+    mw.wrap_tool_call(req, ok_a)
+    mw.wrap_tool_call(req, ok_b)
+    assert fps == [
+        resilience.result_fingerprint("result-A"),
+        resilience.result_fingerprint("result-B"),
+    ]
+
+
+def test_doom_loop_on_call_exception_swallowed():
+    """#406: on_call 观测器异常吞没（warning 留痕），工具结果与计数不受扰动。"""
+
+    def bad(sig, args, fp, tid):
+        raise RuntimeError("observer boom")
+
+    mw = resilience.DoomLoopMiddleware(on_call=bad)
+
+    def fail(req):
+        return ToolMessage(content="boom", name="execute", tool_call_id="c1", status="error")
+
+    req = _tool_request("execute", {"command": "x"})
+    out = mw.wrap_tool_call(req, fail)
+    assert out.content == "boom"
+
+
+def test_doom_loop_on_call_default_none_no_effect():
+    """#406: on_call 未配置（None）→ 零行为（旧行为逐字不变）。"""
+    mw = resilience.DoomLoopMiddleware(threshold=2)
+
+    def fail(req):
+        return ToolMessage(content="boom", name="execute", tool_call_id="c1", status="error")
+
+    req = _tool_request("execute", {"command": "x"})
+    assert mw.wrap_tool_call(req, fail).content == "boom"
+
+
 def test_doom_loop_drift_auto_recovers():
     """4 失败 + 2 拦截后，参数实质变化（Jaccard<0.5）自动恢复执行——无永久锁；失败重新武装 S=1。"""
     mw = resilience.DoomLoopMiddleware()
