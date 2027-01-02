@@ -169,6 +169,8 @@ def _cli_goal_step(
     turn,
     permission_state: dict | None,
     progress_every_turns: int | None = None,
+    no_progress_repeat: int | None = None,
+    no_change_turns: int | None = None,
 ) -> str | None:
     """#goal 06: CLI 目标自动续跑收口（纯函数）。返回续跑 prompt 或 None。
 
@@ -180,6 +182,8 @@ def _cli_goal_step(
 
     progress_every_turns（#404）：None → goals.PROGRESS_EVERY_TURNS_DEFAULT 缺省；
     由 _stream_turn 从 Config.goals_progress_every_turns 传入（jarvis.json 可调）。
+    no_progress_repeat / no_change_turns（#406）：同款透传（Config.goals_no_progress_repeat /
+    goals_no_change_turns；None → goals 内核缺省 4 / 8）。
     """
     from src import commands, goals
     from src.plan_mode import effective_mode
@@ -190,8 +194,16 @@ def _cli_goal_step(
         else False
     )
     every = goals.PROGRESS_EVERY_TURNS_DEFAULT if progress_every_turns is None else progress_every_turns
+    repeat = goals.NO_PROGRESS_REPEAT_DEFAULT if no_progress_repeat is None else no_progress_repeat
+    nochange = goals.NO_CHANGE_TURNS_DEFAULT if no_change_turns is None else no_change_turns
     result = goals.after_turn(
-        thread_id, turn, user_input, plan_mode=plan_mode, progress_every_turns=every
+        thread_id,
+        turn,
+        user_input,
+        plan_mode=plan_mode,
+        progress_every_turns=every,
+        no_progress_repeat=repeat,
+        no_change_turns=nochange,
     )
     if result.prompt:
         print(commands.goal_text(thread_id))
@@ -264,7 +276,16 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
         progress_every = (
             getattr(config, "goals_progress_every_turns", None) if config is not None else None
         )
-        nxt = _cli_goal_step(thread_id, user_input, turn, permission_state, progress_every)
+        # #406: 无进展检测阈值同款透传（缺字段 → None → 内核缺省 4 / 8）
+        np_repeat = (
+            getattr(config, "goals_no_progress_repeat", None) if config is not None else None
+        )
+        np_nochange = (
+            getattr(config, "goals_no_change_turns", None) if config is not None else None
+        )
+        nxt = _cli_goal_step(
+            thread_id, user_input, turn, permission_state, progress_every, np_repeat, np_nochange
+        )
         if nxt is None:
             break
         user_input = nxt

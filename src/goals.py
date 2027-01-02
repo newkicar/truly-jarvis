@@ -317,6 +317,166 @@ def clear_progress_streaks(thread_id: str | None = None) -> None:
         _PROGRESS_REPORTED.pop(str(thread_id), None)
 
 
+# #406: 无进展检测（两类检测器；计数仅内存、作用域 thread_id × goal_id，与
+# #27/#66/#404 同款纪律：不落盘、/goal resume 重启清零、clear_* 供测试清理）。
+# 检测 1 = 同工具+同参数+同结果哈希连续重复 NO_PROGRESS_REPEAT_DEFAULT 次
+# （DoomLoop on_call 观测面 → agent.py watch 转发 note_tool_observation）；
+# 检测 2 = 连续 NO_CHANGE_TURNS_DEFAULT 轮 token 消耗但零文件变更
+# （write_file/edit_file/delete 调用与 execute 的 git commit/push、gh pr 类命令
+# 记为变更——按调用尝试计数不论成败，保守防误伤；after_turn 每回合消费变更旗）。
+# 两段式：达阈值先 → 续跑输入附 nudge（要求换路径或汇报）；nudge 后仍触发
+# （连击继续增长）才 goal_pause（paused 非 blocked；该暂停路径压制 prompt 真正
+# 断链，与 #66 的 prompt+paused 并存不同）。检测只看结构化信号（工具名/参数/
+# 结果指纹/变更计数），不读模型文本。
+NO_PROGRESS_REPEAT_DEFAULT = 4
+NO_CHANGE_TURNS_DEFAULT = 8
+
+# 检测 2: 文件变更工具名（与 file_guard._WRITE_TOOLS 同集合）
+_FILE_CHANGE_TOOLS = frozenset({"write_file", "edit_file", "delete"})
+# 检测 2: execute 命令的变更标记（git commit / git push / gh pr 类）
+_CHANGE_CMD_RE = re.compile(r"\bgit\s+(?:commit|push)\b|\bgh\s+pr\b")
+
+# 检测 1: thread → goal → {"sig": tuple|None, "streak": int, "nudged_at": int}
+_NO_PROGRESS_REPEATS: dict[str, dict] = {}
+# 检测 2: thread → goal → {"streak": int, "nudged_at": int}
+_NO_CHANGE_STREAKS: dict[str, dict] = {}
+# 检测 2 中间态: thread → 本轮已观测的文件变更动作数（after_turn 每回合消费即清）
+_CHANGE_MARKS: dict[str, int] = {}
+
+
+def is_file_change(tool, args) -> bool:
+    """#406 检测 2: 工具调用是否算文件变更动作（纯函数）。
+
+    write_file/edit_file/delete 按调用尝试计（不论成败——保守防误伤）；
+    execute 只认 git commit / git push / gh pr 类命令；其余一律非变更。
+    """
+    if str(tool) in _FILE_CHANGE_TOOLS:
+        return True
+    if str(tool) == "execute" and isinstance(args, dict):
+        return bool(_CHANGE_CMD_RE.search(str(args.get("command") or "")))
+    return False
+
+
+def no_progress_stop_reason(kind: str, n: int) -> str:
+    """#406: 暂停原因文案（状态行与通知单一出处；kind ∈ {"repeat", "no_change"}）。"""
+    if kind == "repeat":
+        return f"无进展：同一工具调用连续重复 {int(n)} 次（同参数同结果）"
+    return f"无进展：连续 {int(n)} 轮 token 消耗但零文件变更"
+
+
+def no_progress_nudge(kind: str, n: int) -> str:
+    """#406: 暂停前 nudge 文案（附续跑输入；要求换路径或汇报，不阻断本轮工作）。"""
+    if kind == "repeat":
+        return (
+            f"[无进展提醒] 同一工具调用（同参数同结果）已连续重复 {int(n)} 次。"
+            "下一步必须换路径：换方法类别、实质改变参数，或直接用已有信息作答；"
+            "若确实没有可执行动作，请汇报现状并停止——继续重复将自动暂停目标。"
+        )
+    return (
+        f"[无进展提醒] 已连续 {int(n)} 轮有 token 消耗但零文件变更。"
+        "下一步必须产生实际文件变更（write/edit/delete 或 commit/push），"
+        "或汇报现状并停止——继续空转将自动暂停目标。"
+    )
+
+
+def note_tool_observation(thread_id: str, goal_id, signature) -> int:
+    """#406 检测 1: 工具调用观测（DoomLoop on_call → agent.py watch 转发；仅内存）。
+
+    signature = (工具名, 规范化参数, 结果指纹) 三元组：同签名 → 连击 +1，
+    签名变化 → 重新武装（=1，nudge 旗一并清）。goal_id None → 0 不写。
+    返回变更后的连击。
+    """
+    if goal_id is None:
+        return 0
+    st = _NO_PROGRESS_REPEATS.setdefault(str(thread_id), {}).setdefault(
+        goal_id, {"sig": None, "streak": 0, "nudged_at": 0}
+    )
+    sig = tuple(signature)
+    if sig == st["sig"]:
+        st["streak"] += 1
+    else:
+        st["sig"], st["streak"], st["nudged_at"] = sig, 1, 0
+    return int(st["streak"])
+
+
+def no_progress_repeat_state(thread_id: str, goal_id=None) -> tuple[int, int]:
+    """#406 检测 1 只读: (连击, nudge 时连击；0=未 nudge)。goal_id None → (0, 0)。"""
+    if goal_id is None:
+        return (0, 0)
+    st = _NO_PROGRESS_REPEATS.get(str(thread_id), {}).get(goal_id)
+    if not st:
+        return (0, 0)
+    return (int(st["streak"]), int(st["nudged_at"]))
+
+
+def mark_no_progress_nudged(thread_id: str, goal_id, streak: int) -> None:
+    """#406 检测 1: 记 nudge 旗（nudged_at = nudge 时连击；其后增长 = 仍触发）。"""
+    st = _NO_PROGRESS_REPEATS.get(str(thread_id), {}).get(goal_id) if goal_id is not None else None
+    if st is not None:
+        st["nudged_at"] = int(streak)
+
+
+def note_file_change(thread_id: str) -> None:
+    """#406 检测 2: 记一次文件变更动作（agent.py watch 经 is_file_change 命中后调用）。"""
+    _CHANGE_MARKS[str(thread_id)] = _CHANGE_MARKS.get(str(thread_id), 0) + 1
+
+
+def consume_file_changes(thread_id: str) -> int:
+    """#406 检测 2: 读取并清除本轮文件变更动作计数（after_turn 每回合消费；未读旗不跨轮悬挂）。"""
+    return _CHANGE_MARKS.pop(str(thread_id), 0)
+
+
+def note_turn_no_change(thread_id: str, goal_id, changed: bool, spent_tokens: bool) -> int:
+    """#406 检测 2: 回合后更新零变更连击（仅内存）。
+
+    changed=True → 清零（nudge 旗一并清）；changed=False 且 spent_tokens=True → +1；
+    其余不动（无 token 消耗的轮不算「消耗了却没产出」）。goal_id None → 0 不写。
+    返回变更后的连击。
+    """
+    if goal_id is None:
+        return 0
+    st = _NO_CHANGE_STREAKS.setdefault(str(thread_id), {}).setdefault(
+        goal_id, {"streak": 0, "nudged_at": 0}
+    )
+    if changed:
+        st["streak"], st["nudged_at"] = 0, 0
+    elif spent_tokens:
+        st["streak"] += 1
+    return int(st["streak"])
+
+
+def no_change_state(thread_id: str, goal_id=None) -> tuple[int, int]:
+    """#406 检测 2 只读: (零变更连击, nudge 时连击；0=未 nudge)。goal_id None → (0, 0)。"""
+    if goal_id is None:
+        return (0, 0)
+    st = _NO_CHANGE_STREAKS.get(str(thread_id), {}).get(goal_id)
+    if not st:
+        return (0, 0)
+    return (int(st["streak"]), int(st["nudged_at"]))
+
+
+def mark_no_change_nudged(thread_id: str, goal_id, streak: int) -> None:
+    """#406 检测 2: 记 nudge 旗（与 mark_no_progress_nudged 同款）。"""
+    st = _NO_CHANGE_STREAKS.get(str(thread_id), {}).get(goal_id) if goal_id is not None else None
+    if st is not None:
+        st["nudged_at"] = int(streak)
+
+
+def clear_no_progress(thread_id: str | None = None) -> None:
+    """清 #406 无进展检测状态（两类连击 + nudge 旗 + 变更旗）：thread_id=None 全清。
+
+    用于 /goal resume 重启清零与测试清理。
+    """
+    if thread_id is None:
+        _NO_PROGRESS_REPEATS.clear()
+        _NO_CHANGE_STREAKS.clear()
+        _CHANGE_MARKS.clear()
+    else:
+        _NO_PROGRESS_REPEATS.pop(str(thread_id), None)
+        _NO_CHANGE_STREAKS.pop(str(thread_id), None)
+        _CHANGE_MARKS.pop(str(thread_id), None)
+
+
 def format_progress_report(done: str, doing: str, blocked: str, reported_at: str) -> str:
     """#404: 进度汇报稳定格式（单一出处——#403 压缩钉住提醒 / #402 完成审计 / #407 历史 / GUI 卡片都引用本格式，勿自由发挥）。
 
@@ -908,10 +1068,11 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
 
     已 active 显式报错；终态 → TerminalGoalError；无记录 → NoGoalError。
     重启成功时同一次原子写内 pop last_stop_reason 并清空回合计数 / execute 失败连击 /
-    无汇报连击（#404），自动续跑链全量重启。
+    无汇报连击（#404）/ 无进展检测连击与变更旗（#406），自动续跑链全量重启。
 
-    #410: 内存计数清空（empty_turns/execute_failures/doom_pause/progress_streaks）移到护栏成功之后——
-    写盘失败/并发冲突时不得白白清掉触发计数（重启未生效则计数应保持）。
+    #410: 内存计数清空（empty_turns/execute_failures/doom_pause/progress_streaks/
+    no_progress）移到护栏成功之后——写盘失败/并发冲突时不得白白清掉触发计数
+    （重启未生效则计数应保持）。
     """
     out: list[dict] = []
 
@@ -935,6 +1096,7 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
     clear_execute_failures(thread_id)
     clear_doom_pause(thread_id)  # #66: harness 拦截自动暂停 pending flag
     clear_progress_streaks(thread_id)  # #404: 无汇报连击 + 已汇报旗（重启重新计数）
+    clear_no_progress(thread_id)  # #406: 无进展检测两连击 + nudge 旗 + 变更旗（重启重新计数）
     return Goal.from_dict(out[-1], thread_id)
 
 
@@ -1737,6 +1899,12 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
     nudge = progress_request_nudge(goal, ctx)
     if nudge:
         prompt = prompt + "\n" + nudge
+    # #406: 无进展 nudge（after_turn 经 _no_progress_scan 预算传入 ctx["np_nudges"]；
+    # 只提醒不门禁——换路径或汇报；预算收尾轮不附——上方已早 return）
+    for note_text in ctx.get("np_nudges") or []:
+        note_text = str(note_text or "").strip()
+        if note_text:
+            prompt = prompt + "\n" + note_text
     # #405: 在途后台子代理 → 等待明示（防续跑轮重复派活；结果由 jump_in 自动注入）
     bg_names = [str(n) for n in (ctx.get("bg_inflight") or []) if str(n).strip()]
     if bg_names:
@@ -1933,7 +2101,8 @@ class AfterTurnResult:
       last_stop_reason）；blocked=True 仅由 3 连空回合触发源产生
     - #66 paused: 本轮 harness 拦截信号（同名同参拦截连击达 DOOM_PAUSE_TOLERANCE）把 goal
       成功升级进 paused（True；前端据此 notify /goal resume 续跑）；存储 GoalError
-      吞没后保持 False
+      吞没后保持 False。#406 无进展暂停同走本字段（stop_reason 区分触发源；
+      该路径 prompt 置 None 真正断链）
     """
 
     kind: str
@@ -1979,6 +2148,50 @@ def _maybe_append_compaction_note(thread_id: str, goal: Goal | None, prompt: str
         return prompt
 
 
+def _turn_delta_tokens(turn) -> int:
+    """#406/#24: 本轮 token 消耗增量（last_usage.delta_tokens；容错 0）。"""
+    lu = getattr(turn, "last_usage", None)
+    if not isinstance(lu, dict):
+        return 0
+    try:
+        return int(lu.get("delta_tokens", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _no_progress_scan(thread_id, goal, active, turn, tdelta, repeat_threshold, change_threshold):
+    """#406: 两类无进展检测（返回 = (附续跑输入的 nudge 文案列表, 暂停原因或 None)）。
+
+    检测 2 先消费本轮文件变更旗再更新连击（cancel/abandon 轮不动计数，与
+    note_turn_activity 同纪律；旗仍消费防跨轮悬挂）。阶段判定（暂停优先于
+    nudge——暂停即断链，nudge 无意义）：
+    - 连击 ≥ 阈值且未 nudge → nudge 文案（记 nudged_at，本轮不暂停）；
+    - 已 nudge 且连击 > nudged_at（仍触发/升级）→ 暂停原因（检测 1 优先）。
+    阈值 ≤0 = 对应检测禁用；goal 缺失/非 active / active=False → ([], None)。
+    """
+    changed = consume_file_changes(thread_id)
+    if not active or goal is None or goal.status != GOAL_ACTIVE:
+        return ([], None)
+    if getattr(turn, "outcome", None) in ("cancel", "abandon"):
+        return ([], None)
+    gid = goal.goal_id
+    streak1, nudged1 = no_progress_repeat_state(thread_id, gid)
+    streak2 = note_turn_no_change(thread_id, gid, changed > 0, tdelta > 0)
+    _, nudged2 = no_change_state(thread_id, gid)
+    if repeat_threshold > 0 and streak1 >= repeat_threshold and nudged1 and streak1 > nudged1:
+        return ([], no_progress_stop_reason("repeat", streak1))
+    if change_threshold > 0 and streak2 >= change_threshold and nudged2 and streak2 > nudged2:
+        return ([], no_progress_stop_reason("no_change", streak2))
+    nudges: list[str] = []
+    if repeat_threshold > 0 and streak1 >= repeat_threshold and not nudged1:
+        mark_no_progress_nudged(thread_id, gid, streak1)
+        nudges.append(no_progress_nudge("repeat", streak1))
+    if change_threshold > 0 and streak2 >= change_threshold and not nudged2:
+        mark_no_change_nudged(thread_id, gid, streak2)
+        nudges.append(no_progress_nudge("no_change", streak2))
+    return (nudges, None)
+
+
 def _progress_count_after_turn(thread_id: str, goal: Goal | None, active: bool) -> int:
     """#404: 回合后更新无汇报连击（消费「本轮已汇报」旗：已汇报 → 清零，未汇报 → +1）。
 
@@ -2001,6 +2214,8 @@ def after_turn(  # noqa: C901
     plan_mode: bool = False,
     active: bool = True,
     progress_every_turns: int = PROGRESS_EVERY_TURNS_DEFAULT,
+    no_progress_repeat: int = NO_PROGRESS_REPEAT_DEFAULT,
+    no_change_turns: int = NO_CHANGE_TURNS_DEFAULT,
 ) -> AfterTurnResult:
     """回合结束后的目标收口序列（CLI/TUI/GUI 单一收口点，纯逻辑不 import 任何前端）。
 
@@ -2010,6 +2225,10 @@ def after_turn(  # noqa: C901
        turn.termination_source=="interrupt-pending" 内核推导，前端不再传参）/
        empty_turn_count（#25 内存计数）/ progress_streak + progress_every_turns
        （#404 无汇报连击与索取阈值），前端不再手拼 ctx）
+    1b. #406: 两类无进展检测（_no_progress_scan）——nudge 经 ctx["np_nudges"]
+        入 continuation_decision 附续跑输入；暂停原因 → goal_pause 断链
+        （阈值 no_progress_repeat / no_change_turns 由前端从 Config 透传，
+        缺省 goals.NO_PROGRESS_REPEAT_DEFAULT / NO_CHANGE_TURNS_DEFAULT）
     2. kind ∈ {continuation, budget} 且 active=True → goal_note_turn 记账
        （#410: _bookkeep——GoalError 族吞没（NoGoal/Terminal 等）仍出 prompt，
        续跑链不断；StaleGoalVersion（与 /goal 命令写撞车）warning 留痕后跳过，
@@ -2027,6 +2246,9 @@ def after_turn(  # noqa: C901
     4b. #66: 内存 harness 拦截 pending flag（doom_pause_flag）active 且 goal active →
          goal_pause(stop_reason=DOOM_PAUSE_STOP_REASON) 自动暂停 + 清 flag（消费一次
          语义）；goal_pause 已写 last_stop_reason，本断链留痕跳过
+    4c. #406: 无进展暂停原因非空且 #66 未先暂停 → goal_pause(stop_reason=原因)
+        + prompt=None 真正断链（与 #66 的 prompt+paused 并存不同；计数清零由
+        /goal resume 重启承担）
     入队 / 打印 / 重投等队列语义留在调用方适配器，本函数不碰队列。
     """
     goal = goal_status(thread_id=thread_id)
@@ -2051,6 +2273,12 @@ def after_turn(  # noqa: C901
     # #404: 无汇报连击（内存，thread×goal 作用域）——消费本轮「已汇报」旗更新连击，
     # 随 ctx 传入 continuation_decision（达阈值时续跑 prompt 附「先汇报再继续」索取）
     progress_count = _progress_count_after_turn(thread_id, goal, active)
+    # #406: 两类无进展检测——nudge 入 ctx 由 continuation_decision 附续跑输入；
+    # 暂停原因在 #66 块之后消费（goal_pause 断链 + prompt=None）
+    tdelta = _turn_delta_tokens(turn)
+    np_nudges, np_pause = _no_progress_scan(
+        thread_id, goal, active, turn, tdelta, no_progress_repeat, no_change_turns
+    )
     decision = continuation_decision(
         goal,
         turn,
@@ -2063,6 +2291,8 @@ def after_turn(  # noqa: C901
             "progress_every_turns": progress_every_turns,
             # #405: 在途后台子代理名清单（内存台账；有在途 → 续跑 prompt 附等待明示）
             "bg_inflight": bg_inflight_names(thread_id),
+            # #406: 无进展 nudge 文案（_no_progress_scan 预算；空表 = 零附注）
+            "np_nudges": np_nudges,
         },
     )
     prompt: str | None = None
@@ -2078,16 +2308,11 @@ def after_turn(  # noqa: C901
     # #24: token 记账（事件级汇总，last_usage 由 streaming 跨 HITL resume 轮累积）
     # #405: 主流水线路径记 source="main"（构成桶主代理）；流外子代理消耗
     # （后台任务/审计）由 src.background_subagents / src.goal_tools 记 source="sub"
-    lu = getattr(turn, "last_usage", None)
-    if isinstance(lu, dict) and active and goal is not None and goal.status == GOAL_ACTIVE:
-        try:
-            tdelta = int(lu.get("delta_tokens", 0))
-        except (TypeError, ValueError):
-            tdelta = 0
-        if tdelta > 0:
-            # #410: 经 _bookkeep（StaleGoalVersion warning 留痕跳过；GoalError 族吞没）；
-            # #405: source="main" 显式（构成桶主代理；缺省同值，显式表意）
-            _bookkeep(goal_note_tokens, thread_id=thread_id, delta=tdelta, source="main")
+    # #406: tdelta 已在 scan 前提取（_turn_delta_tokens），此处直接复用
+    if active and goal is not None and goal.status == GOAL_ACTIVE and tdelta > 0:
+        # #410: 经 _bookkeep（StaleGoalVersion warning 留痕跳过；GoalError 族吞没）；
+        # #405: source="main" 显式（构成桶主代理；缺省同值，显式表意）
+        _bookkeep(goal_note_tokens, thread_id=thread_id, delta=tdelta, source="main")
     # #24 防死循环：token 耗尽是稳定态——收尾轮标记终态后 decision 仍为 budget，
     # 若 prompt 重排则无限循环；终态已落盘即置 None（turns 流 budget_marked 时
     # decision 恒 none，零影响）。#401: 时间预算耗尽同构（成因=time 同样稳定）
@@ -2109,6 +2334,13 @@ def after_turn(  # noqa: C901
     ):
         paused = _bookkeep(goal_pause, thread_id=thread_id, stop_reason=DOOM_PAUSE_STOP_REASON)
         clear_doom_pause(thread_id)
+    # #406: 无进展暂停（nudge 已经 ctx np_nudges 附进 prompt）——本暂停路径压制
+    # prompt 真正断链（与 #66 的 prompt+paused 并存不同）；#66 已暂停则不重复暂停。
+    # 计数/nudge 旗不清（goal_resume 重启统一清；paused 期间 scan 门早退天然失活）。
+    if np_pause and not paused:
+        paused = _bookkeep(goal_pause, thread_id=thread_id, stop_reason=np_pause)
+        if paused:
+            prompt = None
     # diagnosing-bugs /goal 修复：active 但本轮断链（kind=none、非存储/终态类）→ 留痕
     # （goal_text 带「已停」尾注 + /goal resume 重启手柄读此字段）；存储异常吞没（展示层 best-effort）。
     # #27：触发源「3 连空回合」升级进 blocked 态（非终态，/goal resume 重启并清计数）；

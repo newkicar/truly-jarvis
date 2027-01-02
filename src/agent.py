@@ -599,6 +599,32 @@ def _goal_doom_pause_watch():
     return on_block
 
 
+def _goal_no_progress_watch():
+    """#406: DoomLoop on_call 观测器 → goal 无进展检测（检测 1 连击 + 检测 2 变更旗）。
+
+    仅主代理挂载（subagents.py 不挂 DoomLoop，子代理工具调用不计入 #406——
+    已知边界，Issue #406 PR 说明）；best-effort——中间件吞掉回调异常
+    （resilience on_call 调用处），观测器再防 goal_status 存储异常扰动工具链。
+    无 goal / goal 非 active → 忽略（计数不落盘，goal_id 换代自然失效）。
+    检测 2 的连击推进与 nudge/暂停判定在 goals._no_progress_scan（after_turn 消费）。
+    """
+
+    def on_call(signature, args, result_fp, thread_id):
+        from src import goals as g
+
+        tid = str(thread_id)
+        goal = g.goal_status(thread_id=tid)
+        if goal is None or goal.status != g.GOAL_ACTIVE:
+            return
+        if g.is_file_change(signature[0], args):
+            g.note_file_change(tid)
+        g.note_tool_observation(
+            tid, goal.goal_id, (str(signature[0]), str(signature[1]), str(result_fp))
+        )
+
+    return on_call
+
+
 def _resolve_model_stores(config, model, checkpointer, store, profile_spec):
     """解析模型/checkpointer/store 三件套（ticket 02：profile 分支用 profile 的 model_id）。"""
     if profile_spec is not None:
@@ -1161,6 +1187,8 @@ def _build_middleware_stack(
             on_streak=_goal_execute_failure_watch(),
             # #66: 拦截信号（同名同参精确命中连击 8）-> 目标自动暂停 pending flag
             on_block=_goal_doom_pause_watch(),
+            # #406: 每执行调用观测 -> 无进展检测（同签名连击 + 文件变更旗）
+            on_call=_goal_no_progress_watch(),
             #347: 共享权限状态——交互前端登记 doom_hitl 标记后达阈值走 HITL 询问
             permission_state=permission_state,
         ),

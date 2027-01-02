@@ -348,6 +348,11 @@ class Config:
     # #404: 连续无进度汇报索取阈值；jarvis.json goals.progress_every_turns，缺省 10
     # （0=从不索取；与 goals.PROGRESS_EVERY_TURNS_DEFAULT 同源，test_goals 漂移守卫钉测）
     goals_progress_every_turns: int = 10
+    # #406: 无进展检测阈值；jarvis.json goals.no_progress_repeat / goals.no_change_turns，
+    # 缺省 4 / 8（0=对应检测禁用；与 goals.NO_PROGRESS_REPEAT_DEFAULT /
+    # NO_CHANGE_TURNS_DEFAULT 同源，test_goals 漂移守卫钉测）
+    goals_no_progress_repeat: int = 4
+    goals_no_change_turns: int = 8
     # #379: 合并队列（jarvis.json merge_queue 段）。红线：mq_auto 缺省 False =
     # 每次实际合并前弹卡人工确认；auto=True 仅限 verify PASS + CI 全绿 + 无冲突，
     # 且档位只能用户显式写 jarvis.json 开启（工具面不暴露 auto 参数，模型开不了）。
@@ -901,6 +906,24 @@ def load_config(  # noqa: C901
         goals_progress_every_turns = 10
     goals_progress_every_turns = max(0, min(goals_progress_every_turns, 9999))
 
+    # #406: goals.no_progress_repeat 缺省 4（= goals.NO_PROGRESS_REPEAT_DEFAULT，
+    # 同工具+同参数+同结果连续重复阈值）；数值钳 [0, 9999]（0=检测 1 禁用）；
+    # 非数字回落默认 + warning
+    try:
+        goals_no_progress_repeat = int(goals_cfg.get("no_progress_repeat", 4))
+    except (TypeError, ValueError):
+        logging.warning("goals.no_progress_repeat 非整数，回落默认 4: %r", goals_cfg.get("no_progress_repeat"))
+        goals_no_progress_repeat = 4
+    goals_no_progress_repeat = max(0, min(goals_no_progress_repeat, 9999))
+    # #406: goals.no_change_turns 缺省 8（= goals.NO_CHANGE_TURNS_DEFAULT，
+    # 零文件变更连续轮数阈值）；数值钳 [0, 9999]（0=检测 2 禁用）；非数字回落默认 + warning
+    try:
+        goals_no_change_turns = int(goals_cfg.get("no_change_turns", 8))
+    except (TypeError, ValueError):
+        logging.warning("goals.no_change_turns 非整数，回落默认 8: %r", goals_cfg.get("no_change_turns"))
+        goals_no_change_turns = 8
+    goals_no_change_turns = max(0, min(goals_no_change_turns, 9999))
+
     # #379: merge_queue 段（auto 档位缺省 False = 红线：合并前必弹卡；坏值回落
     # 默认 + warning；非 dict 段 → 全缺省不崩。档位只能用户显式写这里开启）
     mq_cfg = data.get("merge_queue", {})
@@ -1053,6 +1076,8 @@ def load_config(  # noqa: C901
         goals_token_budget=goals_token_budget,
         goals_complete_audit=goals_complete_audit,
         goals_progress_every_turns=goals_progress_every_turns,
+        goals_no_progress_repeat=goals_no_progress_repeat,
+        goals_no_change_turns=goals_no_change_turns,
         mq_auto=mq_auto,
         mq_merge_method=mq_merge_method,
         mq_skip_independent=mq_skip_independent,

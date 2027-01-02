@@ -1908,6 +1908,26 @@ def test_goal_text_cancel_stop_reason():
         assert "（/goal resume 重启）" in line
 
 
+def test_goal_text_paused_stop_reason():
+    """#406: paused 态带 stop_reason（harness 自动暂停）→ 状态行「已停」尾注写明触发原因；
+    手动 pause（无 stop_reason）→ 尾注不渲染（既有行为不变）。"""
+    from src import goals as g
+
+    with _goal_tmp("paused-reason") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="o")
+        g.goal_pause(path=p, thread_id="t1")  # 手动暂停无原因
+        assert "已停" not in commands.goal_text("t1", p)
+        g.goal_set(path=p, thread_id="t2", objective="o2")
+        g.goal_pause(
+            path=p, thread_id="t2", stop_reason=g.no_progress_stop_reason("repeat", 5)
+        )
+        line = commands.goal_text("t2", p)
+        assert "目标 [已暂停]" in line
+        assert g.no_progress_stop_reason("repeat", 5) in line
+        assert "（/goal resume 重启）" in line
+
+
 def test_goal_dispatch_hook(monkeypatch):
     import src.goals as g_mod
 

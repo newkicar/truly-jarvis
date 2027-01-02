@@ -388,6 +388,7 @@ class DoomLoopMiddleware(AgentMiddleware):
         jaccard: float = DOOM_LOOP_JACCARD,
         on_streak: Callable[[tuple[str, str], bool, str], None] | None = None,
         on_block: Callable[[tuple[str, str], str, int, bool], None] | None = None,
+        on_call: Callable[[tuple[str, str], object, str, str], None] | None = None,
         permission_state: dict | None = None,
     ):
         super().__init__()
@@ -404,6 +405,11 @@ class DoomLoopMiddleware(AgentMiddleware):
         # 拦截事件回调 (signature, thread_id, 连发计数 C, 是否严格同参)；
         # best-effort：异常吞没，不扰动工具链。
         self._on_block = on_block
+        # #406: 工具调用观测回调 (signature, args, 结果指纹, thread_id)——每个
+        # 实际执行的调用都触发（成功/失败；拦截路径不经过 _post 天然不触发，
+        # 与 on_streak 同纪律）；best-effort：异常吞没，不扰动工具链。
+        # 消费方（goals.py #406 无进展检测）自行判阈值/nudge/暂停，本层只观测。
+        self._on_call = on_call
         # #347: 共享权限状态引用——doom_hitl 标记（交互前端登记）+ YOLO 判定。
         # 与 deny/plan middleware 共享同一 dict（agent 重建按引用续接）。
         self._permission_state = permission_state
@@ -628,6 +634,9 @@ class DoomLoopMiddleware(AgentMiddleware):
         sig = _tool_signature(request)
         canon = sig[1]
         tokens = arg_tokens(self._args_of(request))
+        # #406: 每个实际执行的调用都外发观测（同源复用：_tool_signature 参数
+        # 规范化 + result_fingerprint 结果指纹）；拦截路径不经过本函数天然不触发。
+        self._emit_call(request, result, sig)
         if not self._is_failure(result):
             # 成功：全部计数清零，刷新「上次执行」基线。
             st["S"] = st["C"] = st["B"] = 0
@@ -669,6 +678,23 @@ class DoomLoopMiddleware(AgentMiddleware):
             self._on_block(sig, tid, st["C"], exact)
         except Exception:  # noqa: BLE001 — 观测器故障不得影响执行
             logging.warning("doom-loop on_block 回调异常（吞没）", exc_info=True)
+
+    def _emit_call(self, request, result, sig: tuple[str, str]) -> None:
+        """#406: 工具调用观测外发（(signature, args, 结果指纹, thread_id)）。
+
+        每个实际执行的调用触发一次（成功/失败都算；拦截路径不经过 _post 天然
+        不触发——该路径已由 #66 doom-pause 观测面覆盖）。best-effort：异常吞没。
+        消费方（goals.py 无进展检测）自行判阈值/nudge/暂停，本层只观测。
+        """
+        if self._on_call is None:
+            return
+        try:
+            thread_id = _request_scope(request)[1]
+            args = self._args_of(request)
+            fp = result_fingerprint(getattr(result, "content", ""))
+            self._on_call(sig, args, fp, thread_id)
+        except Exception:  # noqa: BLE001 — 观测器故障不得影响执行
+            logging.warning("doom-loop on_call 回调异常（吞没）", exc_info=True)
 
     def wrap_tool_call(self, request, handler):
         hit = self._hit(request)
