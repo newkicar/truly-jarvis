@@ -6,7 +6,7 @@
 
 | Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
 |---|---|---|---|---|
-| `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | 🔵 **dev 已派发**（2027-01-02，worktree 基于 `a5a1e53`；AC 7 条见 Issue 正文；triage：needs-triage → bug + ready-for-agent） |
+| `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | 🟡 **待验证**——dev 已交付：[PR #421](https://github.com/newkicar/truly-jarvis/pull/421)（head `01db06f`，3 文件全 tests/ +94/−25，src/ 零改动）：根因实证 = Textual 8.2.8 `wait_for_idle` 墙钟预算 1s > 注入 0.2s 审批超时 → 超时自动拒绝先 pop modal → 瞬时 screen 断言竞态；修复 = push 事件同步记录（早于超时计时启动，负载免疫）+ 有界等待 + `screen_diag` 诊断；新增共享 helper `tests/_tui_wait.py`（wait_until，lilbee 范式）收口同族 2 用例（3 用例 4 调用点，谓词逐字等价）；稳定性 30/30 全绿 + 定向 85 passed + check.py PASSED；CI lint 绿、test/test-windows 跑批中；**独立验证 Agent 已派发**（detached worktree 自测，竞态模拟探针 + ≥30 次独立循环） |
 
 ## 并行度与冲突分析
 
