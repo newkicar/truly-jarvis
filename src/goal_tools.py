@@ -27,6 +27,22 @@ from langchain_core.tools import tool
 from src import goals
 
 
+def _goal_audit_lines(goal) -> list[str]:
+    """#402: 完成审计查询尾行三条（证据 / 待审计提示 / 结论）；无则空列表。
+
+    从 get_goal 抽出满足 C901 复杂度门禁（行为保持重构：输出行、顺序与条件逐字不变）。
+    """
+    lines: list[str] = []
+    if goal.audit_evidence:
+        lines.append("审计证据：" + goal.audit_evidence)
+    # #402: 完成审计状态（待审计 / 最近结论）——模型可自查审计进度
+    if goal.audit_requested_at and not goal.audit_conclusion and goal.status not in ("complete", "budget_limited"):
+        lines.append("完成审计：待审计（complete 已申请，verify 逐条核对中）")
+    if goal.audit_conclusion:
+        lines.append("审计结论：" + goal.audit_conclusion)
+    return lines
+
+
 def build_goal_tools(  # noqa: C901
     permission_state: dict | None,
     goals_path=None,
@@ -241,13 +257,7 @@ def build_goal_tools(  # noqa: C901
             else:
                 lines.append("时间预算：" + goals.format_duration(used_s) + "/" + goals.format_duration(goal.time_budget))
                 lines.append("时间剩余：" + goals.format_duration(max(goal.time_budget - used_s, 0)))
-        if goal.audit_evidence:
-            lines.append("审计证据：" + goal.audit_evidence)
-        # #402: 完成审计状态（待审计 / 最近结论）——模型可自查审计进度
-        if goal.audit_requested_at and not goal.audit_conclusion and goal.status not in ("complete", "budget_limited"):
-            lines.append("完成审计：待审计（complete 已申请，verify 逐条核对中）")
-        if goal.audit_conclusion:
-            lines.append("审计结论：" + goal.audit_conclusion)
+        lines.extend(_goal_audit_lines(goal))
         if goal.completed_at:
             lines.append("completed_at：" + goal.completed_at)
         return "\n".join(lines)

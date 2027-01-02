@@ -294,6 +294,16 @@ def _as_int(value, default: int) -> int:
         return default
 
 
+def _put_opt(d: dict, pairs) -> None:
+    """#402: 可选字段条件写——值非 None 才写入；键序 = pairs 顺序（序列化键序是行为契约）。
+
+    从 Goal.to_dict 抽出满足 C901 复杂度门禁（行为保持重构：写入条件与键序逐字不变）。
+    """
+    for key, value in pairs:
+        if value is not None:
+            d[key] = value
+
+
 @dataclass(frozen=True)
 class Goal:
     """单个会话的持久目标记录（goals.json 值 shape）。"""
@@ -339,33 +349,40 @@ class Goal:
             "turns_used": self.turns_used,
             "max_turns": self.max_turns,
         }
-        if self.completed_at is not None:
-            d["completed_at"] = self.completed_at
-        if self.audit_evidence is not None:
-            d["audit_evidence"] = self.audit_evidence
-        if self.last_stop_reason is not None:
-            d["last_stop_reason"] = self.last_stop_reason
+        # #402: 条件写收拢进 _put_opt（分 3 段，段间恒写行与 truthy if 原位保留——
+        # 序列化键序是行为契约，写入条件逐字不变）
+        _put_opt(
+            d,
+            [
+                ("completed_at", self.completed_at),
+                ("audit_evidence", self.audit_evidence),
+                ("last_stop_reason", self.last_stop_reason),
+            ],
+        )
         d["tokens_used"] = self.tokens_used
-        if self.token_budget is not None:
-            d["token_budget"] = self.token_budget
-        if self.time_budget is not None:
-            d["time_budget"] = self.time_budget
-        if self.active_since is not None:
-            d["active_since"] = self.active_since
+        _put_opt(
+            d,
+            [
+                ("token_budget", self.token_budget),
+                ("time_budget", self.time_budget),
+                ("active_since", self.active_since),
+            ],
+        )
         if self.active_seconds:
             d["active_seconds"] = self.active_seconds
         if self.budget_exhausted_kind:
             d["budget_exhausted_kind"] = self.budget_exhausted_kind
         if self.pending_approval:
             d["pending_approval"] = True
-        if self.audit_requested_at is not None:
-            d["audit_requested_at"] = self.audit_requested_at
-        if self.audit_conclusion is not None:
-            d["audit_conclusion"] = self.audit_conclusion
-        if self.audit_details is not None:
-            d["audit_details"] = self.audit_details
-        if self.audit_checked_at is not None:
-            d["audit_checked_at"] = self.audit_checked_at
+        _put_opt(
+            d,
+            [
+                ("audit_requested_at", self.audit_requested_at),
+                ("audit_conclusion", self.audit_conclusion),
+                ("audit_details", self.audit_details),
+                ("audit_checked_at", self.audit_checked_at),
+            ],
+        )
         return d
 
     @classmethod
