@@ -2011,8 +2011,8 @@ def test_goal_kick_prompt_edit_bare_none():
 
 
 def test_goal_listed_in_help_and_slash_completion():
-    assert "/goal <objective>|status|pause|resume|clear|edit" in commands.CLI_HELP
-    assert "/goal <objective>|status|pause|resume|clear|edit" in commands.TUI_HELP
+    assert "/goal <objective>|status|pause|resume|clear|edit|budget <额度|off>|timeout <时长|off>|confirm" in commands.CLI_HELP
+    assert "/goal <objective>|status|pause|resume|clear|edit|budget <额度|off>|timeout <时长|off>|confirm" in commands.TUI_HELP
     from src.slash_completion import SLASH_COMMANDS
     names = [c.name for c in SLASH_COMMANDS]
     assert "/goal" in names
@@ -2300,6 +2300,98 @@ def test_goal_timeout_off_creates_unlimited(monkeypatch):
         out = commands.goal_command_text("t1", "/goal --timeout off obj", p)
         assert g.goal_status(path=p, thread_id="t1").time_budget == 0
         assert "时间 不限" in out
+
+
+# --- /goal confirm 人工确认 + 审计状态行（#402）------------------------------
+
+def test_goal_confirm_no_goal():
+    with _goal_tmp("confirm-none") as d:
+        p = d / "goals.json"
+        assert "本会话无目标，无需确认" in commands.goal_command_text("t1", "/goal confirm", p)
+
+
+def test_goal_confirm_completes_and_records_manual():
+    """人工确认 → complete + audit_conclusion=人工确认（不经 verify 的人类 override）。"""
+    from src import goals as g
+
+    with _goal_tmp("confirm-ok") as d:
+        p = d / "goals.json"
+        commands.goal_command_text("t1", "/goal 修完三处 bug", p)
+        g.goal_request_audit(path=p, thread_id="t1", audit_evidence="自报全修完")
+        g.goal_record_audit_result(path=p, thread_id="t1", conclusion="ERROR", details="verify 链炸了")
+        out = commands.goal_command_text("t1", "/goal confirm", p)
+        assert "目标已人工确认完成（#1）" in out
+        assert "人工确认" in out and "自动续跑链关闭" in out
+        rec = g.goal_status(path=p, thread_id="t1")
+        assert rec.status == g.GOAL_COMPLETE
+        assert rec.audit_conclusion == "人工确认"  # 记录为人工确认（覆盖 ERROR）
+        assert rec.audit_evidence.startswith("人工确认（/goal confirm）")
+
+
+def test_goal_confirm_with_note():
+    """可选备注 → audit_details 落盘。"""
+    from src import goals as g
+
+    with _goal_tmp("confirm-note") as d:
+        p = d / "goals.json"
+        commands.goal_command_text("t1", "/goal A", p)
+        out = commands.goal_command_text("t1", "/goal confirm 冒烟通过，人工担保", p)
+        assert "目标已人工确认完成" in out
+        rec = g.goal_status(path=p, thread_id="t1")
+        assert rec.audit_details == "冒烟通过，人工担保"
+        assert "冒烟通过，人工担保" in rec.audit_evidence
+
+
+def test_goal_confirm_terminal_rejected():
+    from src import goals as g
+
+    with _goal_tmp("confirm-terminal") as d:
+        p = d / "goals.json"
+        commands.goal_command_text("t1", "/goal A", p)
+        g.goal_complete(path=p, thread_id="t1", audit_evidence="e")
+        out = commands.goal_command_text("t1", "/goal confirm", p)
+        assert "目标已终态（已完成）" in out
+
+
+def test_goal_confirm_is_not_objective():
+    """confirm 关键字不被视作 objective（与 edit 同款裸第二 token 语义）。"""
+    with _goal_tmp("confirm-kw") as d:
+        p = d / "goals.json"
+        commands.goal_command_text("t1", "/goal A", p)
+        commands.goal_command_text("t1", "/goal confirm", p)
+        rec_obj = commands.goal_text("t1", p)
+        assert "A" in rec_obj or "已完成" in rec_obj  # 原目标被确认完成，而非新建 "confirm" 目标
+
+
+def test_goal_kick_prompt_confirm_none():
+    """#402: 手动确认完成 = 终态，无续跑 kick（确认面/直调两面）。"""
+    with _goal_tmp("kick-confirm") as d:
+        p = d / "goals.json"
+        commands.goal_command_text("t1", "/goal A", p)
+        from src.commands import GoalChangeConfirm
+
+        assert commands.goal_kick_prompt("t1", "/goal confirm", p) is None
+        assert commands.goal_kick_prompt("t1", "/goal confirm", p, goal_confirm=GoalChangeConfirm()) is None
+
+
+def test_goal_text_audit_segments():
+    """/goal status 审计尾注：待审计 / FAIL / ERROR / complete+结论。"""
+    from src import goals as g
+
+    with _goal_tmp("status-audit") as d:
+        p = d / "goals.json"
+        commands.goal_command_text("t1", "/goal A", p)
+        assert "待审计" not in commands.goal_text("t1", p)
+        g.goal_request_audit(path=p, thread_id="t1", audit_evidence="e")
+        assert "待审计" in commands.goal_text("t1", p)
+        g.goal_record_audit_result(path=p, thread_id="t1", conclusion="FAIL", details="未达 x")
+        line = commands.goal_text("t1", p)
+        assert "审计未通过" in line and "待审计" not in line
+        g.goal_record_audit_result(path=p, thread_id="t1", conclusion="ERROR", details="炸了")
+        line = commands.goal_text("t1", p)
+        assert "审计异常" in line and "/goal confirm" in line
+        g.goal_complete(path=p, thread_id="t1", audit_evidence="e", audit_conclusion="PASS")
+        assert "审计结论：PASS" in commands.goal_text("t1", p)
 
 
 # --- /proxy 替我审批（ADR-0014）-------------------------------------------

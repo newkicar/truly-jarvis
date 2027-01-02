@@ -60,7 +60,7 @@ GLOBAL_DEFAULTS: dict = {
         "edit_feedback": True,
         "edit_feedback_max": 10,
     },
-    "goals": {"max_turns": 200},
+    "goals": {"max_turns": 200, "complete_audit": True},
     # #364: 后台子代理并发上限（按主会话计在途任务数；task 工具 background=true）
     "subagent": {"max_background": 2},
     "tui": {"copy_on_select": True},
@@ -342,6 +342,9 @@ class Config:
     goals_max_turns: int = 200
     # #24: /goal token 预算；jarvis.json goals.token_budget，缺省 None=不限（0=不限档）
     goals_token_budget: int | None = None
+    # #402: 完成审计独立化；jarvis.json goals.complete_audit，缺省 True = complete 前
+    # verify 子代理逐条核对（两段式）；False = 旧行为（证据非空即 complete）
+    goals_complete_audit: bool = True
     # #379: 合并队列（jarvis.json merge_queue 段）。红线：mq_auto 缺省 False =
     # 每次实际合并前弹卡人工确认；auto=True 仅限 verify PASS + CI 全绿 + 无冲突，
     # 且档位只能用户显式写 jarvis.json 开启（工具面不暴露 auto 参数，模型开不了）。
@@ -880,6 +883,13 @@ def load_config(  # noqa: C901
         else:
             goals_token_budget = max(0, min(goals_token_budget, 9999999999))
 
+    # #402: goals.complete_audit 缺省 True（两段式 complete：complete 前 verify 审计）；
+    # 非布尔回落默认 + warning（edit_feedback 同款严格布尔判定）
+    goals_complete_audit = goals_cfg.get("complete_audit", True)
+    if not isinstance(goals_complete_audit, bool):
+        logging.warning("goals.complete_audit 非布尔，回落默认 True: %r", goals_complete_audit)
+        goals_complete_audit = True
+
     # #379: merge_queue 段（auto 档位缺省 False = 红线：合并前必弹卡；坏值回落
     # 默认 + warning；非 dict 段 → 全缺省不崩。档位只能用户显式写这里开启）
     mq_cfg = data.get("merge_queue", {})
@@ -1030,6 +1040,7 @@ def load_config(  # noqa: C901
         compaction_keep_recent=compaction_keep_recent,
         goals_max_turns=goals_max_turns,
         goals_token_budget=goals_token_budget,
+        goals_complete_audit=goals_complete_audit,
         mq_auto=mq_auto,
         mq_merge_method=mq_merge_method,
         mq_skip_independent=mq_skip_independent,
