@@ -22,6 +22,7 @@ from src.tui import (
     SessionSidebar,
 )
 from src.tui_log import CopyableRichLog
+from tests._tui_wait import screen_diag, wait_until
 
 
 class _FakeMsg:
@@ -1569,11 +1570,11 @@ async def test_esc_three_fast_primes_undo_survives_gate_release():
         app.action_cancel()  # Esc#2 取消（drain）+ 撤回 prime
         app.action_cancel()  # Esc#3 门占用 → 撤回被拒，prime 保留
         # 门释放（drain 收尾 finally 释门，清阶段位、保留 prime）
-        deadline = time.monotonic() + 15
-        while app._turn_gate.is_running(app.thread_id) and time.monotonic() < deadline:
-            await pilot.pause()
-            await asyncio.sleep(0.05)
-        assert not app._turn_gate.is_running(app.thread_id), "drain 收尾未释门"
+        # #420：有界等待收口共享 helper（与 test_goal_immediate 同族用例共用 wait_until）
+        released = await wait_until(
+            pilot, lambda: not app._turn_gate.is_running(app.thread_id), timeout=15.0
+        )
+        assert released, "drain 收尾未释门"
         app.action_cancel()  # 门开后单 Esc：隐式撤回上一轮
         joined = await _wait_for_text(pilot, "已撤回")
         assert "已撤回 1 条消息" in joined
@@ -1850,9 +1851,16 @@ async def test_permission_modal_loss_rescues_hang():
 
 
 @pytest.mark.asyncio
-async def test_wait_modal_dismiss_timeout_auto_rejects():
+async def test_wait_modal_dismiss_timeout_auto_rejects(monkeypatch):
     """#378 AC3：审批超时（permission_state 注入 0.2s 小超时）→ _wait_modal_dismiss
-    自动拒绝 + 通知（有界等待：超时机制本身即被测对象，非同步用 sleep）。"""
+    自动拒绝 + 通知（有界等待：超时机制本身即被测对象，非同步用 sleep）。
+
+    #420：观察点改为「push 事件记录」——CI 高负载下单次 pilot.pause()（Textual
+    wait_for_idle 墙钟预算最大 1s）可超过 0.2s 超时，超时自动拒绝已把 modal pop，
+    断言 isinstance(app.screen, ...) 间歇红。push 记录在超时计时器启动前写入
+    （生产代码 push_screen 先于 wait_for），对负载免疫；自动拒绝 + 通知断言不变
+    （语义红线 #378 AC3）。失败消息附 screen 栈诊断（AC③）。
+    """
     intr = _FakeInterrupt("execute", {"command": "whoami"})
     app = JarvisApp(
         None,
@@ -1862,10 +1870,25 @@ async def test_wait_modal_dismiss_timeout_auto_rejects():
     notified: list = []
     app.notify = lambda message, **kw: notified.append(message)
     inv = commands.ToolInvocation.from_action(intr.value["action_requests"][0])
+    # #420：包装 push_screen 记录弹窗 push 事件（monkeypatch 测试内局部、自动还原）
+    pushed: list = []
+    real_push = app.push_screen
+    monkeypatch.setattr(
+        app,
+        "push_screen",
+        lambda screen, *a, **kw: (pushed.append(screen), real_push(screen, *a, **kw))[1],
+    )
     async with app.run_test() as pilot:
         task = asyncio.create_task(app._wait_modal_dismiss(inv))
-        await pilot.pause()
-        assert isinstance(app.screen, PermissionModal), "审批弹窗未打开"
+        # 有界等待至弹窗被 push（共享 helper，test_goal_immediate 同族复用）
+        opened = await wait_until(
+            pilot,
+            lambda: any(isinstance(s, PermissionModal) for s in pushed),
+            timeout=10.0,
+        )
+        assert opened, (
+            f"审批弹窗未打开（pushed={[type(s).__name__ for s in pushed]}，{screen_diag(app)}）"
+        )
         result = await asyncio.wait_for(task, timeout=5)
         assert result == {"decision": "reject"}, "超时未自动拒绝"
         assert any("审批超时" in m for m in notified), "超时无通知"
