@@ -17,6 +17,9 @@
   适配器），active 门控记账+出 prompt，预算终态标记无门控。
 - 纪律（双 prompt）：微调参数≠换方案；harness 拦截只拦本次、参数实质变化即自动恢复；complete
   必须附审计证据；预算耗尽轮 = 收尾交接轮（禁开新工作）。
+- 进度汇报（#404）：report_progress 工具写 goal 记录 progress 字段（format_progress_report
+  稳定单行格式带时间戳；只留最新 + 上一份，历史归 #407）；连续 N 轮无汇报
+  （goals.progress_every_turns，缺省 10）续跑输入附「先汇报再继续」索取——只提醒不门禁。
 """
 from __future__ import annotations
 
@@ -55,6 +58,9 @@ GOAL_STATUS_CN = {
     GOAL_BLOCKED: "已阻断",
 }
 DEFAULT_GOAL_MAX_TURNS = 200
+# #404: 「连续无进度汇报」索取阈值默认（jarvis.json goals.progress_every_turns 可改；
+# 0 = 从不索取）。与 Config.goals_progress_every_turns 缺省同源（test_goals 漂移守卫钉测）。
+PROGRESS_EVERY_TURNS_DEFAULT = 10
 
 # #401: 预算解析（命令面 /goal --budget|budget|timeout 共用；纯 stdlib regex，无新解析依赖）。
 # 记法：纯数字 / k（千）/ m（百万），如 500k、1.5m、500000；时长 m/h/d（裸数字=分钟），如 30m、2h、1d；
@@ -244,6 +250,76 @@ def clear_doom_pause(thread_id: str | None = None) -> None:
         _DOOM_PAUSE_FLAGS.pop(str(thread_id), None)
 
 
+# #404: 连续无进度汇报计数（仅内存，thread×goal 作用域，_EMPTY_TURN_COUNTS 同款纪律：
+# 不落盘、生产不主动回收）。report_progress 成功 → 置「本轮已汇报」旗并把连击清零
+# （goal_note_progress 内聚，直调无 after_turn 也生效）；after_turn 每回合消费旗：
+# 已汇报 → 清零，未汇报 → +1。/goal resume 重启清零（goal_resume）。
+_PROGRESS_STREAKS: dict[str, dict[int, int]] = {}
+_PROGRESS_REPORTED: dict[str, dict[int, bool]] = {}
+
+
+def note_progress_reported(thread_id: str, goal_id) -> None:
+    """标记该 thread×goal「本轮已汇报进度」（仅内存旗；after_turn 每回合消费一次清零连击）。goal_id None → no-op。"""
+    if goal_id is None:
+        return
+    _PROGRESS_REPORTED.setdefault(str(thread_id), {})[goal_id] = True
+
+
+def consume_progress_reported(thread_id: str, goal_id=None) -> bool:
+    """读取并清除「本轮已汇报」旗（after_turn 每回合消费，防旗悬挂跨回合误清零）。goal_id None → False。"""
+    if goal_id is None:
+        return False
+    return _PROGRESS_REPORTED.get(str(thread_id), {}).pop(goal_id, False)
+
+
+def note_turn_progress(thread_id: str, goal_id, reported: bool) -> int:
+    """回合后更新该 thread×goal 的无汇报连击（仅内存，#404）。
+
+    - goal_id 为 None → 返回 0 不写
+    - 本轮已汇报（reported=True）→ 清零
+    - 未汇报 → +1
+    返回变更后的连击。
+    """
+    if goal_id is None:
+        return 0
+    counts = _PROGRESS_STREAKS.setdefault(str(thread_id), {})
+    counts[goal_id] = 0 if reported else counts.get(goal_id, 0) + 1
+    return counts[goal_id]
+
+
+def progress_streak(thread_id: str, goal_id=None) -> int:
+    """只读当前无汇报连击；goal_id 为 None → 0。"""
+    if goal_id is None:
+        return 0
+    return _PROGRESS_STREAKS.get(str(thread_id), {}).get(goal_id, 0)
+
+
+def clear_progress_streaks(thread_id: str | None = None) -> None:
+    """清无汇报连击与已汇报旗：thread_id=None 全清；否则仅清该线程。用于 /goal resume 重启与测试清理。"""
+    if thread_id is None:
+        _PROGRESS_STREAKS.clear()
+        _PROGRESS_REPORTED.clear()
+    else:
+        _PROGRESS_STREAKS.pop(str(thread_id), None)
+        _PROGRESS_REPORTED.pop(str(thread_id), None)
+
+
+def format_progress_report(done: str, doing: str, blocked: str, reported_at: str) -> str:
+    """#404: 进度汇报稳定格式（单一出处——#403 压缩钉住提醒 / #402 完成审计 / #407 历史 / GUI 卡片都引用本格式，勿自由发挥）。
+
+    单行：``[<reported_at>] done: <done>; doing: <doing>; blocked: <blocked|none>``
+    各段文本内部空白折叠为单空格并 strip（对换行/多空格稳定，分隔符无歧义）；
+    blocked 空 → "none"。格式变更 = 跨 Issue 契约变更，须同步下游消费方。
+    """
+
+    def _flat(text) -> str:
+        return " ".join(str(text or "").split())
+
+    return "[{0}] done: {1}; doing: {2}; blocked: {3}".format(
+        reported_at, _flat(done), _flat(doing), _flat(blocked) or "none"
+    )
+
+
 def goal_input_label(text: str | None) -> str | None:
     """text 以 [目标变更] / [目标续跑 n/m] / [目标预算耗尽 n/m] 开头 → 短标签，否则 None。
 
@@ -422,6 +498,13 @@ class Goal:
     audit_conclusion: str | None = None
     audit_details: str | None = None
     audit_checked_at: str | None = None
+    # #404: 最新进度汇报（format_progress_report 稳定单行格式，带 UTC 时间戳；
+    # None = 从未汇报；非 None 才落盘。#403 completed_items_reminder 经候选字段
+    # "progress" 直接拾取本字段——压缩钉住/完成审计引用，格式勿自由发挥）
+    progress: str | None = None
+    # #404: 上一份进度汇报（同格式；新汇报落盘时旧最新降级到此——只保留最新 +
+    # 上一份，不建历史流水存储，历史归 #407）
+    progress_prev: str | None = None
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -466,6 +549,10 @@ class Goal:
                 ("audit_checked_at", self.audit_checked_at),
             ],
         )
+        if self.progress is not None:
+            d["progress"] = self.progress
+        if self.progress_prev is not None:
+            d["progress_prev"] = self.progress_prev
         return d
 
     @classmethod
@@ -497,6 +584,8 @@ class Goal:
             audit_conclusion=d.get("audit_conclusion"),
             audit_details=d.get("audit_details"),
             audit_checked_at=d.get("audit_checked_at"),
+            progress=d.get("progress"),
+            progress_prev=d.get("progress_prev"),
         )
 
 
@@ -723,10 +812,10 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
     """paused/blocked → active（#27：blocked 亦可重启，清触发计数 + 断链留痕）；
 
     已 active 显式报错；终态 → TerminalGoalError；无记录 → NoGoalError。
-    重启成功时同一次原子写内 pop last_stop_reason 并清空回合计数 / execute 失败连击，
-    自动续跑链全量重启。
+    重启成功时同一次原子写内 pop last_stop_reason 并清空回合计数 / execute 失败连击 /
+    无汇报连击（#404），自动续跑链全量重启。
 
-    #410: 内存计数清空（empty_turns/execute_failures/doom_pause）移到护栏成功之后——
+    #410: 内存计数清空（empty_turns/execute_failures/doom_pause/progress_streaks）移到护栏成功之后——
     写盘失败/并发冲突时不得白白清掉触发计数（重启未生效则计数应保持）。
     """
     out: list[dict] = []
@@ -750,6 +839,7 @@ def goal_resume(path: Path | None = None, thread_id: str = "", expected_goal_id:
     clear_empty_turns(thread_id)
     clear_execute_failures(thread_id)
     clear_doom_pause(thread_id)  # #66: harness 拦截自动暂停 pending flag
+    clear_progress_streaks(thread_id)  # #404: 无汇报连击 + 已汇报旗（重启重新计数）
     return Goal.from_dict(out[-1], thread_id)
 
 
@@ -1218,6 +1308,58 @@ def goal_note_tokens(path: Path | None = None, thread_id: str = "", delta: int |
     return Goal.from_dict(rec, thread_id)
 
 
+def goal_note_progress(
+    path: Path | None = None,
+    thread_id: str = "",
+    done: str = "",
+    doing: str = "",
+    blocked: str = "",
+) -> Goal:
+    """#404: 写入进度汇报（模型侧 report_progress 工具的唯一写路径；GUI 卡片/#402 审计同读此字段）。
+
+    - done/doing 必填（空白折叠后非空，否则 GoalError）；blocked 可选（空 → 格式渲染 "none"）；
+    - 写入 = 旧 progress 降级 progress_prev + 新 progress（format_progress_report 稳定
+      单行格式带 UTC 时间戳）同一次原子写；只保留最新 + 上一份，不建历史流水（历史归 #407）；
+    - 纯追加字段：不改 status/turns_used、不 bump goal_id（乐观版本不动，范式同
+      goal_note_tokens/goal_note_stop_reason）；
+    - 状态门：非终态（active/paused/blocked）均可写——进度是纯元数据，不影响续跑链，
+      paused/blocked 会话手动对话时也可汇报；终态 → TerminalGoalError；无记录 → NoGoalError；
+    - 成功后置「本轮已汇报」内存旗并把无汇报连击清零（after_turn 消费旗；直调本函数
+      无 after_turn 也生效）。
+
+    #410: 写盘经 _guarded_mutate（全部 mutator 唯一写入口不变量）；输入归一（done/doing
+    空白折叠 + 空检查）外提到护栏前（范式同 goal_note_stop_reason）；内存旗/连击清零
+    在护栏成功后执行（写盘失败/并发冲突不置旗不清零，与 goal_resume 内存清空同语义）。
+    """
+    done_flat = " ".join(str(done or "").split())
+    doing_flat = " ".join(str(doing or "").split())
+    if not done_flat:
+        raise GoalError("progress 汇报 done 为空，不记录")
+    if not doing_flat:
+        raise GoalError("progress 汇报 doing 为空，不记录")
+    out: list[dict] = []
+
+    def _mutate(goals: dict, rec: dict) -> bool:
+        status_now = str(rec.get("status", GOAL_ACTIVE))
+        if status_now in TERMINAL_STATUSES:
+            raise TerminalGoalError("goal 已终态（" + status_now + "），不再记录进度；/goal clear 后重建")
+        reported_at = datetime.now(timezone.utc).isoformat()
+        prev = rec.get("progress")
+        if prev is not None:
+            rec["progress_prev"] = prev
+        rec["progress"] = format_progress_report(done, doing, blocked, reported_at)
+        goals[thread_id] = rec
+        out.append(rec)
+        return True
+
+    _guarded_mutate(path, thread_id, _mutate)
+    goal = Goal.from_dict(out[-1], thread_id)
+    # #404: 本轮「已汇报」旗 + 连击清零（after_turn 消费旗不再 +1；下一回合起重新计数）
+    note_progress_reported(thread_id, goal.goal_id)
+    _PROGRESS_STREAKS.setdefault(str(thread_id), {})[goal.goal_id] = 0
+    return goal
+
+
 # ---------------------------------------------------------------- 触发判定（纯函数）
 
 
@@ -1331,6 +1473,35 @@ def goal_budget_label(goal: Goal | None) -> str:
     return GOAL_STATUS_CN[GOAL_BUDGET_LIMITED]
 
 
+def progress_request_nudge(goal: Goal | None, ctx: dict | None) -> str | None:
+    """#404: 无进度汇报索取文案（None = 不索取）。
+
+    触发条件：goal 为 active 且无汇报连击 ≥ 阈值。阈值读 ctx["progress_every_turns"]
+    （缺省 PROGRESS_EVERY_TURNS_DEFAULT；≤0 = 从不索取），连击读 ctx["progress_streak"]。
+    只作为续跑输入的提醒追加（不做审批/门禁：不汇报不阻断干活，汇报与工作同轮即可）。
+    """
+    if goal is None or goal.status != GOAL_ACTIVE:
+        return None
+    ctx = ctx or {}
+    try:
+        every = int(ctx.get("progress_every_turns", PROGRESS_EVERY_TURNS_DEFAULT))
+    except (TypeError, ValueError):
+        every = PROGRESS_EVERY_TURNS_DEFAULT
+    if every <= 0:
+        return None
+    try:
+        streak = int(ctx.get("progress_streak", 0))
+    except (TypeError, ValueError):
+        streak = 0
+    if streak < every:
+        return None
+    return (
+        "进度汇报索取：已连续 {0} 轮未调用 report_progress。"
+        "请先调用 report_progress 汇报当前进度（done/doing/blocked 三段文本；"
+        "与本轮工作同轮调用即可，不消耗额外回合），再继续推进目标。".format(streak)
+    )
+
+
 def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> ContinuationDecision:  # noqa: C901
     """续跑判定唯一事实源（#302 D2 收口）：给出 kind + prompt + new_turns_used。"""
     ctx = ctx or {}
@@ -1371,6 +1542,11 @@ def continuation_decision(goal: Goal | None, turn, ctx: dict | None = None) -> C
     prompt = continuation_prompt(goal, next_used)
     if tools <= 0 and ctx.get("empty_turn_count", 0) >= 1:
         prompt = prompt + "\n" + empty_turn_nudge(ctx.get("empty_turn_count", 0))
+    # #404: 连续无汇报达阈值 → 追加「先汇报再继续」索取（只提醒不门禁；预算收尾轮不索取——
+    # 收尾交接轮本身已要求结构化汇报）
+    nudge = progress_request_nudge(goal, ctx)
+    if nudge:
+        prompt = prompt + "\n" + nudge
     return ContinuationDecision("continuation", prompt=prompt, new_turns_used=next_used)
 
 
@@ -1609,6 +1785,20 @@ def _maybe_append_compaction_note(thread_id: str, goal: Goal | None, prompt: str
         return prompt
 
 
+def _progress_count_after_turn(thread_id: str, goal: Goal | None, active: bool) -> int:
+    """#404: 回合后更新无汇报连击（消费「本轮已汇报」旗：已汇报 → 清零，未汇报 → +1）。
+
+    仅 goal active 时计数（索取只在 active 续跑面出现）；cancel/abandon 轮同样计数
+    （该轮同样无汇报——索取只是提醒不阻断干活，多计无害）；active=False（运行环境
+    收尾）或 goal 缺失/非 active → 只读不写（悬挂旗由 goal_resume 重启清零兜底）。
+    """
+    if active and goal is not None and goal.status == GOAL_ACTIVE:
+        return note_turn_progress(
+            thread_id, goal.goal_id, consume_progress_reported(thread_id, goal.goal_id)
+        )
+    return progress_streak(thread_id, goal.goal_id if goal is not None else None)
+
+
 def after_turn(  # noqa: C901
     thread_id: str,
     turn,
@@ -1616,6 +1806,7 @@ def after_turn(  # noqa: C901
     *,
     plan_mode: bool = False,
     active: bool = True,
+    progress_every_turns: int = PROGRESS_EVERY_TURNS_DEFAULT,
 ) -> AfterTurnResult:
     """回合结束后的目标收口序列（CLI/TUI/GUI 单一收口点，纯逻辑不 import 任何前端）。
 
@@ -1623,7 +1814,8 @@ def after_turn(  # noqa: C901
     1. goal_status → continuation_decision（ctx 由本函数内部构造：
        thread_id / plan_mode / pending_interrupt（#302 D2：由
        turn.termination_source=="interrupt-pending" 内核推导，前端不再传参）/
-       empty_turn_count（#25 内存计数），前端不再手拼 ctx）
+       empty_turn_count（#25 内存计数）/ progress_streak + progress_every_turns
+       （#404 无汇报连击与索取阈值），前端不再手拼 ctx）
     2. kind ∈ {continuation, budget} 且 active=True → goal_note_turn 记账
        （#410: _bookkeep——GoalError 族吞没（NoGoal/Terminal 等）仍出 prompt，
        续跑链不断；StaleGoalVersion（与 /goal 命令写撞车）warning 留痕后跳过，
@@ -1662,6 +1854,9 @@ def after_turn(  # noqa: C901
     # #302 D2 漂移 a：pending_interrupt 内核推导（与原 TUI 传参推导式逐字同源；
     # GUI/CLI 零传参即修复，abort 分支在 continuation_decision 内仍先于本 ctx 门）
     pending_interrupt = getattr(turn, "termination_source", None) == "interrupt-pending"
+    # #404: 无汇报连击（内存，thread×goal 作用域）——消费本轮「已汇报」旗更新连击，
+    # 随 ctx 传入 continuation_decision（达阈值时续跑 prompt 附「先汇报再继续」索取）
+    progress_count = _progress_count_after_turn(thread_id, goal, active)
     decision = continuation_decision(
         goal,
         turn,
@@ -1670,6 +1865,8 @@ def after_turn(  # noqa: C901
             "plan_mode": plan_mode,
             "pending_interrupt": pending_interrupt,
             "empty_turn_count": empty_count,
+            "progress_streak": progress_count,
+            "progress_every_turns": progress_every_turns,
         },
     )
     prompt: str | None = None

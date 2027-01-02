@@ -345,6 +345,14 @@ class TurnPresenter:
                     # #47/#302 D2: 悬挂审批轮按终止源路由（interrupt-pending → no_stop_mark
                     # 待审批标记）已由 goals.after_turn 内核推导；_turn_incomplete_seen 仍
                     # 驱动 HITL UI notify（on_turn_incomplete），此处不再作续跑门
+                    # #404: 无汇报索取阈值（config 缺字段 → 内核缺省 10）
+                    progress_every_turns=int(
+                        getattr(
+                            self.app.config,
+                            "goals_progress_every_turns",
+                            goals.PROGRESS_EVERY_TURNS_DEFAULT,
+                        )
+                    ),
                 )
                 if result.prompt:
                     self.app.call_from_thread(self.app._queue.push, turn_thread_id, result.prompt)

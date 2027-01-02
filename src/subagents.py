@@ -17,7 +17,7 @@ from src.vault_guard import VaultWriteGuardMiddleware
 # #287: 子代理工具白名单说明（config_agents.py 共用同一出处）。
 # 背景：deepagents（graph.py「spec.get("tools") if "tools" in spec else tools」）与
 # src/subagent_hitl._build_inner 的选择语义相同——spec **缺 tools 键 = 继承主代理
-# 全量工具**。主代理工具含 goal×4 / MCP / quick_search（_build_main_tools 注入位注释
+# 全量工具**。主代理工具含 goal×5 / MCP / quick_search（_build_main_tools 注入位注释
 # 均为「仅主代理」），继承即越权泄漏（#287）。
 # 白名单内容决策：文件工具（ls/read_file/write_file/edit_file/delete/glob/grep，
 # 后端提供时含 execute）由 deepagents FilesystemMiddleware 无条件供给子代理

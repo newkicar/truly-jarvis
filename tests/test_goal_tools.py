@@ -1,4 +1,4 @@
-"""tests/test_goal_tools.py — 票 04：模型侧 goal 工具 ×4（create_goal/complete_goal/get_goal/update_goal#28）。
+"""tests/test_goal_tools.py — 票 04：模型侧 goal 工具 ×5（create_goal/complete_goal/get_goal/update_goal#28/report_progress#404）。
 
 目录纪律：.scratch/goal-tool-test-tmp/<uuid> + os.makedirs，fixture 末尾 rmtree；
 禁 tmp_path/tempfile（WinError5 中毒预存红族）。
@@ -20,7 +20,7 @@ from src.goal_tools import build_goal_tools
 _ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SCRATCH = os.path.join(_ROOT_DIR, ".scratch", "goal-tool-test-tmp")
 
-_GOAL_TOOL_NAMES = {"create_goal", "complete_goal", "get_goal", "update_goal"}
+_GOAL_TOOL_NAMES = {"create_goal", "complete_goal", "get_goal", "update_goal", "report_progress"}
 
 
 @pytest.fixture()
@@ -160,7 +160,10 @@ def test_get_goal_no_budget_keys_hidden(goals_env):
 # ⑦ permission_state=None → 四工具均返缺 thread_id 友好文本，不抛
 def test_tools_without_permission_state(goals_env):
     for t in build_goal_tools(None):
-        out = t.invoke({"objective": "x", "audit_evidence": "y", "reason": "y"} if t.name != "get_goal" else {})
+        # #404: report_progress 的 done/doing 为必填（schema 校验先于函数体）——共用参数字典补齐；
+        # 多余键（objective/audit_evidence/reason 等）langchain schema 忽略，各工具照旧友好文本
+        args = {"objective": "x", "audit_evidence": "y", "reason": "y", "done": "d", "doing": "g"}
+        out = t.invoke(args if t.name != "get_goal" else {})
         assert "缺少 thread_id" in out
 
 
@@ -447,3 +450,80 @@ def test_get_goal_shows_audit_state(goals_env):
     goals.goal_record_audit_result(path=goals_env["goals_path"], thread_id="test-thread-1", conclusion="FAIL", details="未达")
     out = tools["get_goal"].invoke({})
     assert "审计结论：FAIL" in out
+
+
+# ⑰ #404 AC1: report_progress 成功 → 盘上 progress 三段落盘 + 返回文本带进度；状态/版本不动
+def test_report_progress_success_shape(goals_env):
+    tools = _tools(goals_env)
+    tools["create_goal"].invoke({"objective": "目标"})
+    out = tools["report_progress"].invoke({"done": "完成 A", "doing": "在做 B", "blocked": "卡点 C"})
+    assert "进度已记录（#1）" in out
+    assert "done: 完成 A" in out and "doing: 在做 B" in out and "blocked: 卡点 C" in out
+    rec = _disk(goals_env)
+    assert "done: 完成 A" in rec["progress"]
+    assert "doing: 在做 B" in rec["progress"]
+    assert "blocked: 卡点 C" in rec["progress"]
+    assert rec["progress"].startswith("[")  # 时间戳前缀
+    assert rec["status"] == "active" and rec["goal_id"] == 1  # 纯追加：状态/版本不动
+
+
+# ⑱ #404: blocked 可选（缺省 → 格式渲染 none）；第二次汇报旧最新降级 progress_prev
+def test_report_progress_blocked_optional_and_rotation(goals_env):
+    tools = _tools(goals_env)
+    tools["create_goal"].invoke({"objective": "目标"})
+    tools["report_progress"].invoke({"done": "d1", "doing": "g1"})
+    rec1 = _disk(goals_env)["progress"]
+    assert "blocked: none" in rec1
+    tools["report_progress"].invoke({"done": "d2", "doing": "g2"})
+    rec = _disk(goals_env)
+    assert rec["progress_prev"] == rec1  # 只保留最新 + 上一份
+    assert "done: d2" in rec["progress"]
+
+
+# ⑲ #404 AC3: 无目标 → 友好文本不抛（指路用户创建，不误导模型自建）
+def test_report_progress_no_goal_friendly(goals_env):
+    tools = _tools(goals_env)
+    out = tools["report_progress"].invoke({"done": "d", "doing": "g"})
+    assert "本会话无目标" in out
+    assert _disk(goals_env) is None  # 不创建记录
+
+
+# ⑳ #404: done/doing 必填（空白 → 拒绝文本），盘上不动
+def test_report_progress_required_fields_rejected(goals_env):
+    tools = _tools(goals_env)
+    tools["create_goal"].invoke({"objective": "目标"})
+    out = tools["report_progress"].invoke({"done": "  ", "doing": "g"})
+    assert "done 为空" in out
+    out2 = tools["report_progress"].invoke({"done": "d", "doing": ""})
+    assert "doing 为空" in out2
+    rec = _disk(goals_env)
+    assert "progress" not in rec  # 拒绝不写盘
+
+
+# ㉑ #404: 终态目标 → 指路文本不抛；paused 非终态可写（纯元数据）
+def test_report_progress_guard_matrix(goals_env):
+    tools = _tools(goals_env)
+    goals.goal_set(path=goals_env["goals_path"], thread_id="test-thread-1", objective="目标")
+    goals.goal_complete(path=goals_env["goals_path"], thread_id="test-thread-1", audit_evidence="e")
+    out = tools["report_progress"].invoke({"done": "d", "doing": "g"})
+    assert "已终态" in out
+    # paused（非终态）→ 可写
+    goals.goal_set(path=goals_env["goals_path"], thread_id="test-thread-2", objective="目标2")
+    state2 = dict(goals_env["state"])
+    state2["thread_id"] = "test-thread-2"
+    goals.goal_pause(path=goals_env["goals_path"], thread_id="test-thread-2")
+    tools2 = {t.name: t for t in build_goal_tools(state2, goals_path=goals_env["goals_path"])}
+    out2 = tools2["report_progress"].invoke({"done": "d", "doing": "g"})
+    assert "进度已记录" in out2
+
+
+# ㉒ #404: 汇报置「本轮已汇报」旗 + 无汇报连击清零（工具→内核链路）
+def test_report_progress_resets_streak_and_sets_flag(goals_env):
+    tools = _tools(goals_env)
+    goals.goal_set(path=goals_env["goals_path"], thread_id="test-thread-1", objective="目标")
+    for _ in range(4):
+        goals.note_turn_progress("test-thread-1", 1, False)
+    assert goals.progress_streak("test-thread-1", 1) == 4
+    tools["report_progress"].invoke({"done": "d", "doing": "g"})
+    assert goals.progress_streak("test-thread-1", 1) == 0
+    assert goals.consume_progress_reported("test-thread-1", 1) is True

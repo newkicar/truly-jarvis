@@ -1,9 +1,10 @@
-"""src/goal_tools.py — 模型侧 goal 工具 ×4（create_goal / complete_goal / get_goal / update_goal）。
+"""src/goal_tools.py — 模型侧 goal 工具 ×5（create_goal / complete_goal / get_goal / update_goal / report_progress）。
 
 对标 codex-rs goals 模型侧四工具面：模型可查询目标（get）、声明目标（create）、
 附审计证据标记完成（complete）、被卡住时标记 blocked（update，#28；codex 的
 update_goal 带 token_budget 参数，本实现去掉——token 记账走 #24 事件级汇总）。
-pause/resume 是人类命令面（/goal），不给模型。
+pause/resume 是人类命令面（/goal），不给模型。#404 增 report_progress（进度汇报，
+harness 无汇报索取时先汇报再继续；只写 progress 字段不碰状态机）。
 
 注入契约（#goal 04）：
 - 仅主代理：agent.py build_agent 启动时一次性注入（MCP 同款注入位）；
@@ -50,7 +51,7 @@ def build_goal_tools(  # noqa: C901
     audit_enabled: bool = True,
     audit_runner=None,
 ) -> list:
-    """构造 4 个 goal 工具（闭包捕获 goals_path / default_max_turns / permission_state 引用）。
+    """构造 5 个 goal 工具（闭包捕获 goals_path / default_max_turns / permission_state 引用）。
 
     - goals_path：显式存储路径（测试注入用）；None → goals.goals_path() 默认（~/.jarvis/goals.json）
     - default_max_turns：create_goal 未显式传 max_turns 时的预算（来自 Config.goals_max_turns）
@@ -290,4 +291,34 @@ def build_goal_tools(  # noqa: C901
             + " | /goal resume 可重启（清触发计数）"
         )
 
-    return [create_goal, complete_goal, get_goal, update_goal]
+    @tool
+    def report_progress(done: str, doing: str, blocked: str = "") -> str:
+        """汇报本会话当前目标的进度（#404；写入目标记录 progress 字段，/goal status 可看）。
+
+        使用条件：
+        - done / doing 必填（strip 后非空）：已完成什么 / 正在做什么；blocked 可选（当前卡点，空=无）；
+        - 只追加进度字段（保留最新 + 上一份），**不改目标状态、不消耗额外回合**——与本回合工作同轮调用即可；
+        - harness 连续多轮未收到汇报时，会在续跑输入里要求先汇报再继续（收到索取优先照做）；
+        - 无目标 / 目标终态 → 返回说明文本（不抛）。
+        """
+        tid = _thread_id()
+        if not tid:
+            return "无法汇报进度：当前会话缺少 thread_id（permission_state 未提供）"
+        try:
+            goal = goals.goal_note_progress(
+                path=goals_path,
+                thread_id=tid,
+                done=done,
+                doing=doing,
+                blocked=blocked,
+            )
+        except goals.NoGoalError:
+            return "本会话无目标，无需汇报进度（目标由用户经 /goal 创建；有目标后本工具才写进度）"
+        except goals.GoalError as exc:
+            return str(exc)
+        return (
+            "进度已记录（#" + str(goal.goal_id) + "）：" + (goal.progress or "")
+            + " | 不消耗额外回合，继续推进目标即可"
+        )
+
+    return [create_goal, complete_goal, get_goal, update_goal, report_progress]

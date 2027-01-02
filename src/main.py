@@ -163,7 +163,13 @@ def _cli_status_line(text: str) -> None:
     print(f"\n  … {text}")
 
 
-def _cli_goal_step(thread_id: str, user_input, turn, permission_state: dict | None) -> str | None:
+def _cli_goal_step(
+    thread_id: str,
+    user_input,
+    turn,
+    permission_state: dict | None,
+    progress_every_turns: int | None = None,
+) -> str | None:
     """#goal 06: CLI 目标自动续跑收口（纯函数）。返回续跑 prompt 或 None。
 
     序列统一在 goals.after_turn 收口（CLI 无运行环境收尾门，active 恒 True）：
@@ -171,6 +177,9 @@ def _cli_goal_step(thread_id: str, user_input, turn, permission_state: dict | No
     - 消耗预算交接 prompt（[目标预算耗尽 n/m]）的回合跑完 → 标 budget_limited 终态
       （独立于该轮续跑判定——预算轮判定必为 none/turns≥max，放在 kind 门后不可达）
     - 无 goal / 终态 / 3 连空回合 / cancel / Plan 模式等 → None
+
+    progress_every_turns（#404）：None → goals.PROGRESS_EVERY_TURNS_DEFAULT 缺省；
+    由 _stream_turn 从 Config.goals_progress_every_turns 传入（jarvis.json 可调）。
     """
     from src import commands, goals
     from src.plan_mode import effective_mode
@@ -180,7 +189,10 @@ def _cli_goal_step(thread_id: str, user_input, turn, permission_state: dict | No
         if permission_state is not None
         else False
     )
-    result = goals.after_turn(thread_id, turn, user_input, plan_mode=plan_mode)
+    every = goals.PROGRESS_EVERY_TURNS_DEFAULT if progress_every_turns is None else progress_every_turns
+    result = goals.after_turn(
+        thread_id, turn, user_input, plan_mode=plan_mode, progress_every_turns=every
+    )
     if result.prompt:
         print(commands.goal_text(thread_id))
     if result.paused:
@@ -248,7 +260,11 @@ def _stream_turn(agent, thread_id: str, user_input: str, permission_state: dict 
             except Exception:
                 pass
             break
-        nxt = _cli_goal_step(thread_id, user_input, turn, permission_state)
+        # #404: 无汇报索取阈值从 Config 透传（fake config 缺字段 → None → 内核缺省 10）
+        progress_every = (
+            getattr(config, "goals_progress_every_turns", None) if config is not None else None
+        )
+        nxt = _cli_goal_step(thread_id, user_input, turn, permission_state, progress_every)
         if nxt is None:
             break
         user_input = nxt
