@@ -7,7 +7,7 @@
 
 | Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
 |---|---|---|---|---|
-| `wt-cmd-config`（分支 `fix/issue-427` → `fix/issue-428`） | A：命令层配置读取面 | ① #427 commands.py 裸 `load_config()` 读错项目配置 → ② #428 `checkpoint_keep()`/`snapshot_auto_enabled()` 模块级缓存 | #428 硬依赖 #427 的纯读 seam（正文明示「见子票 1」）；两者同改 `src/commands.py` → 同 worktree 串行；#427 基于 main `2599e8e`，#428 基于 #427 合并后 main | 🟡 **#427 验证 PASS+NOTES，待人工确认合并**——[PR #430](https://github.com/newkicar/truly-jarvis/pull/430) head `c1e10d8`：dev 交付（方案 A `sync_runtime: bool = True` seam 仅门控 `set_runtime_project_root` + `_session_config(permission_state)` 绑定 16 处裸读（Issue 写 15，L51/L66 属 #428 未动，差异已录 PR）+ 双项目端到端回归红 13F→绿 14P + 门禁 check.py 432 passed / check_surface RC=0；偏差 4 项已录 PR）→ 独立验证 Agent **PASS+NOTES @ `c1e10d8`**（detached worktree `wt-427-verify` 全亲自实跑：AC 7/7 独立实证不采信声称 + editable install 假绿排除首查过 + base-src×head-tests 红绿交叉复证（head 14 绿 / 基线 src 12F2P 真红 / 恢复后 14 绿）+ 16 点逐行对账 + #428 范围红线零触碰 + 偏差①-④核实属实；报告 issuecomment-8306876242）。CI：lint ✅ / test-windows ✅ / test (3.12) 跑批中（后台监听）→ 绿后请人确认合并。**NOTES 要点**：①test_commands.py 23 条 goal 测试依赖根 .env（无 .env 环境基线与 head 同样 23F，预存环境产物非 PR 回归，补 .env 后 432 全绿）；②PR body「permission_state 缺省」措辞略不准（真实 CLI/TUI 经 `build_permission_interrupts(project_root=…)` 传根走会话绑定读）；③`/templates` 热重载分支覆盖缺口（遗留观察）；④stomp 判别力环境依赖（开发方环境有 .env 故 13 红成立）。 |
+| `wt-cmd-config`（分支 `fix/issue-427` → `fix/issue-428`） | A：命令层配置读取面 | ① #427 commands.py 裸 `load_config()` 读错项目配置 → ② #428 `checkpoint_keep()`/`snapshot_auto_enabled()` 模块级缓存 | #428 硬依赖 #427 的纯读 seam（正文明示「见子票 1」）；两者同改 `src/commands.py` → 同 worktree 串行；#427 基于 main `2599e8e`，#428 基于 #427 合并后 main | 🟢 **#427 已交付，泳道 A ① 收工**——[PR #430](https://github.com/newkicar/truly-jarvis/pull/430) squash 合并 **`8c9cb23`**（2027-01-02T12:52Z，用户确认），Issue #427 经 Fixes 自动关闭；worktree/分支已清理（dev 自清 + 协调方清验证 wt）；**main 复验全绿**（`8c9cb23` check.py PASSED + 定向 234 passed）；独立验证 **PASS+NOTES @ `c1e10d8`**；交付记录见下表；泳道 A 接开 #428 |
 | `wt-sched-config`（分支 `fix/issue-429`） | B：调度层配置读取面 | #429 scheduler.py / sched_meta.py / gui_main.py 裸 `load_config()` | 无前置（文件面与泳道 A 零交叠；`gui/runtime.py` 已注入 `runtime.config`，实证无需改动）；基于开工时最新 main | ⬜ 未开工 |
 | （不建 worktree，无代码工作） | 母票收口 | #426 母 issue：根读取面已修复合入（`3fe5b9c` + `2599e8e`）；收尾 = 三子票全关后按母票验收口径审计并关闭 | 依赖 #427/#428/#429 全部合并 | ⬜ 未开工（跟踪） |
 
@@ -78,7 +78,7 @@
 
 | Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
 |---|---|---|---|---|---|
-| — | — | — | — | — | — |
+| #427 | [#430](https://github.com/newkicar/truly-jarvis/pull/430)（head `c1e10d8`） | **`8c9cb23`**（squash，2027-01-02T12:52:42Z，用户确认） | **PASS+NOTES @ `c1e10d8`**（独立验证 Agent detached worktree `wt-427-verify` 全亲自实跑：AC 7/7 独立实证不采信声称（seam 探针缺省踩根/False 不踩 + 16 点逐行对账 + 双项目独立复现 B 读 B 写 B A 零污染 + `get_project_root()` 不变探针 + 纪律审计零越界）+ editable install 假绿排除首查过 + **红绿交叉复证**（head 14 绿 / 回退基线 src 12F2P 真红 / 恢复 14 绿；与 dev「13F」差 1 条实证系 .env 环境差异非虚报）+ 偏差①-④核实属实；报告 issuecomment-8306876242） | 回归 234 passed（session_root_dispatch + session_config_dispatch + commands + streaming）；check.py PASSED；CI 三绿（run 53296777250：lint 21s / windows 2m12s / ubuntu 26m21s）；**合并后 main 复验全绿**（`8c9cb23` check PASSED + 定向 234 passed） | ①`test_commands.py` 23 条 goal 测试依赖根 `.env`（预存测试卫生债，缺 .env 基线与 head 同败——建议另立 Issue）；②GUI 自动压缩 `gui/time_travel_dialog.py` L137 / streaming `streaming.py` L1593 未传 permission_state → 回落裸读（超本票范围，装配面冻结模块未触碰，#426 族后续）；③`/templates` 热重载分支覆盖缺口（观察项）；④L51/L66 `checkpoint_keep`/`snapshot_auto_enabled` 缓存裸读 → **#428**（泳道 A ② 接续） |
 
 ---
 
