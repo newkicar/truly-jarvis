@@ -543,6 +543,7 @@ def load_config(  # noqa: C901
     project_root: Path | None = None,
     *,
     env_overrides: dict[str, str] | None = None,
+    sync_runtime: bool = True,
 ) -> Config:
     """加载 .env + jarvis.json，产出 Config。
 
@@ -552,6 +553,11 @@ def load_config(  # noqa: C901
     env_overrides（GUI 自配层）：必填键可由调用方直接提供（key 大小写不敏感），
     覆盖 .env 同名字段；.env 文件缺失不再抛 FileNotFoundError（= 无项目 .env，
     必需键全靠 overrides 或默认环境），仍缺键时 KeyError 提示。
+
+    sync_runtime=False（#427）：纯读——跳过末尾 set_runtime_project_root 写回，
+    进程全局项目根保持不变。供命令层会话绑定读取（GUI 多项目下裸读会把全局根
+    踩成 cwd 发现目录、并读错项目的 jarvis.json/.env）；ensure_user_home() 不受
+    影响（全局用户目录，非项目态）。缺省 True = 旧行为逐字节不变。
     """
     root = Path(project_root).resolve() if project_root else discover_project_root()
     if json_file is None:
@@ -1106,7 +1112,8 @@ def load_config(  # noqa: C901
         instructions_nested=instructions_nested,
     )
     ensure_user_home()
-    set_runtime_project_root(cfg.project_root)
+    if sync_runtime:
+        set_runtime_project_root(cfg.project_root)
     return cfg
 
 

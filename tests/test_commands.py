@@ -2695,7 +2695,7 @@ def test_compact_prompt_over_budget_trims_secondarily(monkeypatch):
     model = _BudgetBusterModel(content="这是摘要内容")
     model.budget = 4000  # 与 compact 同一估算口径
     agent = FakeCompactAgent(_huge_compact_msgs(), model=model)
-    monkeypatch.setattr(commands, "_compact_token_budget", lambda: 4000)
+    monkeypatch.setattr(commands, "_compact_token_budget", lambda permission_state=None: 4000)
     text = commands.compact(agent, "t")
     assert text.startswith("已压缩上下文")
     role, human = model.prompts[-1]
@@ -2708,7 +2708,7 @@ def test_compact_prompt_unfittable_explicit_failure(monkeypatch):
     """#169: 裁剪到骨架仍超预算 → 跳过模型调用，返回明确失败文案（含 /delete-session），不裸抛 400。"""
     model = FakeCompactModel()
     agent = FakeCompactAgent(_huge_compact_msgs(), model=model)
-    monkeypatch.setattr(commands, "_compact_token_budget", lambda: 1)
+    monkeypatch.setattr(commands, "_compact_token_budget", lambda permission_state=None: 1)
     text = commands.compact(agent, "t")
     assert model.prompts == []  # 预算耗尽前不调模型
     assert text.startswith("上下文压缩失败（历史未改动）")
@@ -2769,7 +2769,7 @@ def test_compact_contract_non_writeback_paths(monkeypatch):
     # ④ 预算未达成：不调模型，返回含 /delete-session 的失败文案
     model = FakeCompactModel()
     agent = FakeCompactAgent(_huge_compact_msgs(), model=model)
-    monkeypatch.setattr(commands, "_compact_token_budget", lambda: 1)
+    monkeypatch.setattr(commands, "_compact_token_budget", lambda permission_state=None: 1)
     text = commands.compact(agent, "t171f")
     assert model.prompts == []  # 预算耗尽前不调模型
     assert text.startswith("上下文压缩失败（历史未改动）")
