@@ -1100,7 +1100,7 @@ def test_run_agent_turn_auto_compact_huge_history_trims_in_place(monkeypatch):
             self.state_updates.append((cfg, values, as_node))
 
     agent = _HugeAgent()
-    monkeypatch.setattr(cmd, "_compact_token_budget", lambda: 400)
+    monkeypatch.setattr(cmd, "_compact_token_budget", lambda permission_state=None: 400)
     statuses: list = []
     ok = streaming.run_agent_turn(
         agent,

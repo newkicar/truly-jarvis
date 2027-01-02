@@ -221,6 +221,25 @@ def _session_root(permission_state: dict | None) -> tuple[Path, str]:
     return project_root(), "启动目录发现（jarvis.json 向上查找）"
 
 
+def _session_config(permission_state: dict | None):
+    """#427: 会话绑定配置读取——命令层唯一配置入口（取代裸 load_config()）。
+
+    permission_state["project_root"] 在（三前端 runtime 构造时写入、每轮
+    sync_permission_context 同步）→ load_config(project_root=…, sync_runtime=False)：
+    GUI 多项目下读对项目的 jarvis.json/.env，且不把进程全局根踩成 cwd 发现目录；
+    缺省 → 裸 load_config()（旧路径逐字节不变，CLI/TUI 单项目零变化）。
+    与 _state_root 同一判定源（对标 codex TurnContext.cwd / opencode InstanceState
+    context：配置是会话绑定属性，不是进程可变全局）。
+    load_config 调用时 import：保持测试 monkeypatch 面（src.config.load_config）。
+    """
+    from src.config import load_config
+
+    root = (permission_state or {}).get("project_root")
+    if root is not None:
+        return load_config(project_root=Path(root), sync_runtime=False)
+    return load_config()
+
+
 def content_to_text(content) -> str:
     """把 AI message content（str 或 content blocks 列表）转为可展示纯文本。"""
     if content is None:
@@ -1922,17 +1941,17 @@ _COMPACT_SAFETY_FACTOR = 0.9
 _COMPACT_FALLBACK_LIMIT = 131072
 
 
-def _compact_token_budget() -> int:
+def _compact_token_budget(permission_state: dict | None = None) -> int:
     """#169: compact prompt 的 token 预算 = context_limit × 0.9（未知/读配异常回落 131072）。
 
     经 src.config 模块属性惰性读取（调用时 import，测试可 monkeypatch 该属性）；
     任何异常回落默认限额，永不阻断 /compact。
+    #427: permission_state 可选——dispatch /compact 路径传入走 _session_config
+    （会话绑定读、不写回全局根）；其余调用方（GUI 自动压缩 / streaming）不传 = 裸读旧路径。
     """
     limit = 0
     try:
-        from src import config as _cfg_mod
-
-        limit = int(getattr(_cfg_mod.load_config(), "context_limit", 0) or 0)
+        limit = int(getattr(_session_config(permission_state), "context_limit", 0) or 0)
     except Exception:
         limit = 0
     if limit <= 0:
@@ -2011,7 +2030,9 @@ def _compact_estimate_tokens(role: str, human_text: str) -> int:
     )
 
 
-def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C901
+def compact(  # noqa: C901
+    agent, thread_id: str, guide: str | None = None, *, permission_state: dict | None = None
+) -> str:
     """压缩当前会话历史为一条延续性摘要，写回 checkpointer（纯消息层；文件/Inbox 不动）。
 
     序列化最近 200 条消息为「[用户]/[JARVIS]/[工具:名]」行（单条截 600 字），模型生成
@@ -2022,6 +2043,8 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
     估算 token 预算（未知/读配异常回落 131072），超预算走二级裁剪阶梯（丢工具结果 →
     条数减半至 10 → 截断 600/300/150/80/40 → 单条留骨架）；裁剪至骨架仍超限则跳过
     模型调用，返回明确失败文案（含 /delete-session 指引），历史未改动。
+    #427: permission_state 可选透传 _compact_token_budget（dispatch /compact 传入 →
+    预算读会话根配置）；其余调用方缺省 = 裸读旧路径。
     """
     from langchain_core.messages import (
         AIMessage,
@@ -2066,7 +2089,7 @@ def compact(agent, thread_id: str, guide: str | None = None) -> str:  # noqa: C9
     guide_part = ("用户提示（压缩时优先保留与该提示相关的细节）：%s\n" % guide) if guide else ""
     # #169: compact prompt 预算防护——超预算走二级裁剪阶梯
     # （丢工具结果 → 条数减半至 10 → 截断 600/300/150/80/40 → 单条留骨架）
-    budget = _compact_token_budget()
+    budget = _compact_token_budget(permission_state)
     count = _COMPACT_MSG_WINDOW
     step_idx = 0
     trunc = _COMPACT_TRUNC_STEPS[step_idx]
@@ -3356,6 +3379,8 @@ def goal_command_text(  # noqa: C901
     goals_path: Path | None = None,
     goal_confirm: GoalChangeConfirm | None = None,
     root: Path | None = None,
+    *,
+    permission_state: dict | None = None,
 ) -> str:
     """#goal 03: /goal <objective>|status|pause|resume|clear|edit <objective>——线程级持久目标（goals.json 跨重启持久）。
 
@@ -3462,9 +3487,8 @@ def goal_command_text(  # noqa: C901
             return file_err
     if not objective:
         return _GOAL_USAGE
-    from src.config import load_config
-
-    cfg = load_config()
+    # #427: 仅 create 分支懒读配置（其余子命令零配置依赖）；会话绑定读、不写回全局根。
+    cfg = _session_config(permission_state)
     max_turns = cfg.goals_max_turns
     # #401: --budget flag 优先于 jarvis.json goals.token_budget（off=0 亦覆盖）；无 flag → 配置缺省。
     # 时间预算无配置缺省，仅 flag / /goal timeout 显式指定。
@@ -3702,27 +3726,22 @@ def dispatch_command(  # noqa: C901
     if cmd == "/copy":
         return "/copy 是 TUI 交互命令（picker 选择复制内容）；CLI 请用 /copy-session 复制会话 ID", None, None
     if cmd == "/skills":
-        from src.config import load_config
-
         try:
-            cfg = load_config()
+            cfg = _session_config(permission_state)
         except Exception as exc:
             return f"读取配置失败: {exc}", None, None
         return skills_report(cfg), None, None
     if cmd == "/plugins":
-        from src.config import load_config
-
         try:
-            cfg = load_config()
+            cfg = _session_config(permission_state)
         except Exception as exc:
             return f"读取配置失败: {exc}", None, None
         return plugins_command(cfg, parts), None, None
     if cmd == "/doctor":
-        from src.config import load_config
         from src.mcps import load_mcp_tools
 
         try:
-            cfg = load_config()
+            cfg = _session_config(permission_state)
         except Exception as exc:
             return f"诊断失败: {exc}", None, None
         # 有意不跑预算守卫（#299 显式决定，非漏调）：诊断路径只消费工具列表
@@ -3768,9 +3787,7 @@ def dispatch_command(  # noqa: C901
         vp = vault_path
         if vp is None:
             try:
-                from src.config import load_config
-
-                vp = load_config().vault_path
+                vp = _session_config(permission_state).vault_path
             except Exception:
                 vp = None
         return rollback(agent, thread_id, parts[1], vp, root), None, None
@@ -3778,9 +3795,8 @@ def dispatch_command(  # noqa: C901
         if sched is None:
             return "调度器未启动，无法重载", None, None
         from src import scheduler
-        from src.config import load_config
 
-        return scheduler.reload_schedules(sched, agent, load_config()), None, None
+        return scheduler.reload_schedules(sched, agent, _session_config(permission_state)), None, None
     if cmd == "/schedule":
         nl_text = command[len("/schedule"):].strip()
         if not nl_text:
@@ -3809,9 +3825,8 @@ def dispatch_command(  # noqa: C901
         if pending is None:
             return "没有待确认任务（先 /schedule 自然语言建任务）", None, None
         from src import scheduler
-        from src.config import load_config
 
-        cfg = load_config()
+        cfg = _session_config(permission_state)
         target = Path(cfg.schedules_dir) / f"{str(pending.get('id') or 'untitled')}.json"
         try:
             scheduler.validate_task_data(pending, cfg.schedules_dir, ignore_file=target.name)
@@ -3838,9 +3853,8 @@ def dispatch_command(  # noqa: C901
     if cmd == "/sched-pending":
         # #217：待审批定时运行处置入口（pending 记录在磁盘，重启可识别）
         from src import scheduler
-        from src.config import load_config
 
-        cfg = load_config()
+        cfg = _session_config(permission_state)
         action = parts[1].lower() if len(parts) > 1 and parts[1] not in ("list",) else ""
         if len(parts) > 2 and action in ("approve", "reject", "cancel"):
             return scheduler.dispose_pending(agent, cfg, parts[2], action), None, None
@@ -3850,19 +3864,20 @@ def dispatch_command(  # noqa: C901
         return text, None, None
     if cmd == "/templates":
         from src import sched_templates, scheduler
-        from src.config import load_config
 
         name_arg = parts[1] if len(parts) == 2 else ""
         if not name_arg:
             return sched_templates.templates_report(), None, None
+        # #427: 会话绑定读一次配置（安装目标与热重载共用；原双次裸 load_config 合并）
+        cfg = _session_config(permission_state)
         try:
-            msg = sched_templates.install_template(name_arg, load_config().schedules_dir)
+            msg = sched_templates.install_template(name_arg, cfg.schedules_dir)
         except sched_templates.TemplateNotFound:
             return f"未知模板 {name_arg!r}。可用模板：\n" + sched_templates.templates_report(), None, None
         text = msg
         if sched is not None:
             try:
-                text = f"{text}\n{scheduler.reload_schedules(sched, agent, load_config())}"
+                text = f"{text}\n{scheduler.reload_schedules(sched, agent, cfg)}"
             except Exception as exc:
                 text = f"{text}；热重载失败（{exc}），重启后生效"
         else:
@@ -3870,19 +3885,17 @@ def dispatch_command(  # noqa: C901
         return text, None, None
     if cmd == "/compact":
         guide = command[len("/compact"):].strip() or None
-        return compact(agent, thread_id, guide), None, None
+        return compact(agent, thread_id, guide, permission_state=permission_state), None, None
     if cmd == "/dream":
         from src import dream
-        from src.config import load_config
 
-        return dream.run_dream(agent, load_config()), None, None
+        return dream.run_dream(agent, _session_config(permission_state)), None, None
     if cmd == "/model":
         # #111: 运行中切模型（live 优先、重建回落）；重建时经 agent_box 换引用
         from src import model_switch
-        from src.config import load_config
 
         try:
-            cfg = load_config()
+            cfg = _session_config(permission_state)
         except Exception as exc:  # noqa: BLE001
             return f"读取配置失败: {exc}", None, None
         text, new_agent = model_switch.model_command(
@@ -3915,7 +3928,9 @@ def dispatch_command(  # noqa: C901
     if cmd == "/proxy-log":
         return proxy_log_text(permission_state, thread_id, command, rich=rich), None, None
     if cmd == "/goal":
-        return goal_command_text(thread_id, command, goal_confirm=goal_confirm, root=root), None, None
+        return goal_command_text(
+            thread_id, command, goal_confirm=goal_confirm, root=root, permission_state=permission_state
+        ), None, None
     if cmd == "/worktree":
         from src.worktrees import worktree_command_text
 
@@ -3965,8 +3980,7 @@ def dispatch_command(  # noqa: C901
         from src import usage
         cfg = None
         try:
-            from src.config import load_config
-            cfg = load_config()
+            cfg = _session_config(permission_state)
         except Exception:
             cfg = None
         return usage.usage_text(thread_id, cfg), None, None
