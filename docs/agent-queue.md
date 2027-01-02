@@ -20,6 +20,7 @@
   - `src/commands.py`（/goal 命令面）：#401/#402/#404/#407/#410 → 泳道 A 内 #401→#410 串行；B/C 的改动区不同（人工确认路径 / status 显示 / history 与 @file 语法）。
   - `src/goal_tools.py`：#401（get_goal 显示）/#402（complete_goal 两段式）/#404（新工具 report_progress）→ A/B/C 交叉，rebase 解决。
 - **跨泳道交互登记**：#402 审计期间「用户新消息不丢、目标状态不串」与 #410 即时分发存在交互面——B 泳道按 main 现状开发，#410 合并后 B/C 泳道后续 issue rebase 时适配（合并协调方在合并 #410 后通知 rebase 重验）。
+- **第六批收尾合并次序（用户确认 2027-01-02，A 序自动推进）**：#415 → #414 → #416。#415 CI 重跑绿即合并（修复预存 `_atomic_write` 写竞态、护栏先落地早受益）；随后 #414/#416 并行派原 dev Agent 收口 rebase（`goal_note_progress` / 记账写路径收进 `_guarded_mutate`，机械操作）→ 独立实例轻量重验 + CI 三绿 → 合并，**中途不再逐次询问（用户预授权）**；任何 FAIL / CI 红 / 非机械冲突立即停下重新确认。#415 合并后泳道 A 即开 #400（硬依赖解除）。
 - **装配面/工具面**：#402（goal_tools/workflow_agents）、#404（新工具注入）、#405（background_subagents/续跑判定）、#410（slash_policy/commands 接缝）触及装配面或工具面 → 必跑 `python scripts/check_surface.py <改动文件>`（docs/RULES.md）。
 - **本机测试纪律**（AGENTS.md）：pytest 不并发——泳道内串行天然满足；跨泳道并行期只跑定向测试（`--fast` 口径），全量留给 CI；新测试禁 tmp_path/tempfile.mkdtemp，并发用 threading.Event/Barrier。
 - **环境风险**：本机 github.com:443 git 协议间歇阻断（上一批实证，api.github.com 正常）——fetch/push 失败靠重试，极端情况 Git Data API 兜底；已知预存失败族（test_config×3、test_rag native 崩）不计入本批新增失败。
