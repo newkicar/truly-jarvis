@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from time import time
 
+from textual.css.query import NoMatches
 from textual.widgets import RichLog
 from textual.worker import get_current_worker
 
@@ -54,9 +55,17 @@ class TurnPresenter:
         # 模式标注取流开始时的快照（中途 Tab 切换不改变本轮回复的归属）；
         # 先于 log 的 UI 往返捕获，与重构前顺序一致。
         self.start_mode = effective_mode(app.permission_state, self.thread_id)
-        self.log: RichLog | None = app.call_from_thread(
-            app.query_one, "#messages", RichLog
-        )
+        # #424: 本构造在流式 worker 线程内执行（_stream_agent）；app 收尾/拆屏时序下
+        # #messages 可能已移除——NoMatches 经 future 回抛 worker 炸掉整个 turn
+        # （#422 undo 路径同族）。守卫后 log=None，下游各使用点（write_line /
+        # _finalize_ai_stream / write_tool_entry / always-approve / fallback）
+        # None 守卫 no-op；只吞 NoMatches、其余异常照抛，正常路径零行为变化。
+        try:
+            self.log: RichLog | None = app.call_from_thread(
+                app.query_one, "#messages", RichLog
+            )
+        except NoMatches:
+            self.log = None
         self.throttler = AiStreamThrottler()
         self.stream_active = False
         self.cancel_notified = False
@@ -69,8 +78,26 @@ class TurnPresenter:
         return bool(self.worker and self.worker.is_cancelled)
 
     def write_line(self, text: str) -> None:
+        if self.log is None:
+            return  # #424: 屏已拆（捕获期 NoMatches）——结果无处上屏，no-op
         if not self.cancelled():
             self.app.call_from_thread(self.log.write, text)
+
+    def _finalize_log(self, text) -> None:
+        """#424: 正文/回落收尾的共用出口——log=None（屏已拆）时整体 no-op。
+
+        app._finalize_ai_stream 内部直接 log.write，传 None 会在 UI 线程炸
+        AttributeError 回抛 worker；守卫收拢在本 presenter 侧，app 内核零改动。
+        """
+        if self.log is None:
+            return
+        self.app.call_from_thread(
+            self.app._finalize_ai_stream, self.log, text, self.start_mode
+        )
+
+    def _fallback_message(self, text) -> None:
+        """#424: run() 的 on_fallback_message——text 空时回落 throttler 缓冲。"""
+        self._finalize_log(text or self.throttler.buffer)
 
     def _proxy_review_marker(self, name: str, depth: int, err: bool) -> str | None:
         # #20: 最近裁决为 allow 时显示 ⚡ proxy-review 放行标记；否则 None
@@ -132,9 +159,7 @@ class TurnPresenter:
         if self.cancelled() or not segment.strip():
             return
         self.refresh_stream(force=True)
-        self.app.call_from_thread(
-            self.app._finalize_ai_stream, self.log, segment, self.start_mode
-        )
+        self._finalize_log(segment)
         self.throttler.reset()
         self.stream_active = False
 
@@ -164,7 +189,7 @@ class TurnPresenter:
         s_marker = self._proxy_s_marker(name, depth, err)
         if s_marker:
             collapsed += s_marker
-        if detail and not self.cancelled():
+        if detail and not self.cancelled() and self.log is not None:
             expanded = tool_detail_block(name, args, error=err, output=output, indent=depth)
             if marker:
                 expanded += marker
@@ -237,9 +262,15 @@ class TurnPresenter:
             ask_action,
             permission_state=self.app.permission_state,
             thread_id=self.thread_id,
-            on_always_approve=lambda name: self.app.call_from_thread(
-                self.log.write, f"[b]已设置 {name} = allow（已写入 javis.json）[/b]"
-            ),
+            on_always_approve=self._note_always_approve,
+        )
+
+    def _note_always_approve(self, name: str) -> None:
+        """#424: always-approve 回执上屏；log=None（屏已拆）时 no-op。"""
+        if self.log is None:
+            return
+        self.app.call_from_thread(
+            self.log.write, f"[b]已设置 {name} = allow（已写入 javis.json）[/b]"
         )
 
     def on_turn_incomplete(self) -> None:
@@ -285,12 +316,7 @@ class TurnPresenter:
                 handle_interrupts=self.handle_interrupts,
                 callbacks=self.callbacks(),
                 is_cancelled=self.cancelled,
-                on_fallback_message=lambda text: self.app.call_from_thread(
-                    self.app._finalize_ai_stream,
-                    self.log,
-                    text or self.throttler.buffer,
-                    self.start_mode,
-                ),
+                on_fallback_message=self._fallback_message,
                 on_stream_start=self.reset_header,
                 on_cancelled=self.on_cancelled,
                 on_turn_incomplete=self.on_turn_incomplete,

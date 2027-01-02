@@ -1,5 +1,7 @@
 """① TurnPresenter：per-turn 流式状态收拢（架构评审候选①第二步）。"""
 
+import pytest
+
 from src.permissions import PROXY_REVIEW_LAST_KEY
 from src.tui_turn import TurnPresenter
 from tests.test_tui import FakeAgent
@@ -191,3 +193,93 @@ def test_tui_turn_no_marker_without_record() -> None:
     p.on_tool_call("execute", "x" * 120, False, None, 0)
     assert len(log.entries) == 1
     assert "⚡" not in log.entries[0][0]
+
+
+# ----------------------------------------------------------------------
+# #424: worker 构造期拆屏（#messages 已移除）——NoMatches 守卫 + 下游端到端 no-op
+# 确定性探针（非竞态时序）：stub query_one 直接抛 NoMatches，模拟 call_from_thread
+# 回抛后的 worker 线程形态；断言守卫行为而非时序。
+# ----------------------------------------------------------------------
+
+
+class _TornDownApp:
+    """拆屏形态 stub：query_one 恒抛 NoMatches；记录一切 UI 调用以证 no-op。"""
+
+    def __init__(self) -> None:
+        from textual.css.query import NoMatches
+
+        self.permission_state: dict = {}
+        self.thread_id = "t1"
+        self.calls: list[str] = []
+        self._nomatches = NoMatches
+
+    def call_from_thread(self, fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    def query_one(self, sel, typ):
+        raise self._nomatches("#messages 已移除（拆屏窗口）")
+
+    def notify(self, *a, **k):
+        self.calls.append("notify")
+
+    def _refresh_todos_panel(self, todos=None):
+        self.calls.append("todos")
+
+    def _show_ai_stream(self):
+        self.calls.append("show_ai")
+
+    def _hide_ai_stream(self):
+        self.calls.append("hide_ai")
+
+    def _update_ai_stream(self, text):
+        self.calls.append("update_ai")
+
+    def _finalize_ai_stream(self, log, text, mode=None):
+        self.calls.append("finalize")  # 守卫生效时不得到达（log=None 会炸）
+
+
+def test_424_missing_messages_screen_construct_and_downstream_noop():
+    """构造不抛 + log=None + 全部 self.log 使用点端到端 no-op（无 AttributeError）。"""
+    app = _TornDownApp()
+    p = TurnPresenter(app, user_input="hi", checkpoint_id=None)  # 修复前：NoMatches 回抛
+    assert p.log is None
+
+    p.write_line("x")  # L73 使用点：None 守卫
+    p.on_message_delta("hello")  # 流式路径只碰 _show/_update_ai_stream（stub 有守卫面）
+    p.on_message_end("hello")  # _finalize_log：log=None → 不得调 app._finalize_ai_stream
+    p.on_tool_call("execute", "x" * 120, False, None, 0)  # L173：detail 分支 log=None → 不落 write_tool_entry
+    p._note_always_approve("execute")  # L241 使用点：no-op
+    p._fallback_message("fb")  # L290 使用点：no-op
+    p._fallback_message("")  # 空 text 回落 throttler 缓冲（已 reset）→ 仍 no-op
+
+    assert "finalize" not in app.calls
+    assert app.calls == ["show_ai", "update_ai", "update_ai"]  # 仅流式 UI stub 被触碰
+
+
+def test_424_non_nomatches_still_raised():
+    """红线：只吞 NoMatches——其余异常照抛（守卫不得扩大捕获面）。"""
+
+    class _BoomApp(_TornDownApp):
+        def query_one(self, sel, typ):
+            raise ValueError("非 NoMatches 异常")
+
+    with pytest.raises(ValueError):
+        TurnPresenter(_BoomApp(), user_input="hi", checkpoint_id=None)
+
+
+def test_424_normal_path_unchanged():
+    """正常路径（query 成功）零行为变化：log 捕获、write/finalize/tool-entry 照常。"""
+
+    class _LiveApp(_TornDownApp):
+        def query_one(self, sel, typ):
+            return _FakeLog()
+
+    app = _LiveApp()
+    p = TurnPresenter(app, user_input="hi", checkpoint_id=None)
+    assert isinstance(p.log, _FakeLog)
+    p.write_line("line")
+    p.on_message_end("body")
+    p.on_tool_call("execute", "x" * 120, False, None, 0)
+    assert p.log.lines == ["line"]  # write_line 照常；finalize 走 app 内核（stub 只记账）
+    assert "finalize" in app.calls  # log 在 → _finalize_ai_stream 照常被调（零行为变化）
+    assert len(p.log.entries) == 1  # write_tool_entry 照常

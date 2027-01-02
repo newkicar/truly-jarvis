@@ -3659,7 +3659,12 @@ class JarvisApp(App):
         """打开复制内容选择器（#01）；关闭后焦点回输入框。"""
 
         def after_close(_result) -> None:
-            self.query_one("#input", JarvisTextArea).focus()
+            # #424/NOTES-2: modal 开启期 app 收尾/拆屏时序下 #input 可能已移除
+            # （与 #422 doctor 版 after_close 同形守卫；UI 线程推屏，理论窗口）。
+            try:
+                self.query_one("#input", JarvisTextArea).focus()
+            except NoMatches:
+                return
 
         self._maybe_warn_ime_drift()
         self.push_screen(CopyPickerModal(self), after_close)
