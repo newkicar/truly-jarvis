@@ -2803,9 +2803,15 @@ class JarvisApp(App):
                 )
             return
         # side-bugfixes 01: 按提交端清对应输入框（主线 #input / 侧框 #side_input）
-        input_widget = self.query_one("#input" if thread_id is None else "#side_input", JarvisTextArea)
-        input_widget.clear()
-        log = self.query_one("#messages", RichLog)
+        # #422: worker 重投路径（_release_turn_gate/_goal_kick 经 call_from_thread）
+        # 可在 app 收尾/拆屏时序下到达，节点已移除 = 消息无处落，整体 no-op
+        # （tui-ux7 同款守卫；正常提交路径 DOM 恒活，零影响）。
+        try:
+            input_widget = self.query_one("#input" if thread_id is None else "#side_input", JarvisTextArea)
+            input_widget.clear()
+            log = self.query_one("#messages", RichLog)
+        except NoMatches:
+            return
         # #goal 05: 自动续跑输入渲染为系统行（非用户消息行）；stream_input 仍为原文本，
         # 续跑 prompt 走非 slash 路径正常 spawn 下一轮（零新机制）。
         # #319/D2: 状态通知行 bold 默认前景（原 dim+内嵌 [dim] 双层压暗废除）。
@@ -3016,7 +3022,11 @@ class JarvisApp(App):
         """
 
         def after_close(_result) -> None:
-            self.query_one("#input", JarvisTextArea).focus()
+            # #422: doctor worker 经 call_from_thread 推模态后拆屏时序下 #input 可能已移除。
+            try:
+                self.query_one("#input", JarvisTextArea).focus()
+            except NoMatches:
+                return  # app 收尾/拆屏后节点已移除（worker 排空期兜底）
 
         self.push_screen(ReportModal(result), after_close)
 
@@ -3071,19 +3081,27 @@ class JarvisApp(App):
 
     def _apply_undo_result(self, result: str, restored: str = "") -> None:
         """撤回后重建对话区 transcript + 写结果横幅（工单 07）；成功时把被撤回的用户消息回填输入框。"""
-        log = self.query_one("#messages", CopyableRichLog)
-        log.clear()
-        if not self._render_history_entries(log, self.thread_id, max_entries=None):
-            log.write("[dim]（会话已清空）[/dim]")
-        # #319/D2: 撤回结果 = 状态通知行（bold 默认前景）；result 可能含异常文本，
-        # 入 markup 前 escape（崩溃.txt 硬约束）。
-        log.write(system_message_markup(escape(result), info=True))
-        self._refresh_session_sidebar()
-        input_box = self.query_one("#input", JarvisTextArea)
-        input_box.focus()
-        if restored and result.startswith("已撤回"):
-            input_box.text = restored
-            input_box.cursor_location = (restored.count("\n"), len(restored.rsplit("\n", 1)[-1]))
+        # #422: undo/redo worker 完成后经 call_from_thread 回调本函数；app 收尾/拆屏
+        # （run_test.__aexit__ 的 _shutdown 异步分步拆节点）时序下 DOM 节点可能已移除
+        # （tui-ux7 同族遗漏面）——查询无守卫时 NoMatches 经 future 回抛 worker 线程 →
+        # WorkerFailed（test_idle_double_esc_does_not_kill_active 间歇红根因）。
+        # 屏已拆 = 撤回结果无处上屏，整体 no-op。
+        try:
+            log = self.query_one("#messages", CopyableRichLog)
+            log.clear()
+            if not self._render_history_entries(log, self.thread_id, max_entries=None):
+                log.write("[dim]（会话已清空）[/dim]")
+            # #319/D2: 撤回结果 = 状态通知行（bold 默认前景）；result 可能含异常文本，
+            # 入 markup 前 escape（崩溃.txt 硬约束）。
+            log.write(system_message_markup(escape(result), info=True))
+            self._refresh_session_sidebar()
+            input_box = self.query_one("#input", JarvisTextArea)
+            input_box.focus()
+            if restored and result.startswith("已撤回"):
+                input_box.text = restored
+                input_box.cursor_location = (restored.count("\n"), len(restored.rsplit("\n", 1)[-1]))
+        except NoMatches:
+            return  # #422: app 收尾/拆屏后节点已移除（worker 排空期 call_from_thread 兜底）
 
     def _trigger_implicit_undo(self) -> bool:
         """双 Esc 隐式撤回：作废本线程悬挂 HITL，然后撤回 1 条（与 /undo 1 同 worker 路径）。
@@ -3158,37 +3176,49 @@ class JarvisApp(App):
         clear_thread: bool = False,
         render_history: bool = False,
     ) -> None:
-        log = self.query_one("#messages", RichLog)
-        log.write(result)
-        if new_thread:
-            # 命令驱动的轻量切换（/delete-session、/fork）：不走
-            # _leave_current_thread——命令层语义已定，此处仅接管新 id。
-            # #108: /new//resume//archive 切换时 clear_thread 清屏；/resume 另重建历史上屏。
-            self._adopt_thread(
-                new_thread,
-                f"[b]已切换到会话 {new_thread}[/b]",
-                clear=clear_thread,
-            )
-            if render_history:
-                self._render_history_entries(log, new_thread)
-        else:
-            self._refresh_session_sidebar()
-        self._refresh_split_layout()
-        # tui-ux22 02: side 开/关命令已改 state，焦点按 side_active 路由（03 升级为焦点 pane 路由）
-        if self._side_pane_active():
-            self.query_one("#side_input", JarvisTextArea).focus()
-        else:
-            self.query_one("#input", JarvisTextArea).focus()
-        if yolo_notify_text:
-            # tui-ux12: /yolo 状态变更后短 banner + 副标题 [YOLO] 标记联动
-            self.notify(yolo_notify_text, timeout=3)
-            self._update_sub_title()
+        # #422: 命令 worker（/compact、/dream 等）完成后经 call_from_thread 回调本函数；
+        # app 收尾/拆屏时序下 DOM 节点可能已移除（tui-ux7 同族遗漏面）——查询无守卫时
+        # NoMatches 回抛 worker 线程 → WorkerFailed。屏已拆 = 结果无处上屏，整体 no-op。
+        try:
+            log = self.query_one("#messages", RichLog)
+            log.write(result)
+            if new_thread:
+                # 命令驱动的轻量切换（/delete-session、/fork）：不走
+                # _leave_current_thread——命令层语义已定，此处仅接管新 id。
+                # #108: /new//resume//archive 切换时 clear_thread 清屏；/resume 另重建历史上屏。
+                self._adopt_thread(
+                    new_thread,
+                    f"[b]已切换到会话 {new_thread}[/b]",
+                    clear=clear_thread,
+                )
+                if render_history:
+                    self._render_history_entries(log, new_thread)
+            else:
+                self._refresh_session_sidebar()
+            self._refresh_split_layout()
+            # tui-ux22 02: side 开/关命令已改 state，焦点按 side_active 路由（03 升级为焦点 pane 路由）
+            if self._side_pane_active():
+                self.query_one("#side_input", JarvisTextArea).focus()
+            else:
+                self.query_one("#input", JarvisTextArea).focus()
+            if yolo_notify_text:
+                # tui-ux12: /yolo 状态变更后短 banner + 副标题 [YOLO] 标记联动
+                self.notify(yolo_notify_text, timeout=3)
+                self._update_sub_title()
+        except NoMatches:
+            return  # #422: app 收尾/拆屏后节点已移除（worker 排空期 call_from_thread 兜底）
 
     def _session_sidebar(self) -> SessionSidebar:
         return self.query_one("#session_sidebar", SessionSidebar)
 
     def _refresh_session_sidebar(self) -> None:
-        self._session_sidebar().refresh_sessions(self.agent, self.thread_id, self.permission_state)
+        # #422: 共享 helper——worker 排空期（app 收尾/拆屏）#session_sidebar 可能已移除。
+        # 守卫放 helper 内而非 _session_sidebar()：后者被 action_toggle_sidebar 等
+        # UI 线程路径直接依赖（必须返回节点、不得吞错），此处仅覆盖刷新场景。
+        try:
+            self._session_sidebar().refresh_sessions(self.agent, self.thread_id, self.permission_state)
+        except NoMatches:
+            return  # #422: app 收尾/拆屏后节点已移除
 
     def _leave_current_thread(self, old_thread: str) -> None:
         """离开当前会话前的固定 choreography（会话切换的唯一出口）。
