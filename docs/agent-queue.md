@@ -6,7 +6,7 @@
 
 | Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
 |---|---|---|---|---|
-| `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | ⬜ 未开工 |
+| `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | 🔵 **dev 已派发**（2027-01-02，worktree 基于 `a5a1e53`；AC 7 条见 Issue 正文；triage：needs-triage → bug + ready-for-agent） |
 
 ## 并行度与冲突分析
 
