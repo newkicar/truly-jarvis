@@ -86,6 +86,8 @@ SURFACE_MANIFEST: dict[str, tuple[str, ...]] = {
     # scripts/check_surface.py / scripts/check_pr.py 暂无钉测，docstring grep 兜底检索后回填。
     "scripts/check.py": ("tests/test_check_script.py",),
     "scripts/lint_gate.py": ("tests/test_lint_gate.py", "tests/test_check_script.py"),
+    # 探针导入根守卫（#424 第二次「复现通道遮蔽」→ probe-import-root-lock 规则的自动检查载体）
+    "scripts/probe_guard.py": ("tests/test_probe_guard.py",),
 }
 
 
