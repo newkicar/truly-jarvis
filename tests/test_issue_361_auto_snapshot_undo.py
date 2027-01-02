@@ -640,8 +640,8 @@ def test_dispatch_redo_and_undo_usage(monkeypatch):
     try:
         _patch_root(monkeypatch, root)
         calls: list = []
-        monkeypatch.setattr(commands, "redo", lambda a, t: calls.append(("redo", t)) or "已恢复到撤回前状态")
-        monkeypatch.setattr(commands, "undo", lambda a, t, n=1: calls.append(("undo", t)) or "已撤回")
+        monkeypatch.setattr(commands, "redo", lambda a, t, root=None: calls.append(("redo", t)) or "已恢复到撤回前状态")
+        monkeypatch.setattr(commands, "undo", lambda a, t, n=1, root=None: calls.append(("undo", t)) or "已撤回")
 
         class _A:
             pass
