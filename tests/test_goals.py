@@ -1924,3 +1924,293 @@ def test_config_goals_complete_audit(goals_section, expected, monkeypatch):
         cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
         assert cfg.goals_complete_audit == expected
 
+
+# ---------------------------------------------------------------- #404 进度汇报 report_progress
+
+
+def test_format_progress_report_stable_shape():
+    """#404: 稳定格式单一出处——[时间戳] done: …; doing: …; blocked: …；空白折叠；blocked 空 → none。"""
+    out = g.format_progress_report("完成了 A\n  B", "在做 C", "", "2026-01-02T08:00:00+00:00")
+    assert out == "[2026-01-02T08:00:00+00:00] done: 完成了 A B; doing: 在做 C; blocked: none"
+    out2 = g.format_progress_report("d", "g", "卡点 X", "TS")
+    assert out2 == "[TS] done: d; doing: g; blocked: 卡点 X"
+
+
+def test_goal_note_progress_persists_and_rotates(goal_dir):
+    """#404 AC1: 落盘 progress（带时间戳三段）+ 只保留最新+上一份（第二次汇报旧最新降级 prev）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=8)
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    g1 = g.goal_note_progress(path=goal_dir, thread_id="t1", done="完成 A", doing="在做 B", blocked="")
+    assert g1.progress is not None
+    assert "done: 完成 A" in g1.progress and "doing: 在做 B" in g1.progress and "blocked: none" in g1.progress
+    assert g1.progress_prev is None
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    assert raw["t1"]["progress"] == g1.progress
+    assert "progress_prev" not in raw["t1"]  # 无上一份 → 不写键
+    # 时间戳为 ISO（与 completed_at 同款 UTC isoformat）
+    assert g1.progress.startswith("[2") and "]" in g1.progress
+    # 第二次汇报：旧最新降级 progress_prev，不建历史流水（只有两份）
+    g2 = g.goal_note_progress(path=goal_dir, thread_id="t1", done="完成 A+B", doing="在做 C")
+    assert g2.progress_prev == g1.progress
+    assert "done: 完成 A+B" in g2.progress
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    assert raw["t1"]["progress"] == g2.progress and raw["t1"]["progress_prev"] == g1.progress
+    assert set(k for k in raw["t1"] if k.startswith("progress")) == {"progress", "progress_prev"}
+
+
+def test_goal_note_progress_no_side_effects_on_state(goal_dir):
+    """#404: 纯追加字段——不改 status/turns_used、不 bump goal_id（乐观版本不动）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=8)
+    g.goal_note_turn(path=goal_dir, thread_id="t1")
+    before = g.goal_status(path=goal_dir, thread_id="t1")
+    after = g.goal_note_progress(path=goal_dir, thread_id="t1", done="d", doing="g")
+    assert after.goal_id == before.goal_id
+    assert after.status == before.status == g.GOAL_ACTIVE
+    assert after.turns_used == before.turns_used == 1
+    assert after.objective == before.objective and after.max_turns == before.max_turns
+
+
+@pytest.mark.parametrize(
+    "setup, done, doing, expected_exc",
+    [
+        (None, "d", "g", g.NoGoalError),                      # 无记录
+        ("active", "", "g", g.GoalError),                      # done 空
+        ("active", "  ", "g", g.GoalError),                    # done 全空白
+        ("active", "d", "", g.GoalError),                      # doing 空
+        ("active", "d", "\n ", g.GoalError),                   # doing 全空白
+        ("complete", "d", "g", g.TerminalGoalError),           # 终态 complete
+        ("budget_limited", "d", "g", g.TerminalGoalError),     # 终态 budget_limited
+    ],
+)
+def test_goal_note_progress_gates(goal_dir, setup, done, doing, expected_exc):
+    """#404 状态/参数门：无记录 NoGoalError；done/doing 空白 GoalError；终态 TerminalGoalError。"""
+    if setup is not None:
+        g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+        if setup == "complete":
+            g.goal_complete(path=goal_dir, thread_id="t1", audit_evidence="e")
+        elif setup == "budget_limited":
+            g.goal_mark_budget_exhausted(path=goal_dir, thread_id="t1")
+    with pytest.raises(expected_exc):
+        g.goal_note_progress(path=goal_dir, thread_id="t1", done=done, doing=doing)
+
+
+def test_goal_note_progress_allowed_when_paused(goal_dir):
+    """#404: 非终态（paused）可写——进度是纯元数据，不影响续跑链；paused 会话手动对话可汇报。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    out = g.goal_note_progress(path=goal_dir, thread_id="t1", done="d", doing="g")
+    assert out.status == g.GOAL_PAUSED and "done: d" in out.progress
+
+
+def test_goal_note_progress_sets_flag_and_zeroes_streak(goal_dir):
+    """#404: 汇报成功 → 置「本轮已汇报」旗（消费一次即清）+ 无汇报连击立即清零。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    for _ in range(5):
+        g.note_turn_progress("t1", 1, False)
+    assert g.progress_streak("t1", 1) == 5
+    g.goal_note_progress(path=goal_dir, thread_id="t1", done="d", doing="g")
+    assert g.progress_streak("t1", 1) == 0
+    assert g.consume_progress_reported("t1", 1) is True   # 一次性
+    assert g.consume_progress_reported("t1", 1) is False
+
+
+def test_progress_streak_counter_funcs():
+    """#404: 连击计数语义（已汇报清零/未汇报 +1）+ thread×goal 作用域隔离 + 清理。"""
+    g.clear_progress_streaks()
+    try:
+        assert g.note_turn_progress("th", 1, False) == 1
+        assert g.note_turn_progress("th", 1, False) == 2
+        assert g.note_turn_progress("th", 1, True) == 0
+        assert g.note_turn_progress("th", 1, False) == 1
+        assert g.note_turn_progress("th", None, False) == 0  # goal_id None → 不写
+        assert g.note_turn_progress("th-b", 1, False) == 1   # thread 隔离
+        assert g.note_turn_progress("th", 2, False) == 1     # goal 隔离
+        assert g.progress_streak("th", 1) == 1 and g.progress_streak("th", None) == 0
+        g.clear_progress_streaks("th")
+        assert g.progress_streak("th", 1) == 0 and g.progress_streak("th-b", 1) == 1
+        g.clear_progress_streaks()
+        assert g.progress_streak("th-b", 1) == 0
+    finally:
+        g.clear_progress_streaks()
+
+
+def test_progress_reported_flag_none_goal_and_scope():
+    """#404: 已汇报旗 goal_id None → no-op/False；thread 作用域隔离。"""
+    g.clear_progress_streaks()
+    try:
+        g.note_progress_reported("t1", None)
+        assert g.consume_progress_reported("t1", 1) is False
+        g.note_progress_reported("t1", 3)
+        assert g.consume_progress_reported("t1", 3) is True
+        assert g.consume_progress_reported("t2", 3) is False
+        g.note_progress_reported("t2", 4)
+        g.clear_progress_streaks("t2")
+        assert g.consume_progress_reported("t2", 4) is False
+    finally:
+        g.clear_progress_streaks()
+
+
+def test_goal_resume_clears_progress_streaks(goal_dir):
+    """#404: /goal resume 重启清零无汇报连击与已汇报旗（与空回合/execute 失败计数同纪律）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    g.note_turn_progress("t1", 1, False)
+    g.note_progress_reported("t1", 1)
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    st = g.goal_resume(path=goal_dir, thread_id="t1")
+    assert st.status == g.GOAL_ACTIVE
+    assert g.progress_streak("t1", 1) == 0
+    assert g.consume_progress_reported("t1", 1) is False
+
+
+def _pctx(streak, every=None, **over):
+    ctx = {"thread_id": "t1", "plan_mode": False, "pending_interrupt": False,
+           "empty_turn_count": 0, "progress_streak": streak}
+    if every is not None:
+        ctx["progress_every_turns"] = every
+    ctx.update(over)
+    return ctx
+
+
+def test_progress_request_nudge_table(goal_dir):
+    """#404 AC2: 索取纯函数真值表——active 且连击≥阈值才索取；阈值≤0 从不；非 active/无 goal 不索取。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    active = g.goal_status(path=goal_dir, thread_id="t1")
+    nudge = g.progress_request_nudge(active, _pctx(10, every=10))
+    assert nudge is not None and "report_progress" in nudge and "先" in nudge
+    assert g.progress_request_nudge(active, _pctx(9, every=10)) is None   # 未达阈值
+    assert g.progress_request_nudge(active, _pctx(99, every=0)) is None   # 0=从不索取
+    assert g.progress_request_nudge(active, _pctx(99, every=-1)) is None  # 负值同关闭
+    assert g.progress_request_nudge(active, _pctx(99)) is not None        # 缺省阈值 10
+    assert g.progress_request_nudge(None, _pctx(99, every=10)) is None    # 无 goal
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    paused = g.goal_status(path=goal_dir, thread_id="t1")
+    assert g.progress_request_nudge(paused, _pctx(99, every=10)) is None  # 非 active
+    g.clear_empty_turns()
+
+
+def test_continuation_decision_appends_progress_nudge(goal_dir):
+    """#404 AC2: 续跑 prompt 达阈值附「先汇报再继续」；未达不附；预算收尾轮不附（收尾轮自带结构化汇报）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=100)
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    d = g.continuation_decision(goal, _Turn(), _pctx(10, every=10))
+    assert d.kind == "continuation" and "report_progress" in d.prompt
+    d2 = g.continuation_decision(goal, _Turn(), _pctx(9, every=10))
+    assert "report_progress" not in d2.prompt
+    # 预算收尾轮：max_turns=2、turns_used=1 → 下一轮 kind=budget，连击再高也不附索取
+    g.goal_set(path=goal_dir, thread_id="t2", objective="o", max_turns=2)
+    g.goal_note_turn(path=goal_dir, thread_id="t2")
+    budget_goal = g.goal_status(path=goal_dir, thread_id="t2")
+    d3 = g.continuation_decision(budget_goal, _Turn(), _pctx(99, every=10))
+    assert d3.kind == "budget" and "report_progress" not in d3.prompt
+
+
+def test_after_turn_progress_streak_chain(goal_dir, _home):
+    """#404 AC2 端到端：连续 N 轮无汇报 → 第 N 轮续跑 prompt 含索取；汇报后计数清零不再索取。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=0)  # 不限档，续跑链恒活
+    n = g.PROGRESS_EVERY_TURNS_DEFAULT
+    for i in range(1, n):
+        r = g.after_turn("t1", _Turn(), "干活")
+        assert r.kind == "continuation" and "report_progress" not in r.prompt, f"turn {i}"
+        assert g.progress_streak("t1", 1) == i
+    r = g.after_turn("t1", _Turn(), "干活")  # 第 n 轮：连击达阈值
+    assert "report_progress" in r.prompt and "先" in r.prompt
+    assert g.progress_streak("t1", 1) == n
+    # 汇报（工具同款写路径）→ 下一轮不索取（旗消费清零），再下一轮重新 +1
+    g.goal_note_progress(path=goal_dir, thread_id="t1", done="d", doing="g")
+    r2 = g.after_turn("t1", _Turn(), "干活")
+    assert "report_progress" not in r2.prompt
+    assert g.progress_streak("t1", 1) == 0
+    r3 = g.after_turn("t1", _Turn(), "干活")
+    assert "report_progress" not in r3.prompt and g.progress_streak("t1", 1) == 1
+
+
+def test_after_turn_progress_cancel_turn_still_counts(goal_dir, _home):
+    """#404: cancel 轮同样计入无汇报连击（该轮同样无汇报；索取只提醒不门禁，多计无害）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    r = g.after_turn("t1", _Turn(outcome="cancel"), "干活")
+    assert r.kind == "none"
+    assert g.progress_streak("t1", 1) == 1
+
+
+def test_after_turn_progress_inactive_no_count(goal_dir, _home):
+    """#404: active=False（运行环境收尾）→ 连击不更新（只读）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    g.note_turn_progress("t1", 1, False)
+    g.after_turn("t1", _Turn(), "干活", active=False)
+    assert g.progress_streak("t1", 1) == 1  # 不变
+
+
+def test_after_turn_progress_paused_goal_no_count(goal_dir, _home):
+    """#404: goal 非 active（paused）→ 连击不更新（索取只在 active 续跑面出现）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o", max_turns=5)
+    g.goal_pause(path=goal_dir, thread_id="t1")
+    g.after_turn("t1", _Turn(), "干活")
+    assert g.progress_streak("t1", 1) == 0
+
+
+def test_completed_items_reminder_picks_up_progress(goal_dir):
+    """#404×#403 接缝零改动验证：progress 字段被 #403 completed_items_reminder 候选字段直接拾取。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    assert g.completed_items_reminder(g.goal_status(path=goal_dir, thread_id="t1")) is None  # 汇报前
+    g.goal_note_progress(path=goal_dir, thread_id="t1", done="完成 A", doing="在做 B", blocked="卡点 C")
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    reminder = g.completed_items_reminder(goal)
+    assert reminder is not None
+    assert "done: 完成 A" in reminder and "doing: 在做 B" in reminder and "blocked: 卡点 C" in reminder
+    note = g.post_compaction_note(goal)
+    assert "已完成条目（不要重做）" in note and "完成 A" in note
+
+
+def test_goal_progress_persistence_round_trip(goal_dir):
+    """#404: to_dict 仅非 None 才写键；from_dict 缺省 None（旧记录无键兼容）。"""
+    g.goal_set(path=goal_dir, thread_id="t1", objective="o")
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    assert "progress" not in raw["t1"] and "progress_prev" not in raw["t1"]
+    g.goal_note_progress(path=goal_dir, thread_id="t1", done="d", doing="g")
+    raw = json.loads(goal_dir.read_text(encoding="utf-8"))
+    assert isinstance(raw["t1"]["progress"], str) and "progress_prev" not in raw["t1"]
+    goal = g.goal_status(path=goal_dir, thread_id="t1")
+    assert goal.progress == raw["t1"]["progress"] and goal.progress_prev is None
+    rec = dict(raw["t1"])
+    rec.pop("progress")
+    assert g.Goal.from_dict(rec, "t1").progress is None
+
+
+@pytest.mark.parametrize("goals_section, expected", [
+    ({}, 10),
+    ({"progress_every_turns": 3}, 3),
+    ({"progress_every_turns": 0}, 0),
+    ({"progress_every_turns": -5}, 0),
+    ({"progress_every_turns": 99999}, 9999),
+    ({"progress_every_turns": "x"}, 10),
+])
+def test_config_goals_progress_every_turns(goals_section, expected, monkeypatch):
+    """#404: jarvis.json goals.progress_every_turns 解析（缺省 10；钳 [0,9999]；0=从不索取；非数字回落）。"""
+    with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
+        monkeypatch.setenv("JARVIS_HOME", str(home))
+        json_file = Path(proj) / "jarvis.json"
+        data = {"goals": goals_section} if goals_section else {}
+        json_file.write_text(json.dumps(data), encoding="utf-8")
+        cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
+        assert cfg.goals_progress_every_turns == expected
+
+
+def test_progress_every_turns_default_drift_guard():
+    """#404: config 缺省与 goals.PROGRESS_EVERY_TURNS_DEFAULT 同源（防两处字面量漂移）。"""
+    assert g.PROGRESS_EVERY_TURNS_DEFAULT == 10
+    with _tmp_dir("home") as home, _tmp_dir("proj") as proj:
+        import os as _os
+
+        old_home = _os.environ.get("JARVIS_HOME")
+        _os.environ["JARVIS_HOME"] = str(home)
+        try:
+            json_file = Path(proj) / "jarvis.json"
+            json_file.write_text("{}", encoding="utf-8")
+            cfg = load_config(json_file=json_file, env_overrides=ENV_OVERRIDES)
+            assert cfg.goals_progress_every_turns == g.PROGRESS_EVERY_TURNS_DEFAULT
+        finally:
+            if old_home is None:
+                _os.environ.pop("JARVIS_HOME", None)
+            else:
+                _os.environ["JARVIS_HOME"] = old_home
+

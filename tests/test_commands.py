@@ -1785,6 +1785,24 @@ def test_goal_status_and_goal_text_render():
         assert "目标 [已完成]" in t and "证据: pytest 53 全绿" in t
 
 
+def test_goal_text_shows_latest_progress():
+    """#404 AC1: report_progress 后 /goal status 行尾附最新进度（稳定单行格式带时间戳）；
+    无进度 → 无尾注（既有渲染逐字节不变）。GUI 目标卡片接线待 #400 合入（本 PR 只动 /goal status）。
+    记录经 goal_set 直写（不走 goal_command_text 创建分支——该分支 load_config 依赖 .env，
+    与本测试无关；test_goal_text_unlimited_max_turns_zero 同款姿势）。"""
+    from src import goals as g
+    with _goal_tmp("progress-text") as d:
+        p = d / "goals.json"
+        g.goal_set(path=p, thread_id="t1", objective="实现 X", max_turns=8)
+        before = commands.goal_text("t1", p)
+        assert "进度" not in before  # 无进度不渲染尾注
+        g.goal_note_progress(path=p, thread_id="t1", done="完成 A", doing="在做 B", blocked="卡点 C")
+        t = commands.goal_text("t1", p)
+        assert "｜进度: " in t
+        assert "done: 完成 A" in t and "doing: 在做 B" in t and "blocked: 卡点 C" in t
+        assert t.startswith(before)  # 进度是尾注，目标行首段不变
+
+
 def test_goal_subcommand_keyword_case_insensitive():
     with _goal_tmp("case") as d:
         p = d / "goals.json"

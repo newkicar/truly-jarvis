@@ -175,7 +175,7 @@ def _tool_schema_chars(tools) -> tuple[int, int]:
 
 
 def _section_tool_schema(config: Config) -> BudgetSection:
-    """工具 schema 估算：本地可构造工具（文件工具+execute/write_todos/quick_search/goal×4/worktree×3）；
+    """工具 schema 估算：本地可构造工具（文件工具+execute/write_todos/quick_search/goal×5/worktree×3）；
     task（子代理工具）与 MCP（动态加载）不可静态计量，注记排除。"""
     from deepagents.backends import FilesystemBackend
     from deepagents.middleware.filesystem import FilesystemMiddleware

@@ -992,7 +992,7 @@ def _apply_profile_tool_filter(tools: list, profile_spec) -> list:
 def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: str = "assistant", worktree_occupancy=None, jump_in_registry=None, audit_enabled: bool = True, audit_runner=None):
     """构造主代理工具清单（快搜 + MCP + /goal + worktree + 合并队列；ticket 02 allow/deny 过滤）。
 
-    #346: coding 模式裁剪——quick_search 与 goal×4 不注入（编码任务干扰项），
+    #346: coding 模式裁剪——quick_search 与 goal×5（#404 增 report_progress）不注入（编码任务干扰项），
     MCP 保留（用户自配可能与编码相关）；文件工具/execute/write_todos/task 由
     deepagents 后端与注册表供给（不在本函数），eval 经中间件槽位 exclude 剔除
     （_build_middleware_stack coding 分支）。
@@ -1011,7 +1011,7 @@ def _build_main_tools(config, mcp_tools, permission_state, profile_spec, mode: s
         main_tools.append(make_quick_search_tool(config.tavily_key))
     if mcp_tools:
         main_tools.extend(mcp_tools)
-    # /goal model-side tools x4 (create_goal/complete_goal/get_goal/update_goal#28), same injection site as MCP (one-time at startup, main agent only);
+    # /goal model-side tools x5 (create_goal/complete_goal/get_goal/update_goal#28/report_progress#404), same injection site as MCP (one-time at startup, main agent only);
     # thread_id read from the shared permission_state reference at call time (streaming writes it at each turn start)
     if mode != "coding":
         from src.goal_tools import build_goal_tools

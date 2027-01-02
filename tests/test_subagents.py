@@ -60,8 +60,8 @@ def test_subagent_specs_carry_sanitize_middleware():
 
 # ---- #287 子代理显式工具白名单（收口 goal/MCP 工具继承泄漏） ----
 
-GOAL_TOOL_NAMES = frozenset({"create_goal", "complete_goal", "get_goal", "update_goal"})
-# main-only 工具代表名（agent.py _build_main_tools 注入位：quick_search + MCP + goal×4）
+GOAL_TOOL_NAMES = frozenset({"create_goal", "complete_goal", "get_goal", "update_goal", "report_progress"})
+# main-only 工具代表名（agent.py _build_main_tools 注入位：quick_search + MCP + goal×5）
 MAIN_ONLY_NAMES = GOAL_TOOL_NAMES | {"quick_search", "git_get_file"}
 
 

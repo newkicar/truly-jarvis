@@ -3029,6 +3029,10 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     # #27: blocked 态同样带「已停」尾注（/goal status 状态行显示阻断原因 + resume 手柄）
     if goal.status in (g.GOAL_ACTIVE, g.GOAL_BLOCKED) and getattr(goal, "last_stop_reason", None):
         line += f"｜已停：{goal.last_stop_reason}（/goal resume 重启）"
+    # #404: 最新进度汇报（稳定单行格式带时间戳；GUI 目标卡片待 #400 合入后接线，先做 /goal status 显示）
+    progress = getattr(goal, "progress", None)
+    if isinstance(progress, str) and progress.strip():
+        line += "｜进度: " + progress.strip()
     return line
 
 

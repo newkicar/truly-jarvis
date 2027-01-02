@@ -51,6 +51,8 @@ _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 # #379：主代理工具清单增合并队列 ×5（pr_status/ci_wait/merge_queue_enqueue/
 # merge_queue_list/merge_queue_run，助手/编码两模式注入）——仅
 # _ASSISTANT_MAIN_TOOLS 快照 + coding 内联清单更新；提示词/纪律/描述三哈希不变。
+# #404：主代理工具清单 goal×4 → ×5（增 report_progress，助手模式注入/编码模式裁剪）——
+# 仅 _ASSISTANT_MAIN_TOOLS 快照更新；提示词/纪律/描述三哈希不变（#356 先例）。
 # prompt/suffix 未动，两哈希不变。
 _ASSISTANT_PROMPT_SHA = "bb7c12490cf22258a86e8094eef3d45f3c12464eec485fc5d990941946e85421"
 _ASSISTANT_SUFFIX_SHA = "1a38132b332eccfe2722283b2a2ba82701287250183a65392a40185930d5476d"
@@ -66,12 +68,13 @@ _ASSISTANT_MAIN_TOOLS = [
     "pr_status",
     "question",
     "quick_search",
+    "report_progress",
     "update_goal",
     "worktree_create",
     "worktree_list",
     "worktree_remove",
 ]
-_GOAL_TOOLS = {"create_goal", "complete_goal", "get_goal", "update_goal"}
+_GOAL_TOOLS = {"create_goal", "complete_goal", "get_goal", "update_goal", "report_progress"}
 _FORBIDDEN = ("vault", "quick_search", "knowledge_keeper")
 
 
@@ -186,7 +189,7 @@ def test_coding_system_prompt_within_2kb_no_forbidden():
 
 
 def test_coding_main_tools_trimmed_mcp_kept():
-    """coding：quick_search/goal×4 不注入；MCP 保留（用户自配可能编码相关）；
+    """coding：quick_search/goal×5 不注入；MCP 保留（用户自配可能编码相关）；
     question 两模式都注入（#356 issue 要求）。"""
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel

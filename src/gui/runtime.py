@@ -797,6 +797,14 @@ class GuiPresenter:
                         user_text,
                         plan_mode=effective_mode(rt.permission_state, kick_tid) == "plan",
                         active=not getattr(rt, "closed", False),
+                        # #404: 无汇报索取阈值（runtime.config 缺字段 → 内核缺省 10）
+                        progress_every_turns=int(
+                            getattr(
+                                rt.config,
+                                "goals_progress_every_turns",
+                                _goals.PROGRESS_EVERY_TURNS_DEFAULT,
+                            )
+                        ),
                     )
                     if result.prompt:
                         if self.gate.is_running(kick_tid):

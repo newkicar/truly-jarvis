@@ -375,7 +375,7 @@ class _RecordingModel(BaseChatModel):
 def test_runtime_tools_exclude_goal_and_mcp_tools():
     """#287: knowledge_keeper / config 自定义子代理经 wrap_subagents_with_hitl
     （生产路径，issue 复现同款）运行时绑定的工具只含后端默认文件工具，不含
-    goal×4 / MCP / quick_search。
+    goal×5 / MCP / quick_search。
 
     复现（issue #287）：default_tools 注入主代理全量工具（_build_main_tools 产物
     形态）；修前 spec 缺 tools 键 → 全量继承（goal 工具可被子代理自主

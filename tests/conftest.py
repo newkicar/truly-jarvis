@@ -71,6 +71,11 @@ def _clear_empty_turn_counters():
     clear3 = getattr(_goals, "clear_compactions", None)
     if clear3 is not None:
         clear3()
+    # #404: 无汇报连击 + 已汇报旗（goals._PROGRESS_STREAKS/_PROGRESS_REPORTED，
+    # thread×goal 作用域）同款纪律，一并清空防测试间泄漏（getattr 兼容实现前红灯态）
+    clear4 = getattr(_goals, "clear_progress_streaks", None)
+    if clear4 is not None:
+        clear4()
 
 
 @pytest.fixture(autouse=True)
