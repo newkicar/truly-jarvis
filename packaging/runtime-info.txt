@@ -1,7 +1,7 @@
-version: 0.1.22
-build-time: 2026-12-30 10:22
+version: 0.1.23
+build-time: 2027-01-02 18:41
 python: Python 3.14.7
 nuitka: 4.3.4
 pyside6-essentials: 6.12.0
-size: 484.8 MB（905 个文件，其中 exe 336.9 MB）
-startup-time: 待冒烟
+size: 487.5 MB（905 个文件，其中 exe 339.6 MB）
+startup-time: ≈41s（冒烟实测，隔离环境首启）
