@@ -3174,11 +3174,32 @@ def _goal_read_file_text(candidate: Path) -> tuple[str, str | None]:
         return "", f"读取文件失败（{exc}）：{candidate}；目标未变更"
 
 
+def _goal_file_is_absolute(path_text: str) -> bool:
+    """#407/#418：@文件路径是否「绝对」= Windows 盘符形态（^[a-zA-Z]:）**或**平台原生
+    绝对路径（POSIX 上 / 前缀；Windows 上 / 前缀非原生绝对、走相对分支落项目根）。
+
+    独立 seam：探针/测试可替换为其他平台语义做跨平台推演（CI Linux 红回归，
+    run 53236770534——此前只认盘符，POSIX 绝对路径被剥前导 / 拼项目根 → 前缀重复）。
+    """
+    return bool(_DRIVE_PATH_RE.match(path_text)) or Path(path_text).is_absolute()
+
+
+def _goal_resolve_candidate(path_text: str, validated: str) -> Path:
+    """#407：@文件路径 → 候选 Path（path_policy 门已过，.. 与 ~ 已拦截）。
+
+    - 绝对路径（盘符 / 平台原生绝对）原样解析——#10「绝对路径按原样解析」契约；
+    - 相对路径与 Windows 下非原生绝对的 / 前缀路径：以项目根为基准（/dir/file 约定同源）。
+    """
+    if _goal_file_is_absolute(path_text):
+        return Path(path_text)
+    return project_root() / validated.lstrip("/")
+
+
 def _goal_objective_from_file(text: str) -> tuple[str, str | None]:
     """#407: "@<路径>" → (文件内容 strip 后, None)；失败 → ("", 提示文案)（目标保持不变）。
 
-    - 路径门 = path_policy.validate_path（拒绝 .. 与 ~；Windows 盘符路径原样放行，
-      #10 trusted-local 同款语义）；非盘符路径相对项目根解析（/dir/file 约定同源）。
+    - 路径门 = path_policy.validate_path（拒绝 .. 与 ~；#10 trusted-local 同款语义）；
+      绝对路径原样解析、相对路径落项目根（见 _goal_resolve_candidate / #418 修复）。
     - 内容 UTF-8 读取；strip 后为空 / 超 _GOAL_FILE_MAX_CHARS → 提示（不静默截断）。
     """
     from src import path_policy
@@ -3190,10 +3211,7 @@ def _goal_objective_from_file(text: str) -> tuple[str, str | None]:
         validated = path_policy.validate_path(path_text)
     except ValueError:
         return "", f"路径 '{path_text}' 不合法（不允许 .. 与 ~）；目标未变更"
-    if _DRIVE_PATH_RE.match(path_text):
-        candidate = Path(path_text)
-    else:
-        candidate = project_root() / validated.lstrip("/")
+    candidate = _goal_resolve_candidate(path_text, validated)
     content, err = _goal_read_file_text(candidate)
     if err:
         return "", err

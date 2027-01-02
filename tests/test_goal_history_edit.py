@@ -284,6 +284,43 @@ def test_file_relative_path_resolves_against_project_root(monkeypatch):
         assert goals.goal_status(path=p, thread_id="t-r").objective == "相对路径目标"
 
 
+def test_file_posix_absolute_resolved_as_is(monkeypatch):
+    """#418 CI 修复回归：POSIX 绝对路径原样解析，不得剥前导 / 拼项目根（前缀重复）。
+
+    根因（run 53236770534，ubuntu 红）：旧实现只认盘符为绝对路径，Linux 上
+    /home/runner/... 落入相对分支 → project_root() / path.lstrip("/") 产生
+    /home/.../home/... 双前缀。Windows 本地 Path.is_absolute() 对 / 前缀恒 False
+    （夹具平台硬编码盲区，#377 同族）——此处换入 posix 语义 seam 在任意平台钉死
+    Linux 解析分支；原生绝对路径形态由本文件其余 @文件 测试覆盖（D:\\ / /home/...）。
+    """
+    posix_abs = "/home/runner/work/proj/.scratch/goal-cmd-test-tmp/file-limit-x/big.txt"
+    monkeypatch.setattr(commands, "_goal_file_is_absolute", lambda t: t.startswith("/"))
+    with goal_tmp("file-posix-abs") as d:
+        monkeypatch.setattr(commands, "project_root", lambda: d)
+        # 解析层：候选 = 原样 posix 绝对路径（不拼根、不双前缀）
+        cand = commands._goal_resolve_candidate(posix_abs, posix_abs)
+        assert str(cand).replace("\\", "/") == posix_abs
+        # 旧公式对照（bug 形态实证）：project_root / path.lstrip("/") 必产生
+        # 「项目根前缀 + 去斜杠 POSIX 残留」的错位路径（CI 双前缀同型）
+        d_flat = str(d).replace("\\", "/")
+        legacy = str((d / posix_abs.lstrip("/")).__fspath__()).replace("\\", "/")
+        assert legacy.startswith(d_flat) and "/home/runner/" in legacy[len(d_flat):]
+        # 端到端：读文件层拿到的候选也是原样路径（_goal_read_file_text 替身捕获）
+        captured: list = []
+
+        def _fake_read(candidate):
+            captured.append(str(candidate).replace("\\", "/"))
+            return "posix 目标", None
+
+        monkeypatch.setattr(commands, "_goal_read_file_text", _fake_read)
+        obj, err = commands._goal_objective_from_file("@" + posix_abs)
+        assert err is None and obj == "posix 目标"
+        assert captured == [posix_abs], "候选路径不得被剥前导 / 或拼项目根"
+        # 相对路径语义不变：仍落项目根
+        cand2 = commands._goal_resolve_candidate("notes/goal.txt", "/notes/goal.txt")
+        assert str(cand2) == str(d / "notes" / "goal.txt")
+
+
 def test_bare_at_prompts_for_path():
     with goal_tmp("file-bare") as d:
         text = commands.goal_command_text("t-b", "/goal @", _p(d))
