@@ -7,7 +7,7 @@
 
 | Worktree | 泳道 | Issue | 依赖 | 状态 |
 |---|---|---|---|---|
-| `wt-goal-env`（分支 `fix/issue-436`） | A：测试卫生 | #436 test_commands.py goal 测试族 .env 发现链未隔离——无 .env 环境（新 worktree/便携版/CI）假红 KeyError 族 | 无（独立票；基于开工时最新 main `c6ab402`） | 🔵 **dev 已派发**（2027-01-02）——AC 6 条已备（Issue 正文），满足「无 AC 不开工」 |
+| `wt-goal-env`（分支 `fix/issue-436`） | A：测试卫生 | #436 test_commands.py goal 测试族 .env 发现链未隔离——无 .env 环境（新 worktree/便携版/CI）假红 KeyError 族 | 无（独立票；基于开工时最新 main `da49b52`） | 🟡 **#436 待验证**——dev 已交付：[PR #437](https://github.com/newkicar/truly-jarvis/pull/437)（head `c0e1b74`，MERGEABLE，单 commit 仅 `tests/_goal_harness.py` +38/-4，零 src）：`goal_tmp` 扩展 .env 发现链隔离——自建目录写 4 键假值假 `.env`（RFC 2606 `.invalid` 域）+ monkeypatch `src.config.resolve_env_file` 恒返假文件 + finally 双还原；**否决候选③ `root=` 的硬证据**（`root` 仅进 `_goal_objective_from_file` 不进 `_session_config`，无法隔离 .env 链，录 PR）；红→绿 = 无 .env 环境 goal 族 23F（全 `KeyError: 缺少必需配置项`）→ 全文件 168P；有 .env 对照 168P 行为不变；金丝雀合跑 224P 无泄漏；两环境 `check.py --fast --tests tests/test_commands.py` PASSED；AC 自查 6/6；遗留①`load_config` 末尾 `set_runtime_project_root` 进程全局写入（有 .env 机既有行为，本修不改变，进程级 hermetic 化如需另立票）。**独立验证 Agent 已派发**（detached worktree `wt-436-verify` @ `c0e1b74`，全亲自实跑 + 红绿交叉证伪 + editable install 假绿排除 + 非 vacuous 核查 + 泄漏核查；2027-01-02） |
 | `wt-keep-tokens`（分支 `feat/issue-435`） | B：压缩保留量 | #435 压缩逐字保留量改为按 token 保留（对齐 opencode keep.tokens=15000），治理长任务失忆 | 无硬依赖（零文件交叠；#436 先行为加固非阻塞——#435 定向测试经核实不触 .env 发现链）；基于 #436 合并后 main | ⬜ **待派工**（#436 合并后接续）——AC 9 条见下（Issue 正文验收节偏薄，按第八批口径补全） |
 
 ## 并行度与冲突分析
