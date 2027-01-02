@@ -58,9 +58,16 @@ def test_fork_dispatch_switches_session(qtbot, monkeypatch):
         MainWindow(p, p.bridge)
         switched: list[tuple[str, str]] = []
         p.bridge.switch_session.connect(lambda t, n: switched.append((t, n)))
-        monkeypatch.setattr(commands, "fork", lambda agent, tid, cid: ("已分叉", "new-branch"))
+        fork_calls: list = []
+        monkeypatch.setattr(
+            commands, "fork",
+            lambda agent, tid, cid, root=None: fork_calls.append((tid, cid, root))
+            or ("已分叉", "new-branch"),
+        )
         p.run_fork("t-tt", "aaaa1111")
         assert wait_until(lambda: switched == [("new-branch", "已分叉")], timeout=10.0)
+        # #433: fork 透传会话绑定根（GUI 多项目不回落进程全局根）
+        assert fork_calls == [("t-tt", "aaaa1111", rt.config.project_root)]
     finally:
         cleanup_home(home)
 
@@ -72,7 +79,9 @@ def test_fork_failure_notifies(qtbot, monkeypatch):
         p = GuiPresenter(rt, UiBridge())
         notes: list[str] = []
         p.bridge.notify.connect(lambda s, t="": notes.append(s))
-        monkeypatch.setattr(commands, "fork", lambda agent, tid, cid: ("分叉失败: 无", None))
+        monkeypatch.setattr(
+            commands, "fork", lambda agent, tid, cid, root=None: ("分叉失败: 无", None)
+        )
         p.run_fork("t-tt", "zzz")
         assert wait_until(lambda: any("分叉失败" in n for n in notes), timeout=10.0)
     finally:
@@ -87,13 +96,14 @@ def test_snapshot_and_compact_dispatch(qtbot, monkeypatch):
         win = MainWindow(p, p.bridge)
         calls: dict = {"snap": [], "compact": []}
         monkeypatch.setattr(
-            commands, "snapshot", lambda agent, tid: calls["snap"].append(tid) or "已记录文件快照"
+            commands, "snapshot",
+            lambda agent, tid, root=None: calls["snap"].append(tid) or "已记录文件快照",
         )
         monkeypatch.setattr(
             commands, "compact",
             lambda agent, tid, guide=None: calls["compact"].append(guide) or "已压缩上下文",
         )
-        monkeypatch.setattr(commands, "list_snapshots", lambda: "（快照列表）")
+        monkeypatch.setattr(commands, "list_snapshots", lambda root=None: "（快照列表）")
         win._switch_to("t-tt")
         win._on_snapshot()
         win._on_time_travel_dialog  # noqa: B018  # 存在性检查

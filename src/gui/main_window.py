@@ -546,13 +546,14 @@ class MainWindow(QMainWindow):
             return
         b = self.presenter.bridge
         agent = self.presenter.runtime.agent
+        root = self.presenter.runtime.config.project_root  # #433: 会话绑定根
 
         def _run() -> str:
             # gui-ux16（对标 codex）：先取后撤——undo 之后被撤消息已不在 checkpoint，
             # get_state 的最近 human 变成上上轮，所以必须在 undo 前抓「即将撤回的那条」；
             # 成功才回填（契约：成功 ⇔ 以「已撤回」开头，见 commands.undo docstring）
             restored = commands.last_user_input(agent, tid)
-            msg = commands.undo(agent, tid)
+            msg = commands.undo(agent, tid, root=root)
             b.rebuild_pane.emit(tid)  # 主线程重建 pane 记录（worker 不碰 widget）
             if msg.startswith("已撤回") and restored:
                 b.input_set.emit(tid, restored)  # 队列信号 → 主线程按被撤回会话的槽写输入框
@@ -581,9 +582,10 @@ class MainWindow(QMainWindow):
             return
         b = self.presenter.bridge
         agent = self.presenter.runtime.agent
+        root = self.presenter.runtime.config.project_root  # #433: 会话绑定根
 
         def _run() -> str:
-            msg = commands.redo(agent, tid)
+            msg = commands.redo(agent, tid, root=root)
             b.rebuild_pane.emit(tid)  # 主线程重建 pane 记录（worker 不碰 widget）
             return msg
 
@@ -673,17 +675,24 @@ class MainWindow(QMainWindow):
         if not tid:
             return
         agent = self.presenter.runtime.agent
+        root = self.presenter.runtime.config.project_root  # #433: 会话绑定根
 
         def _run() -> str:
-            return commands.snapshot(agent, tid)
+            return commands.snapshot(agent, tid, root=root)
 
         self.presenter.run_command(_run, tid)
 
     def _on_snapshots_list(self) -> None:
-        self._show_text("文件快照", commands.list_snapshots())
+        # #433: 会话绑定根（GUI 多项目快照清单读对项目的 git 目录）
+        self._show_text("文件快照", commands.list_snapshots(
+            root=self.presenter.runtime.config.project_root
+        ))
 
     def _on_diff_review(self) -> None:
-        self._show_text("变更审查", commands.diff_review())
+        # #433: 会话绑定根（变更审查基线取对项目的快照行）
+        self._show_text("变更审查", commands.diff_review(
+            root=self.presenter.runtime.config.project_root
+        ))
 
     # ---- 工单 10：命令菜单 / 补全 / 主题 / MCP / 定时任务
     def _build_command_menu(self, menu) -> None:

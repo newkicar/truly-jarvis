@@ -947,7 +947,8 @@ def _run_with_auto_compact(agent, user_input, statuses, **kwargs):
 
     orig_compact = cmd.compact
 
-    def fake_compact(a, t, guide=None):
+    def fake_compact(a, t, guide=None, permission_state=None):
+        # #433: streaming 自动压缩透传 permission_state（会话绑定预算）——fake 同步契约
         agent.compact_calls.append(t)
         return agent.compact_result
 

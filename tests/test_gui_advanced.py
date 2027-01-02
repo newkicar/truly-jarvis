@@ -71,7 +71,7 @@ def test_undo_dispatches_command_and_rebuilds(qapp, monkeypatch):
     try:
         calls = {"undo": [], "rebuild": []}
         monkeypatch.setattr(
-            commands, "undo", lambda agent, tid, n=1: calls["undo"].append(tid) or "已撤回 1 条"
+            commands, "undo", lambda agent, tid, n=1, root=None: calls["undo"].append(tid) or "已撤回 1 条"
         )
         monkeypatch.setattr(
             replay, "thread_record", lambda agent, tid, **k: []
@@ -100,7 +100,7 @@ def test_undo_file_hint_reaches_status_bar(qapp, monkeypatch):
             "提示：撤回区段含文件修改工具（write_file），文件未随之回退；"
             "需回退文件请先 /snapshot 再 /rollback <快照短id>（/snapshots 查清单）。"
         )
-        monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1: hint)
+        monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1, root=None: hint)
         monkeypatch.setattr(commands, "last_user_input", lambda agent, tid: "")
         monkeypatch.setattr(replay, "thread_record", lambda agent, tid, **k: [])
         win._switch_to("sess-u2")
@@ -291,7 +291,7 @@ def test_undo_backfills_input_box_on_success(qapp, monkeypatch):
 
     win, p, rt, home = _win(qapp)
     try:
-        monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1: "已撤回 1 条")
+        monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1, root=None: "已撤回 1 条")
         monkeypatch.setattr(commands, "last_user_input", lambda agent, tid: "这个人叫什么")
         monkeypatch.setattr(replay, "thread_record", lambda agent, tid, **k: [])
         monkeypatch.setattr(p, "run_command", lambda fn, tid: fn())
@@ -318,7 +318,7 @@ def test_undo_no_input_backfill_on_failure_or_empty(qapp, monkeypatch):
     for undo_ret, last_in, note in cases:
         win, p, rt, home = _win(qapp)
         try:
-            monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1: undo_ret)
+            monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1, root=None: undo_ret)
             monkeypatch.setattr(commands, "last_user_input", lambda agent, tid: last_in)
             monkeypatch.setattr(replay, "thread_record", lambda agent, tid, **k: [])
             monkeypatch.setattr(p, "run_command", lambda fn, tid: fn())
@@ -361,7 +361,7 @@ def test_undo_backfill_routes_by_unundown_tid_in_split(qapp, monkeypatch):
     win, p, rt, home = _win(qapp)
     try:
         permissions.side_open(rt.permission_state, "side-1", "main-1")
-        monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1: "已撤回 1 条")
+        monkeypatch.setattr(commands, "undo", lambda agent, tid, n=1, root=None: "已撤回 1 条")
         monkeypatch.setattr(commands, "last_user_input", lambda agent, tid: "主对话最后一条")
         monkeypatch.setattr(replay, "thread_record", lambda agent, tid, **k: [])
         monkeypatch.setattr(p, "run_command", lambda fn, tid: fn())

@@ -914,7 +914,10 @@ class GuiPresenter:
         b = self.bridge
         with self._get_lock(tid):
             try:
-                note, new_tid = commands.fork(rt.agent, tid, checkpoint_id)
+                # #433: 会话绑定根透传（GUI 多项目 fork 的快照/GC 文案读对项目的配置）
+                note, new_tid = commands.fork(
+                    rt.agent, tid, checkpoint_id, root=rt.config.project_root
+                )
                 if new_tid:
                     b.switch_session.emit(new_tid, note)
                 else:
