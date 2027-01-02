@@ -306,18 +306,11 @@ def _tool_output(item) -> str | None:
 
 
 def _usage_delta(um: dict) -> int:
-    """#24: per-LLM-call token delta = max(0, input - cached + output); non-numeric values fall back to 0 (cached from input_token_details.cached_tokens)."""
-    def _safe_int(value) -> int:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return 0
+    """#24: per-LLM-call token delta = max(0, input - cached + output); non-numeric values fall back to 0 (cached from input_token_details.cached_tokens).
 
-    inp = _safe_int(um.get("input_tokens"))
-    out_t = _safe_int(um.get("output_tokens"))
-    details = um.get("input_token_details")
-    cached = _safe_int(details.get("cached_tokens", 0)) if isinstance(details, dict) else 0
-    return max(0, inp - cached + out_t)
+    #405: 公式迁至 src/usage.usage_delta（后台子代理/审计记账共用单一出处），本函数保留为委托。
+    """
+    return usage.usage_delta(um)
 
 
 def decision_from_choice(

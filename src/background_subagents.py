@@ -27,6 +27,16 @@
 ``{main_tid}:sub:{name}``，互不冲突）；任务完成**不**清子线程 checkpoint
 （resume_id 追问需要历史），清理发生在会话结束/取消。
 
+#405 记账与等待（本模块两处 seam）：
+
+- **token 记账**：每次 ``inner.invoke`` 返回后增量提取子代理 LLM 消耗
+  （``usage.usage_delta_from_messages``，尾部增量防 resume 全量历史重复计账），
+  累计到 ``task.usage_tokens``；``_finalize`` 经 ``goals.goal_note_tokens(source="sub")``
+  记入本目标（**fail-open**——记账失败仅日志，不阻断结果注入/完成通知）。
+  取消任务不计账（会话已结束，目标随删）。
+- **在途台账**：``submit`` 登记 / ``_finalize`` 清除（含取消早退）到
+  ``goals`` 内存台账；续跑判定据此在 prompt 附等待明示，防重复派活。
+
 注意：本模块**不用** ``from __future__ import annotations``——langchain 的
 ToolRuntime 注入检测（``_is_directly_injected_arg_type``）要求函数注解是真实类型
 对象（``isinstance(type_, type)``）；字符串注解（PEP 563）会令注入失效。
@@ -44,6 +54,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 from langgraph.types import Command
 from pydantic import BaseModel, Field
+
+from src import goals
+from src.usage import usage_delta_from_messages
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +171,11 @@ class BackgroundTask:
     worktree: str | None = None  # #377: 绑定的 worktree 绝对路径（None = 无绑定）
     worktree_project_root: str | None = None  # #377: 绑定解析时的项目根（指令文件例外基准）
     owner: str | None = None  # #377: 占用者文案（task 工具层登记占用表用）
+    # #405: token 消耗记账——usage_tokens = 累计 delta（_finalize 记入 goal source="sub"）；
+    # usage_seen = 子线程历史已计位置（增量口径防全量历史重复计账；resume 任务从
+    # 原任务 seeding——子线程 checkpoint 续聊携带完整历史）
+    usage_tokens: int = 0
+    usage_seen: int = 0
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     approval_payload: dict | None = None  # 最近一次挂起的 HITL payload（前端卡片用）
@@ -325,6 +343,7 @@ class BackgroundTaskRegistry:
             self._counter += 1
             task_id = f"bg-{self._counter}"
             resume_of: str | None = None
+            usage_seen = 0  # #405: 增量记账位置（resume 从原任务 seeding，新任务从头）
             if resume_id:
                 prev = self._tasks.get(resume_id)
                 if prev is None:
@@ -340,6 +359,9 @@ class BackgroundTaskRegistry:
                     )
                 resume_of = prev.task_id
                 sub_tid = prev.sub_tid  # 追问续接同一子线程（携带完整历史）
+                # #405: 增量记账位置从原任务 seeding（子线程历史含原任务消耗，
+                # 已计位置不重置——否则追问轮把原任务消息重复计账）
+                usage_seen = max(0, int(prev.usage_seen))
                 # #377: 追问未显式传 worktree → 继承原任务的绑定（隔离语义跨追问连续）
                 if worktree is None and prev.worktree:
                     worktree = prev.worktree
@@ -371,8 +393,11 @@ class BackgroundTaskRegistry:
                 worktree=worktree,
                 worktree_project_root=worktree_project_root,
                 owner=worktree_owner,
+                usage_seen=usage_seen,
             )
             self._tasks[task_id] = task
+            # #405: 在途台账登记（续跑判定等待明示数据源；_finalize 清除——含取消路径）
+            goals.note_bg_task(main_tid, task_id, subagent_name)
         self._fire_event(task, "submitted")
         thread = threading.Thread(
             target=self._run_task,
@@ -476,6 +501,7 @@ class BackgroundTaskRegistry:
                 raise RuntimeError(f"子代理 {task.subagent_name} 不可用")
             sub_cfg = {"configurable": {"thread_id": task.sub_tid, "ls_agent_type": "subagent"}}
             res = wrapper.inner.invoke({"messages": [HumanMessage(content=task.description)]}, sub_cfg)
+            self._accumulate_usage(task, res)
             res = self._approval_loop(task, wrapper, sub_cfg, res)
             if res is not None:
                 self._settle_status(task, res)
@@ -513,8 +539,26 @@ class BackgroundTaskRegistry:
                 task._any_reject = True
             resume_value, intents = _split_resume_intents(decisions)
             res = wrapper.inner.invoke(Command(resume=resume_value), sub_cfg)
+            self._accumulate_usage(task, res)
             if intents:
                 self._apply_intents(intents)
+
+    def _accumulate_usage(self, task: BackgroundTask, res: Any) -> None:
+        """#405: 单次 invoke 结果的 token 消耗增量累计到任务（fail-open）。
+
+        子线程 invoke 返回全量历史 messages——只计 ``usage_seen`` 之后的新增尾部，
+        防 resume/HITL 恢复重入重复计账。提取异常仅日志（记账失败不阻断任务）。
+        """
+        try:
+            msgs = (res or {}).get("messages") or []
+            delta = usage_delta_from_messages(msgs, after=task.usage_seen)
+            task.usage_seen = len(msgs)
+            if delta > 0:
+                task.usage_tokens += delta
+        except Exception:  # noqa: BLE001 — 记账失败不阻断后台任务
+            logger.warning(
+                "background task usage extraction failed (%s)", task.task_id, exc_info=True
+            )
 
     def _await_decision(self, task: BackgroundTask, payload: dict) -> None:
         """挂起等待裁决：requester 补齐 → 标 awaiting → 通知前端 → 阻塞 Event。"""
@@ -583,9 +627,28 @@ class BackgroundTaskRegistry:
             )
 
     def _finalize(self, task: BackgroundTask) -> None:
-        """任务终结：注入主会话（jump_in）+ 前端事件（锁外；取消不注入、不重复发事件）。"""
+        """任务终结：注入主会话（jump_in）+ 前端事件（锁外；取消不注入、不重复发事件）。
+
+        #405: 终结第一步 = 清在途台账（含取消早退路径）+ token 记账（fail-open，
+        先于 jump_in 注入——注入唤醒的续跑轮判定 sees 已记账的 tokens_used，
+        子代理消耗触发预算耗尽时自然走收尾轮口径）。取消任务不计账
+        （cancel_session/cancel_all 将会话终结，目标随删/进程退出，记账无的放矢）。
+        """
         with self._lock:
             status = task.status
+        try:
+            goals.clear_bg_task(task.main_tid, task.task_id)
+        except Exception:  # noqa: BLE001 — 台账清除失败不阻断终结（最坏多一次等待明示）
+            logger.warning("bg in-flight clear failed (%s)", task.task_id, exc_info=True)
+        if status != STATUS_CANCELLED and task.usage_tokens > 0:
+            try:
+                goals.goal_note_tokens(
+                    thread_id=task.main_tid, delta=task.usage_tokens, source="sub"
+                )
+            except Exception:  # noqa: BLE001 — 记账失败不阻断完成通知（issue #405 红线）
+                logger.warning(
+                    "background subagent token accounting failed (%s)", task.task_id, exc_info=True
+                )
         # #377: 占用释放（取消/失败/完成一律释放；注入之前——释放失败不阻注入；
         # 按 task.owner 精确释放——登记方为 task 工具层 _submit_and_ack）
         if task.worktree and self._worktree_occupancy is not None:

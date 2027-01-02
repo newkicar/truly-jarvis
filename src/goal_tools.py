@@ -23,9 +23,13 @@ harness 无汇报索取时先汇报再继续；只写 progress 字段不碰状�
 """
 from __future__ import annotations
 
+import logging
+
 from langchain_core.tools import tool
 
 from src import goals
+
+_logger = logging.getLogger(__name__)
 
 
 def _goal_audit_lines(goal) -> list[str]:
@@ -101,6 +105,23 @@ def build_goal_tools(  # noqa: C901
             "或修复问题后以新证据重新调用 complete_goal 再审计"
         )
 
+    def _note_audit_usage(tid: str, result) -> None:
+        """#405: verify 审计 token 消耗记入本目标（source="sub" 构成桶）。
+
+        fail-open：提取/记账失败仅日志吞没——审计结论分流与用户通知面不受记账影响
+        （goal 非 active / 无记录等 GoalError、存储异常同口径，对齐 registry._finalize）。
+        """
+        try:
+            delta = int(getattr(result, "usage_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if delta <= 0:
+            return
+        try:
+            goals.goal_note_tokens(path=goals_path, thread_id=tid, delta=delta, source="sub")
+        except Exception:  # noqa: BLE001 — 记账失败不阻断审计结论（issue #405 红线）
+            _logger.warning("#405 audit token accounting failed (tid=%s)", tid, exc_info=True)
+
     def _run_completion_audit(tid: str, goal, audit_evidence: str, runner) -> str:
         """第二段：派 verify 审计 → 按结论分流（PASS 落 complete / FAIL 喂回 / 其余 ERROR）。"""
         from src.goal_audit import (  # 惰性 import 防循环
@@ -119,6 +140,8 @@ def build_goal_tools(  # noqa: C901
             result = runner(req)
         except Exception as exc:  # noqa: BLE001 — 审计异常 = ERROR 路径（工具层不抛纪律）
             return _audit_error_text(tid, goal.goal_id, f"{type(exc).__name__}: {exc}")
+        # #405: verify 审计 token 消耗记入本目标（先于结论分流——PASS/FAIL/ERROR 同记）
+        _note_audit_usage(tid, result)
         conclusion = str(getattr(result, "conclusion", "") or "").strip().upper()
         details = str(getattr(result, "details", "") or "")
         if conclusion in AUDIT_PASS_CONCLUSIONS:
@@ -229,6 +252,7 @@ def build_goal_tools(  # noqa: C901
     def get_goal() -> str:
         """查询本会话持久目标（只读）：objective / 状态 / 已用与最大回合 / 剩余预算 / token 与时间预算。
 
+        有子代理记账数据时附「token 构成：主代理 X + 子代理 Y」行（#405）。
         无目标 → 返回"本会话无目标"提示；不会创建或修改目标。
         """
         tid = _thread_id()
@@ -251,6 +275,10 @@ def build_goal_tools(  # noqa: C901
             else:
                 lines.append("token 预算：" + str(goal.tokens_used) + "/" + str(goal.token_budget))
                 lines.append("token 剩余：" + str(max(goal.token_budget - goal.tokens_used, 0)))
+        # #405: 主/子代理构成（有子代理记账数据才显示；纯主代理消耗零漂移）
+        comp = goals.goal_tokens_composition(goal)
+        if comp:
+            lines.append("token 构成：" + comp)
         if goal.time_budget is not None:
             used_s = goals.goal_active_seconds(goal)
             if goal.time_budget == 0:

@@ -3000,6 +3000,7 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
 
     #401: budget_limited 状态标签区分 token/时间/回合耗尽（goal_budget_label）；
     token_budget/time_budget 任一非 None 时追加对应额度段（tokens N/M、时间 用/限）。
+    #405: 有子代理记账数据（sub_tokens>0）时追加「｜构成 主代理 X + 子代理 Y」段。
     """
     from src import goals as g
 
@@ -3019,6 +3020,10 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
             + ("∞" if goal.time_budget == 0 else g.format_duration(goal.time_budget))
         )
     line = f"目标 [{label}] {goal.turns_used}/{g.goal_max_turns_label(goal.max_turns)}{tokens_seg}{time_seg}：{goal.objective}"
+    # #405: 主/子代理构成（有子代理记账数据才追加；纯主代理消耗零漂移）
+    comp = g.goal_tokens_composition(goal)
+    if comp:
+        line += f"｜构成 {comp}"
     if goal.status == g.GOAL_COMPLETE and goal.audit_evidence:
         line += f"｜证据: {goal.audit_evidence}"
     # #402: 完成审计尾注（待审计 / FAIL / ERROR / 审计结论）

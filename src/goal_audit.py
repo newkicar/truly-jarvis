@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage
 
+from src.usage import usage_delta_from_messages
 from src.workflow_agents import VERIFY_CONCLUSION_RE
 
 logger = logging.getLogger(__name__)
@@ -59,11 +60,16 @@ class GoalAuditRequest:
 
 @dataclass(frozen=True)
 class GoalAuditResult:
-    """审计结论：conclusion ∈ VERIFY_CONCLUSIONS ∪ {ERROR}；details/raw = verify 报告原文。"""
+    """审计结论：conclusion ∈ VERIFY_CONCLUSIONS ∪ {ERROR}；details/raw = verify 报告原文。
+
+    #405: usage_tokens = 本次审计的 verify 子代理 token 消耗（增量提取，异常回落 0）；
+    调用方（goal_tools，持有 goals_path）负责记入目标 source="sub"——本模块不碰存储。
+    """
 
     conclusion: str
     details: str = ""
     raw: str = ""
+    usage_tokens: int = 0
 
 
 def audit_thread_key(req: GoalAuditRequest) -> str:
@@ -155,7 +161,24 @@ def build_verify_audit_runner(
     - 异常不在此捕获——goal_tools 统一 catch 转 ERROR（工具层不抛纪律）。
     - HITL：verify 的 execute 审批经 wrapper 走主图 interrupt 挂起/恢复；
       恢复重入时 ledger 命中 → 子图断点续跑（恰好一次，task 工具同款语义）。
+    - #405: token 消耗增量提取（``usage_delta_from_messages``）→ ``usage_tokens``；
+      已计位置按审计子线程键记在 runner 闭包（HITL 重入/同目标再审计不重复计账；
+      子线程被清后历史缩短 → 位置归零重计）。fail-open：提取异常 → 0 + 日志。
     """
+    _usage_seen: dict[str, int] = {}
+
+    def _extract_usage(req: GoalAuditRequest, res: Any) -> int:
+        try:
+            tkey = audit_thread_key(req)
+            msgs = (res or {}).get("messages") or []
+            prev = _usage_seen.get(tkey, 0)
+            if len(msgs) < prev:
+                prev = 0  # 子线程已清（审计完成 cleanup / 新线程）——从头计
+            _usage_seen[tkey] = len(msgs)
+            return usage_delta_from_messages(msgs, after=prev)
+        except Exception:  # noqa: BLE001 — 记账失败不阻断审计结论
+            logger.warning("audit usage extraction failed", exc_info=True)
+            return 0
 
     def runner(req: GoalAuditRequest) -> GoalAuditResult:
         wrapper = get_wrapper()
@@ -166,6 +189,7 @@ def build_verify_audit_runner(
             {"messages": [HumanMessage(content=prompt)]},
             {"configurable": {"thread_id": audit_thread_key(req)}},
         )
+        usage_tokens = _extract_usage(req, res)
         raw = final_message_text((res or {}).get("messages"))
         parsed = parse_audit_conclusion(raw)
         if parsed is None:
@@ -173,9 +197,12 @@ def build_verify_audit_runner(
                 conclusion=AUDIT_CONCLUSION_ERROR,
                 details="verify 未按结论格式给出结论（应为「结论：<PASS|PASS+NOTES|FAIL> @ <sha>」）",
                 raw=raw,
+                usage_tokens=usage_tokens,
             )
         conclusion, _sha = parsed
-        return GoalAuditResult(conclusion=conclusion, details=raw, raw=raw)
+        return GoalAuditResult(
+            conclusion=conclusion, details=raw, raw=raw, usage_tokens=usage_tokens
+        )
 
     return runner
 
