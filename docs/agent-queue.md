@@ -1,3 +1,87 @@
+# Agent 队列状态表（第八批：#426 族配置读取面治理，#427/#428/#429，2027-01-02 规划）
+
+> 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
+> **执行模式已定案（2027-01-02，用户决定）**：**模式 A 串行流水线**——#427 → #428 → #429 依次派发（第七批先例 + 本机 pytest 不并发纪律）；模式 B（双泳道并行）经评估未采用。
+
+## 队列总览
+
+| Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
+|---|---|---|---|---|
+| `wt-cmd-config`（分支 `fix/issue-427` → `fix/issue-428`） | A：命令层配置读取面 | ① #427 commands.py 裸 `load_config()` 读错项目配置 → ② #428 `checkpoint_keep()`/`snapshot_auto_enabled()` 模块级缓存 | #428 硬依赖 #427 的纯读 seam（正文明示「见子票 1」）；两者同改 `src/commands.py` → 同 worktree 串行；#427 基于 main `2599e8e`，#428 基于 #427 合并后 main | 🔵 **#427 开发中**（dev Agent 已派发，2027-01-02，模式 A 定案） |
+| `wt-sched-config`（分支 `fix/issue-429`） | B：调度层配置读取面 | #429 scheduler.py / sched_meta.py / gui_main.py 裸 `load_config()` | 无前置（文件面与泳道 A 零交叠；`gui/runtime.py` 已注入 `runtime.config`，实证无需改动）；基于开工时最新 main | ⬜ 未开工 |
+| （不建 worktree，无代码工作） | 母票收口 | #426 母 issue：根读取面已修复合入（`3fe5b9c` + `2599e8e`）；收尾 = 三子票全关后按母票验收口径审计并关闭 | 依赖 #427/#428/#429 全部合并 | ⬜ 未开工（跟踪） |
+
+## 并行度与冲突分析
+
+- **依赖图**：#427 → #428（seam 依赖 + 同文件 `commands.py`）；#429 独立（`scheduler.py`/`sched_meta.py`/`gui_main.py`，与泳道 A 零文件交叠）；#426 = 母票跟踪（子票全关即收口）。
+- **并行度**：结构上 = 2 泳道（A 串行两票 ∥ B 一票）。**执行模式已定案 = 模式 A（用户决定 2027-01-02）**：
+  - **模式 A（已采用）串行流水线**：#427 → #428 → #429 依次派发。理由：① AGENTS.md 本机纪律「两个 pytest 不并发（SqliteSaver 锁竞争 + drain 流式 flaky）」+ 第七批三泳道先后串行的先例；② #429 体量最小，并行收益有限；③ 串行免 rebase 协调与 flaky 归属歧义。
+  - **模式 B 字面双泳道并行（评估过，未采用）**：WT-B #429 与 WT-A 链并行。代价：两 dev 的测试相位可能重叠 → 负载 flaky 归属歧义风险（本批测试面为 commands/config/scheduler，非 TUI pilot 时序族，风险低于第七批但非零）；需测试相位互相避让协调。
+- **热点文件核对**（规划方读码实证，2027-01-02，基线 main `2599e8e`）：
+  - `src/commands.py` 裸 `load_config()` 实测 15 处：L51/L66（`checkpoint_keep`/`snapshot_auto_enabled`，**#428 范围**，#427 只建 seam 不动这两处）、L1935（`_compact_token_budget`）、L3467、L3708/L3716/L3725（/skills、/plugins、/doctor dispatch 分支）、L3773（/rollback `vault_path` 回落）、L3783/L3865（`reload_schedules` 的 config 实参）、L3814/L3843、L3859（/schedule 模板安装 `schedules_dir`）、L3878（/dream）、L3885/L3969。逐点归属以 dev 开工映射为准。
+  - `src/config.py`：`load_config` 已支持 `project_root` 参数（L540-556），**缺的是纯读 seam**——末尾 L1109 `set_runtime_project_root(cfg.project_root)` 副作用在会话绑定路径须中和（issue 方向：`sync_runtime: bool` 参数或拆纯读函数；dev 定案）。#427/#428 共用此 seam。
+  - `src/scheduler.py`：裸读仅 L1677 `_dream_job`（任务执行时重读，`register_dream_job` 持 config 却只传 `agent`）；cron 主路 `args=[agent, config, task, on_done]` 已携带 config（L1663）零改动。`src/sched_meta.py`：L445 `_meta_job(_config=None)` **收了参数却忽略**仍裸读——修复 = 消费传入 config，None 才回落。`src/gui_main.py`：L87/L113 启动裸读**保持 + 边界注释**（进程未切项目前 cwd 即唯一信息源，issue 正文明示）；L155 向导路径已传 `project_root`。
+  - `src/gui/runtime.py`：L208/L223 已注入 `runtime.config`、L238 reload 已传 `self._runtime.config` → **#429 无需改动装配面**（实证，避免范围扩张）。
+- **跨票交互登记**：#427 改 `reload_schedules` 调用点的 config 实参（commands.py L3783/L3865），#429 不改 `reload_schedules` 签名（config 本就是参数）→ 无签名耦合，两票可安全分泳道。
+- **装配面/工具面**：#427/#428 触 `src/commands.py`（装配面清单内）→ 必跑 `python scripts/check_surface.py`（docs/RULES.md）；#429 触 scheduler.py/sched_meta.py（不在装配面清单）→ 无需，若开发中触及则补跑。`src/config.py` 不在装配面清单但为全仓核心读取面 → 改动须定向测试 + CI 全量兜底。
+- **开源参考（AGENTS.md 强制要求 1，规划方 2027-01-02 完成，dev 开工复核）**：① opencode PR #9365 / issue #9366——`Session.directory.get()` 会话绑定目录、缺省回落 `Instance.directory`（= 本仓 `_session_root()` 回落 `get_project_root()` 同款模型，「回落面仅限单项目入口」即其兼容策略）；② opencode issue #6697——会话切换不恢复目录上下文致「Config loading may load wrong project config」，与本 bug 族同型，其影响面清单（系统提示/文件工具/shell/LSP/快照/配置）可作本批审计参照；③ opencode commit `1dd257b`——小服务从 `Instance.directory` 全局读改 `InstanceState.context` 注入读（= #429 任务携带属主 Config 的方向）；④ codex PR #9731——resume/fork 优先 `TurnContext.cwd` 回落 `SessionMeta.cwd`、Config 重建而非原地改（= 配置随会话走、不踩进程可变量）。**强制要求 2（deepagents 经 docs-langchain 确认）N/A**：三票均为配置读取管道治理，不触 deepagents API 面（dev 开工时若发现触及须补确认）。
+- **已知预存失败族**（不计入本批新增失败）：test_config×3、test_rag native 崩、GUI 退出期崩族（rc=139 容忍）、宿主 temp 中毒史（新测试禁 `tmp_path`/`tempfile.mkdtemp`）。
+- **测试纪律**：新测试自建目录（`os.makedirs`）；并发用 `threading.Event/Barrier`；C901 ≤10 不加 noqa（`load_config` 既有 `# noqa: C901` 为预存，不动）；本机 pytest 不并发（模式 A 天然满足）；全量留 CI，本机只跑定向 + `check.py --fast`。
+
+## 验收标准（AC 摘要，完整版以 Issue 正文为准；三子票正文均已具备 AC，满足「无 AC 不开工」，以下按第七批口径补全证据/门禁条款）
+
+### #427 命令层配置读取（泳道 A ①，`fix/issue-427`，基于 main `2599e8e`）
+
+1. **seam 落地（config.py）**：`load_config` 提供不踩进程全局根的纯读路径（`sync_runtime: bool = True` 参数或拆纯读函数，dev 定案并在 PR 说明）；缺省行为逐字节不变（现全部调用方零感知）；`set_runtime_project_root` 仅在显式同步时触发。
+2. **会话绑定配置（commands.py）**：15 处裸读逐点处置（改 `load_config(project_root=_session_root(...))` 或统一 `_session_config(permission_state)` seam 透传 GUI runtime 已持有 Config）；GUI 双项目下 B 会话执行 /skills、/plugins、/doctor、/reload-schedules、/schedule、/dream、/usage、/rollback vault 回落、`_compact_token_budget` 读 **B** 的 `jarvis.json`/`.env`/vault（双目录自建回归测试断言配置值来源）。
+3. **全局根不被踩偏**：命令层配置读取路径调用后 `get_project_root()` 不变（回归断言；与 #426 已合入的根透传叠加成立）。
+4. **CLI/TUI 零回归**：单项目行为逐字节不变——`tests/test_session_root_dispatch.py`（8 条）+ 命令相关既有套件全绿；`load_config` 既有调用方（main.py/gui_main.py 等）语义不变。
+5. **零范围扩张**：限 `src/commands.py` + `src/config.py` + `tests/`；**不动** `checkpoint_keep`/`snapshot_auto_enabled`（#428 范围，本票只建 seam）；不删测试/不关 lint/不降标准；禁 `tmp_path`；C901 不加新 noqa。
+6. **统一门禁**：`python scripts/check.py --fast --tests tests/test_session_root_dispatch.py <新增测试>` 全绿；`python scripts/check_surface.py src/commands.py src/config.py` 跑并附消费测试清单核查结果；全量不新增失败（预存族除外）。
+7. **证据要求（PR 必附）**：15 处逐点处置表（改/保持回落 + 理由）、seam 方案说明、双项目回归红→绿输出、`get_project_root()` 断言输出、check.py/check_surface 输出、开源参考复核结论、遗留问题。
+
+### #428 缓存助手收口（泳道 A ②，`fix/issue-428`，基于 #427 合并后 main）
+
+1. **缓存键控**：`_CHECKPOINT_KEEP_CACHE` 改进程全局单值 → 按项目根键控（`dict[Path, int]` 或等价），A/B 两项目值互不污染（先读 A 后读 B 各得己值的回归测试）。
+2. **会话根 + 纯读 seam**：`checkpoint_keep()`/`snapshot_auto_enabled()` 接会话根（复用 #427 seam，签名兼容设计在 PR 说明），调用点（`_rollback_resolve` 文案、`undo()` 主路径判定、`/doctor` 快照行等）透传 `_session_root`。
+3. **全局根不被踩偏**：快照/undo 路径调用后 `get_project_root()` 不变（回归断言——母 issue 事故链最隐蔽踩偏源的直接钉死）。
+4. **双项目行为分叉**：A `snapshot.auto=true` / B `false` 时，B 会话 `/undo` 走消息层回落、A 走快照对齐（确定性行为测试或探针，不靠概率）。
+5. **单项目零回归**：CLI/TUI 缺省路径行为不变（回落语义：无会话根时与旧版逐字节一致）；既有 undo/snapshot/doctor 套件全绿。
+6. **范围与纪律**：限 `src/commands.py` + `tests/`（seam 若需微调 config.py 须 PR 说明理由）；触装配面必跑 check_surface.py；不删测试/不弱化断言/不关 lint；禁 `tmp_path`；C901 ≤10。
+7. **统一门禁**：`python scripts/check.py --fast --tests tests/test_session_root_dispatch.py tests/test_undo.py <新增测试>` 全绿；全量不新增失败（预存族除外）。
+8. **证据要求（PR 必附）**：缓存键控前后行为对比、双项目分叉探针输出、全局根断言输出、调用点清单、check.py 输出、遗留问题。
+
+### #429 调度层配置读取（泳道 B，`fix/issue-429`，基于开工时最新 main）
+
+1. **任务携带属主 Config**：`_dream_job` 改由 `register_dream_job` 注入属主 config（不再执行时裸读重读）；`_meta_job` 消费已传入的 `_config` 参数（现状忽略之仍裸读——修复），仅 None 时回落裸读保旧行为；cron 主路 `args=[agent, config, task, on_done]` 已携带 config，**零改动**（测试证无回归）。
+2. **双项目实证**：两项目各挂一条 sched 任务（不同 `schedules_dir`/模型名），各自读属主项目配置（测试断言）；GUI 从无关目录启动 + 多项目 → sched 任务行为不受启动 cwd 影响（monkeypatch cwd/发现路径的确定性测试，不靠概率）。
+3. **gui_main 边界注释**：启动裸读（L87/L113）保持，加注释说明边界（进程未切项目前 cwd 即唯一信息源）；不改行为。
+4. **零范围扩张**：限 `src/scheduler.py` + `src/sched_meta.py` + `src/gui_main.py`（注释）+ `tests/`；`gui/runtime.py` 已注入 config 实证**无需改动**（若开发中发现须改 → 停并升级协调方，装配面变更须重评）；不删测试/不关 lint/不降标准；禁 `tmp_path`。
+5. **统一门禁**：`python scripts/check.py --fast --tests tests/test_scheduler.py tests/test_sched_pending.py tests/test_sched_reliability.py tests/test_sched_autonomy.py <新增测试>` 全绿；全量不新增失败（预存族除外）。
+6. **证据要求（PR 必附）**：裸读点处置表（scheduler L1677 / sched_meta L445 / gui_main L87+L113+L155）、双项目测试输出、cwd 无关性探针输出、check.py 输出、遗留问题。
+
+### #426 母票收口（三子票全关后执行，无独立开发）
+
+1. **母票验收口径审计**：全仓 grep 裸 `load_config()` 残留面逐点列出并说明归属——合法残留仅限：单项目入口（CLI `main.py` 启动、`gui_main.py` 启动/向导、安装兜底）与旧测试回落面；其余读取面均会话绑定（#427/#428/#429 覆盖）。
+2. **关闭动作**：审计通过 + 三子票 Issue 均关闭 → 关闭 #426（评论附审计表 + 三子票链接）+ 输出本族总交付报告。
+
+## 执行顺序与 PR 策略
+
+1. **开工（模式 A 串行，已定案）**：① 建 `wt-cmd-config`（`fix/issue-427`，基于 main `2599e8e`）派 #427 dev → ② #427 合并后同 worktree 切 `fix/issue-428` 派 #428 dev → ③ 建 `wt-sched-config`（`fix/issue-429`，基于当时最新 main）派 #429 dev。（模式 B 未采用：不并行派发。）
+2. **每票交付链**：dev Agent（worktree 内；开源参考复核 → 开发 → `python scripts/check.py --fast --tests <定向>` 绿 + 装配面票加 `check_surface.py` → push + PR）→ **独立验证 Agent**（与 dev 不同实例、只读、实跑逐条核 AC，结论 `PASS / PASS+NOTES / FAIL @ <head sha>`）→ CI 三绿（ubuntu test / windows test-windows / lint）→ **人工确认合并**（仓库约定，squash）→ main 复验（check.py + 定向套件）→ 清理 worktree/分支 → 回填本表与交付记录。
+3. **PR 策略**：一票一 PR（`Fixes #427` / `Fixes #428` / `Fixes #429`），正文含 AC 逐条勾选 + 验证证据 + 统一检查结果 + 遗留问题 + 默认行为变化说明；#426 不发 PR（跟踪票，收尾评论关闭）。
+4. **FAIL 处理**：退回原 dev Agent 修复后重验（代码变更旧结论作废）；CI 红先分诊预存 flaky vs 本 PR 回归。
+5. **错误转化**：纠错记 `docs/agent-mistakes.md`；同类第二次须附自动检查并登记 `docs/RULES.md`。
+6. **收尾**：三子票合并 + #426 审计关闭后输出第八批总交付报告。
+
+## 交付记录（合并后回填）
+
+| Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
+|---|---|---|---|---|---|
+| — | — | — | — | — | — |
+
+---
+
 # Agent 队列状态表（第七批：#420/#422/#424 测试 flaky 治理与守卫收口，2027-01-02 开工）
 
 > ## 🏁 批次收官（2027-01-02）：3/3 全部合并（#420→`5fa4697` / #422→`62b2726` / #424→`c604622`），#420/#422/#424 均已关闭，worktree/分支清理完毕，main 复验全绿。本批由验证期间连环立项驱动（#420 验证发现 #422 → #422 验证发现 #424），三泳道串行收口。
