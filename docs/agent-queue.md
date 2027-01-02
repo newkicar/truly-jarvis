@@ -1,4 +1,4 @@
-# Agent 队列状态表（第七批：#420 flaky 测试修复，2027-01-02 开工）
+# Agent 队列状态表（第七批：#420/#422 测试 flaky 治理，2027-01-02 开工）
 
 > 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
 
@@ -7,17 +7,20 @@
 | Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
 |---|---|---|---|---|
 | `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | 🟢 **#420 已交付，泳道 A 收工**——[PR #421](https://github.com/newkicar/truly-jarvis/pull/421) squash 合并 **`5fa4697`**（2027-01-02T06:19Z，用户确认合并），Issue #420 经 Fixes 自动关闭（COMPLETED）；worktree/本地分支已清理、远端分支随合并自动删除；**main 复验全绿**（`5fa4697` 上 check.py --fast PASSED + 定向 85 passed，#422 flaky 未发作）；交付记录见下表 |
+| `wt-422-esc-flaky`（分支 `fix/issue-422`） | B：测试卫生/守卫收口 | #422 flaky：test_idle_double_esc_does_not_kill_active 本机间歇红（WorkerFailed: NoMatches #session_sidebar，undo worker 屏幕销毁后查询未守卫） | 无（#420 验证期间发现、基线对照证预存；基于 #421 合并后 main，与已合入内容零交叠） | 🔵 **dev 已派发**（2027-01-02，worktree 基于 `4defb1c`；AC 8 条见 Issue 正文；triage：needs-triage → bug + ready-for-agent；验证方根因假设 = undo worker 屏幕销毁后查询未守卫，dev 须复现 traceback 实证） |
 
 ## 并行度与冲突分析
 
-- **并行度 1**：开放 Issue 仅 #420（2027-01-02 triage：needs-triage → `bug` + `ready-for-agent`），无依赖链、无文件面冲突 → 1 worktree / 1 泳道 / 1 PR。
-- 文件面：`tests/test_tui.py`（主用例 + `test_esc_three_fast_primes_undo_survives_gate_release`）、`tests/test_goal_immediate.py`（`test_tui_goal_edit_mid_turn_kick_queued_once`）、可选共享等待 helper（tests/ 新模块）。**不触装配面/工具面** → 无需 `check_surface.py`；若开发中发现须触 `src/`（生产时序真实缺陷），按 AC⑤ 停止并升级人工确认。
+- **并行度**：批开时并行度 1（唯一开放 Issue #420，2027-01-02 triage：needs-triage → `bug` + `ready-for-agent`）→ 1 worktree / 1 泳道 / 1 PR；批中 #420 验证期间发现预存 #422，经用户决定追加泳道 B（泳道 A 交付后开工，非同时并行——本机 pytest 不并发纪律）→ 共 2 worktree 先后处理。#422 文件面（src/tui.py + tests/test_tui.py）与 #421 已合入内容零交叠（基于合并后 main `4defb1c` 建分支，无需 rebase）。
+- #420 文件面：`tests/test_tui.py`（主用例 + `test_esc_three_fast_primes_undo_survives_gate_release`）、`tests/test_goal_immediate.py`（`test_tui_goal_edit_mid_turn_kick_queued_once`）、共享等待 helper（tests/ 新模块，已交付 `tests/_tui_wait.py`）。**不触装配面/工具面** → 无需 `check_surface.py`；若开发中发现须触 `src/`（生产时序真实缺陷），按 AC⑤ 停止并升级人工确认。
 - **开源参考（AGENTS.md 强制要求 1，2027-01-02 完成）**：① Textualize/textual#1606 / #3484——上游确认 pilot pause 竞态族，有界等待为正解方向；② huggingface/tau#410——同型失败（单次 `pilot.pause()` 后断言 screen 状态、高负载间歇红），建议修复 = 有界 pause 循环至谓词成立；③ lilbee `tests/_async_wait.py`——共享 `wait_until(pilot, predicate, max_pauses/timeout)` helper 范式（对应 Issue 建议方向 3「共享等待 helper 收口一处」）；④ Textual PR #6142——禁任意 sleep、确定性等待。**强制要求 2（deepagents 语法经 docs-langchain 确认）N/A**：纯测试修复，不触 deepagents API 面。
 - 根因快照（规划方读码确认）：`_wait_modal_dismiss`（src/tui.py L3474）先 `push_screen` 后 `asyncio.wait_for(done.wait(), timeout=approval_timeout_seconds)`；测试注入 0.2s 超时，CI 高负载下单次 `pilot.pause()` 耗时可能超过 0.2s → 超时自动拒绝已 pop modal → `isinstance(app.screen, PermissionModal)` 断言见已弹屏幕栈 → 「审批弹窗未打开」。
 - 本机测试纪律（AGENTS.md）：pytest 不并发——单 worktree 串行天然满足；稳定性循环 = 主用例单进程串行重复；全量不本机跑（留 CI），本机只跑定向测试 + `check.py --fast`。
 - 已知预存失败族（不计入本批新增失败）：test_config×3、test_rag native 崩、GUI 退出期崩族（rc=139 容忍）。
 
-## 验收标准（AC 摘要，完整版以 Issue 正文为准——2027-01-02 已补 7 条，满足「无 AC 不开工」）
+## 验收标准（AC 摘要，完整版以 Issue 正文为准；两 Issue 均已补 AC，满足「无 AC 不开工」）
+
+### #420（已交付，AC 判定见交付记录）
 
 1. **竞态消除（主用例）**：不再依赖「0.2s 超时 vs 单次 pilot.pause() 断言」时序竞态（modal push 确定性捕获，或有界等待 + 足够容差并说明余量依据）；#378 AC3 语义保持（超时 → 自动拒绝 `{"decision": "reject"}` +「审批超时」通知），超时机制本身仍是将被对象。
 2. **稳定性证据**：主用例本机连续 ≥30 次全绿（附循环命令与摘要）+ `tests/test_tui.py` 整文件绿；最终裁决以 CI ubuntu 全量为准。
@@ -27,6 +30,17 @@
 6. **统一门禁**：`python scripts/check.py --fast --tests tests/test_tui.py tests/test_goal_immediate.py` 全绿；全量不新增失败（预存族除外）。
 7. **证据要求（PR 必附）**：修复前后差异说明、稳定性循环输出、check.py 输出、同族评估决定、遗留问题。
 
+### #422（泳道 B，2027-01-02 补 8 条）
+
+1. **复现证据先行（修复前）**：循环跑该用例 ≥20 次记录复现率与完整 traceback（traceback 精确指向未守卫行）；未复现如实报告调整策略，不得编造。
+2. **根因修复**：实证确认的根因路径补 NoMatches 守卫（tui-ux7 同款 `try/except NoMatches`；Textual 8.x 中 `NoMatches` 在 `textual.css.query` 非 `textual.errors`）；根因与假设不符时以实证为准。
+3. **同族排查**：全面排查 src/tui.py 后台/异步写路径未守卫 query 点一并修复；不修的点 PR 遗留段如实列出，不得静默。
+4. **修复后稳定性**：该用例 ≥30 次连续全绿 + `tests/test_tui.py` 整文件绿；CI ubuntu 最终裁决。
+5. **测试侧加固（可选）**：时序观察点用 `tests/_tui_wait.py::wait_until`（#420 引入）收口、禁盲 sleep；无需改则 PR 说明。
+6. **范围与纪律**：限 src/tui.py + tests/test_tui.py + 必要 helper；触装配面必跑 check_surface.py；不删测试/不弱化断言/不关 lint；禁 tmp_path；C901 ≤10 不加 noqa。
+7. **统一门禁**：`python scripts/check.py --fast --tests tests/test_tui.py` 全绿；全量不新增失败（预存族除外）。
+8. **证据要求（PR 必附）**：修复前后复现率对比、循环输出摘要、check.py 输出、同族排查清单（已修/遗留分列）、遗留问题、默认行为变化说明。
+
 ## 执行顺序与 PR 策略
 
 1. **开工**：`wt-420-flaky`（`fix/issue-420`，基于最新 main `bb69ef4`）。
@@ -34,6 +48,7 @@
 3. **合并**：**合并动作默认需人确认**（仓库约定，docs/agent-workflow.md §0/§5）；确认后 squash 合并 → 验证 main（check.py + 定向套件）→ 清理 worktree/分支 → 回填本表与交付报告。
 4. **FAIL 处理**：退回开发 Agent 修复后重验（代码变更旧结论作废）。
 5. **错误转化**：纠错记 `docs/agent-mistakes.md`；同类错误第二次出现须附自动检查并登记 `docs/RULES.md`。
+6. **泳道 B（#422，批中用户决定追加）**：泳道 A 交付后即开工——worktree `wt-422-esc-flaky`（`fix/issue-422`，基于合并后 main `4defb1c`）；文件面 src/tui.py + tests/test_tui.py 与 #421 已合入内容零交叠（基于合并后 main，无需 rebase）；交付链同泳道 A（dev → check → PR → 独立验证 → CI 三绿 → 人工确认合并）。
 
 ## 交付记录（合并后回填）
 
