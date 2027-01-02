@@ -1,4 +1,4 @@
-# Agent 队列状态表（第七批：#420/#422 测试 flaky 治理，2027-01-02 开工）
+# Agent 队列状态表（第七批：#420/#422/#424 测试 flaky 治理与守卫收口，2027-01-02 开工）
 
 > 状态：⬜ 未开工 / 🔵 进行中 / 🟡 待验证 / 🟢 已交付（PR 合并 + Issue 关闭）/ 🔴 阻塞
 
@@ -8,17 +8,18 @@
 |---|---|---|---|---|
 | `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | 🟢 **#420 已交付，泳道 A 收工**——[PR #421](https://github.com/newkicar/truly-jarvis/pull/421) squash 合并 **`5fa4697`**（2027-01-02T06:19Z，用户确认合并），Issue #420 经 Fixes 自动关闭（COMPLETED）；worktree/本地分支已清理、远端分支随合并自动删除；**main 复验全绿**（`5fa4697` 上 check.py --fast PASSED + 定向 85 passed，#422 flaky 未发作）；交付记录见下表 |
 | `wt-422-esc-flaky`（分支 `fix/issue-422`） | B：测试卫生/守卫收口 | #422 flaky：test_idle_double_esc_does_not_kill_active 本机间歇红（WorkerFailed: NoMatches #session_sidebar，undo worker 屏幕销毁后查询未守卫） | 无（#420 验证期间发现、基线对照证预存；基于 #421 合并后 main，与已合入内容零交叠） | 🟢 **#422 已交付，泳道 B 收工**——[PR #423](https://github.com/newkicar/truly-jarvis/pull/423) squash 合并 **`62b2726`**（2027-01-02T07:25Z，用户确认合并），Issue #422 经 Fixes 自动关闭（COMPLETED）；worktree/本地分支已清理、远端分支随合并自动删除；**main 复验全绿**（`62b2726` 上 check.py --fast PASSED + 定向 70 passed）；交付记录见下表 |
+| `wt-424-tuiturn-guard`（分支 `fix/issue-424`） | C：守卫收口（主动加固） | #424 tui_turn.py TurnPresenter 日志捕获 `call_from_thread(query_one("#messages"))` 无守卫（#422 同族遗留，拆屏窗口理论可达，**无实际发作记录**） | 无（#422 验证期间核实立项；基于 #423 合并后 main，与已合入内容零交叠） | 🔵 **dev 已派发**（2027-01-02，worktree 基于 `1f5421c`；AC 7 条见 Issue 正文；triage：needs-triage → bug + ready-for-agent）。**证据口径特殊**：主动加固项、无概率 flaky 可复现 → 主证据 = **确定性探针**（构造无 `#messages` 屏状态实证修复前抛/后不抛），不要求概率循环、不得编造复现率；dev 须先做**可达性确认**（读码判断拆屏窗口是否真实可达，不可达则如实报告重评 wontfix，不硬修）；核心风险 = `self.log` 下游 6+ 处使用，naive「except→None」会变 AttributeError，修复须端到端安全；NOTES-2（`action_copy_picker.after_close` 同形未守卫）建议一并修、决定须声明 |
 
 ## 并行度与冲突分析
 
-- **并行度**：批开时并行度 1（唯一开放 Issue #420，2027-01-02 triage：needs-triage → `bug` + `ready-for-agent`）→ 1 worktree / 1 泳道 / 1 PR；批中 #420 验证期间发现预存 #422，经用户决定追加泳道 B（泳道 A 交付后开工，非同时并行——本机 pytest 不并发纪律）→ 共 2 worktree 先后处理。#422 文件面（src/tui.py + tests/test_tui.py）与 #421 已合入内容零交叠（基于合并后 main `4defb1c` 建分支，无需 rebase）。
+- **并行度**：批开时并行度 1（唯一开放 Issue #420，2027-01-02 triage：needs-triage → `bug` + `ready-for-agent`）→ 1 worktree / 1 泳道 / 1 PR；批中 #420 验证期间发现预存 #422，经用户决定追加泳道 B（泳道 A 交付后开工）；#422 验证期间核实同族遗留 #424，经用户决定追加泳道 C（泳道 B 交付后开工）。三泳道**先后串行**（非同时并行——本机 pytest 不并发纪律），各基于前一泳道合并后 main 建分支、零交叠无需 rebase。
 - #420 文件面：`tests/test_tui.py`（主用例 + `test_esc_three_fast_primes_undo_survives_gate_release`）、`tests/test_goal_immediate.py`（`test_tui_goal_edit_mid_turn_kick_queued_once`）、共享等待 helper（tests/ 新模块，已交付 `tests/_tui_wait.py`）。**不触装配面/工具面** → 无需 `check_surface.py`；若开发中发现须触 `src/`（生产时序真实缺陷），按 AC⑤ 停止并升级人工确认。
 - **开源参考（AGENTS.md 强制要求 1，2027-01-02 完成）**：① Textualize/textual#1606 / #3484——上游确认 pilot pause 竞态族，有界等待为正解方向；② huggingface/tau#410——同型失败（单次 `pilot.pause()` 后断言 screen 状态、高负载间歇红），建议修复 = 有界 pause 循环至谓词成立；③ lilbee `tests/_async_wait.py`——共享 `wait_until(pilot, predicate, max_pauses/timeout)` helper 范式（对应 Issue 建议方向 3「共享等待 helper 收口一处」）；④ Textual PR #6142——禁任意 sleep、确定性等待。**强制要求 2（deepagents 语法经 docs-langchain 确认）N/A**：纯测试修复，不触 deepagents API 面。
 - 根因快照（规划方读码确认）：`_wait_modal_dismiss`（src/tui.py L3474）先 `push_screen` 后 `asyncio.wait_for(done.wait(), timeout=approval_timeout_seconds)`；测试注入 0.2s 超时，CI 高负载下单次 `pilot.pause()` 耗时可能超过 0.2s → 超时自动拒绝已 pop modal → `isinstance(app.screen, PermissionModal)` 断言见已弹屏幕栈 → 「审批弹窗未打开」。
 - 本机测试纪律（AGENTS.md）：pytest 不并发——单 worktree 串行天然满足；稳定性循环 = 主用例单进程串行重复；全量不本机跑（留 CI），本机只跑定向测试 + `check.py --fast`。
 - 已知预存失败族（不计入本批新增失败）：test_config×3、test_rag native 崩、GUI 退出期崩族（rc=139 容忍）。
 
-## 验收标准（AC 摘要，完整版以 Issue 正文为准；两 Issue 均已补 AC，满足「无 AC 不开工」）
+## 验收标准（AC 摘要，完整版以 Issue 正文为准；三 Issue 均已补 AC，满足「无 AC 不开工」）
 
 ### #420（已交付，AC 判定见交付记录）
 
@@ -41,6 +42,18 @@
 7. **统一门禁**：`python scripts/check.py --fast --tests tests/test_tui.py` 全绿；全量不新增失败（预存族除外）。
 8. **证据要求（PR 必附）**：修复前后复现率对比、循环输出摘要、check.py 输出、同族排查清单（已修/遗留分列）、遗留问题、默认行为变化说明。
 
+### #424（泳道 C，2027-01-02 补 7 条；主动加固项，证据口径特殊）
+
+> 性质：**主动加固、非灭火**——无该路径实际 flaky 发作记录，主证据 = 确定性探针，不要求概率循环、不得编造复现率。
+
+1. **可达性确认（读码先行）**：确认 `tui_turn.py` `TurnPresenter.__init__` 的 `call_from_thread(query_one("#messages"))` 无守卫 + `_stream_agent` 在 worker 线程内（拆屏窗口可达）；**不可达则如实报告重评 wontfix，不硬修**。
+2. **修复安全（防 None 传播）**：日志捕获补守卫；`self.log` 下游 6+ 处使用（L73/L136/L173/L241/L290），naive「except→None」会变 AttributeError——须端到端安全（使用点 None 守卫/no-op 兜底/提前返回）；只吞 NoMatches、余异常照抛；正常路径零行为变化（参照 #423 五处守卫范式，导入源 `textual.css.query`）。
+3. **确定性探针（主证据）**：构造无 `#messages` 屏状态，实证修复前抛/修复后不抛 + 下游不 AttributeError；落 `.scratch/` 或固化为 `tests/test_tui_turn.py` 确定性用例（不用 tmp_path、不 flaky）。
+4. **NOTES-2 决定须声明**：`action_copy_picker.after_close`（约 L3661-3662）同形未守卫（UI 线程推屏、预存理论窗口）——建议一并修（同款 3 行守卫）；不修则写理由，不静默。
+5. **回归与门禁**：`tests/test_tui_turn.py` + `tests/test_tui.py` 整文件绿；`check.py --fast --tests tests/test_tui_turn.py tests/test_tui.py` 全绿；全量不新增失败（预存族除外）。
+6. **范围与纪律**：限 `src/tui_turn.py`（+ `src/tui.py` 若修 NOTES-2）+ `tests/`；触装配面必跑 check_surface.py；不删测试/不弱化断言/不关 lint；禁 tmp_path；C901 ≤10 不加 noqa。
+7. **证据要求（PR 必附）**：可达性分析、确定性探针输出（前抛/后不抛）、NOTES-2 决定、check.py 输出、回归结果、默认行为变化说明。
+
 ## 执行顺序与 PR 策略
 
 1. **开工**：`wt-420-flaky`（`fix/issue-420`，基于最新 main `bb69ef4`）。
@@ -49,6 +62,7 @@
 4. **FAIL 处理**：退回开发 Agent 修复后重验（代码变更旧结论作废）。
 5. **错误转化**：纠错记 `docs/agent-mistakes.md`；同类错误第二次出现须附自动检查并登记 `docs/RULES.md`。
 6. **泳道 B（#422，批中用户决定追加）**：泳道 A 交付后即开工——worktree `wt-422-esc-flaky`（`fix/issue-422`，基于合并后 main `4defb1c`）；文件面 src/tui.py + tests/test_tui.py 与 #421 已合入内容零交叠（基于合并后 main，无需 rebase）；交付链同泳道 A（dev → check → PR → 独立验证 → CI 三绿 → 人工确认合并）。
+7. **泳道 C（#424，批中用户决定追加）**：泳道 B 交付后即开工——worktree `wt-424-tuiturn-guard`（`fix/issue-424`，基于合并后 main `1f5421c`）；文件面 src/tui_turn.py（+ src/tui.py 若修 NOTES-2）+ tests/ 与已合入内容零交叠（基于合并后 main，无需 rebase）；**证据口径特殊**（主动加固、无概率 flaky → 确定性探针为主证据，dev 先做可达性确认，不可达则重评 wontfix）；交付链同泳道 A/B（dev → check → PR → 独立验证 → CI 三绿 → 人工确认合并）。
 
 ## 交付记录（合并后回填）
 
