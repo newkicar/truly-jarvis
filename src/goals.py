@@ -20,8 +20,12 @@
 - 纪律（双 prompt）：微调参数≠换方案；harness 拦截只拦本次、参数实质变化即自动恢复；complete
   必须附审计证据；预算耗尽轮 = 收尾交接轮（禁开新工作）。
 - 进度汇报（#404）：report_progress 工具写 goal 记录 progress 字段（format_progress_report
-  稳定单行格式带时间戳；只留最新 + 上一份，历史归 #407）；连续 N 轮无汇报
+  稳定单行格式带时间戳；只留最新 + 上一份）；连续 N 轮无汇报
   （goals.progress_every_turns，缺省 10）续跑输入附「先汇报再继续」索取——只提醒不门禁。
+- 目标历史（#407）：goals.json 顶层 sibling 键 "history:<thread_id>" 存该会话目标历史
+  （列表，旧→新，最多 HISTORY_MAX_ENTRIES=20 条）；记录时机 = 终态迁移（complete /
+  budget_limited）与清除（clear，goal_id 去重防双记）。历史只读（不注入模型上下文/续跑
+  prompt、不可复活——复活仅当前目标经预算调整路径）；旧 goals.json 无该键 = 空历史。
 """
 from __future__ import annotations
 
@@ -63,6 +67,13 @@ DEFAULT_GOAL_MAX_TURNS = 200
 # #404: 「连续无进度汇报」索取阈值默认（jarvis.json goals.progress_every_turns 可改；
 # 0 = 从不索取）。与 Config.goals_progress_every_turns 缺省同源（test_goals 漂移守卫钉测）。
 PROGRESS_EVERY_TURNS_DEFAULT = 10
+
+# #407: 目标历史——goals.json 顶层 sibling 键前缀（"history:<thread_id>" → 条目列表，
+# 旧→新）。sibling 键设计：goal_clear 的 int 墓碑只影响 goals[thread_id] 本键，历史在
+# 清除后存活（AC①「完成清除后历史可查」）；_guarded_mutate 冲突检查只比对 thread_id
+# 本键条目，sibling 写入不参与竞态判定。load_goals 只收 dict 值 → 历史列表对其透明。
+HISTORY_KEY_PREFIX = "history:"
+HISTORY_MAX_ENTRIES = 20
 
 # #401: 预算解析（命令面 /goal --budget|budget|timeout 共用；纯 stdlib regex，无新解析依赖）。
 # 记法：纯数字 / k（千）/ m（百万），如 500k、1.5m、500000；时长 m/h/d（裸数字=分钟），如 30m、2h、1d；
@@ -513,6 +524,9 @@ class Goal:
     # 构成行展示真实消耗）。仅在 >0 时写键（旧记录/默认 goal 序列化零漂移）。
     main_tokens: int = 0
     sub_tokens: int = 0
+    # #407: 目标创建时间（UTC ISO；goal_set 写入，edit/resume 保留）——历史条目
+    # 「起始时间」来源；旧记录无键 → None（历史 started_at 显示「未知」）
+    created_at: str | None = None
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -566,6 +580,8 @@ class Goal:
             d["progress"] = self.progress
         if self.progress_prev is not None:
             d["progress_prev"] = self.progress_prev
+        if self.created_at is not None:
+            d["created_at"] = self.created_at
         return d
 
     @classmethod
@@ -601,12 +617,74 @@ class Goal:
             audit_checked_at=d.get("audit_checked_at"),
             progress=d.get("progress"),
             progress_prev=d.get("progress_prev"),
+            created_at=d.get("created_at") if isinstance(d.get("created_at"), str) else None,
         )
 
 
 def goals_path() -> Path:
     """全局 goal 存储路径（~/.jarvis/goals.json，JARVIS_HOME 可覆盖）。"""
     return user_home() / GOALS_FILENAME
+
+
+# ---------------------------------------------------------------- #407 目标历史
+
+
+def _history_entry(rec: dict, ended_by: str, now: datetime) -> dict:
+    """从 goal 记录快照构造历史条目（字段集 = #407 契约：objective/终态/turns/tokens/
+    耗时/审计证据与结论/起止时间）。rec 须已结算 active 段（耗时取结算后值）。"""
+    return {
+        "goal_id": _as_int(rec.get("goal_id", 0), 0),
+        "objective": str(rec.get("objective", "")),
+        "status": str(rec.get("status", GOAL_ACTIVE)),
+        "ended_by": ended_by,
+        "turns_used": _as_int(rec.get("turns_used", 0), 0),
+        "max_turns": _as_int(rec.get("max_turns", DEFAULT_GOAL_MAX_TURNS), DEFAULT_GOAL_MAX_TURNS),
+        "tokens_used": _as_int(rec.get("tokens_used", 0), 0),
+        "active_seconds": _as_int(rec.get("active_seconds", 0), 0),
+        "audit_evidence": rec.get("audit_evidence"),
+        "audit_conclusion": rec.get("audit_conclusion"),
+        "started_at": rec.get("created_at") if isinstance(rec.get("created_at"), str) else None,
+        "ended_at": now.isoformat(),
+    }
+
+
+def _append_history(
+    goals: dict,
+    thread_id: str,
+    rec: dict,
+    ended_by: str,
+    *,
+    dedupe_goal_id: bool = True,
+    now: datetime | None = None,
+) -> None:
+    """把 rec 追加进 goals["history:<thread_id>"]（旧→新，截尾留最近 HISTORY_MAX_ENTRIES 条）。
+
+    只在 _guarded_mutate 的 mutate 回调内调用（sibling 键随同一次原子写落盘，
+    冲突检查只比对 thread_id 本键、不受影响——唯一写入口不变量保持）。
+    dedupe_goal_id=True：同 goal_id 已有条目 → 跳过（终态迁移已记录过，clear 不双记；
+    复活后 goal_id+1 再迁移 = 新条目，不复用旧 goal_id）。损坏列表元素（非 dict）容错丢弃。
+    """
+    key = HISTORY_KEY_PREFIX + str(thread_id)
+    raw_hist = goals.get(key)
+    hist = [h for h in raw_hist if isinstance(h, dict)] if isinstance(raw_hist, list) else []
+    if dedupe_goal_id:
+        gid = _as_int(rec.get("goal_id", 0), 0)
+        if any(_as_int(h.get("goal_id"), -1) == gid for h in hist):
+            return
+    hist.append(_history_entry(rec, ended_by, now or _utcnow()))
+    goals[key] = hist[-HISTORY_MAX_ENTRIES:]
+
+
+def goal_history(path: Path | None = None, thread_id: str = "") -> list[dict]:
+    """#407: 读该线程目标历史（旧→新，至多 HISTORY_MAX_ENTRIES 条；无历史/旧格式/损坏 → []）。
+
+    只读 API——历史不经 load_goals（列表值被其过滤）、不进模型上下文、不可复活。
+    """
+    raw = _load_raw_goals(_resolve_path(path))
+    hist = raw.get(HISTORY_KEY_PREFIX + str(thread_id))
+    if not isinstance(hist, list):
+        return []
+    return [h for h in hist if isinstance(h, dict)]
 
 
 def load_goals(path: Path | None = None) -> dict[str, dict]:
@@ -742,10 +820,12 @@ def goal_set(
 
     def _mutate(goals: dict, rec: dict) -> bool:
         goal_id = _goal_set_goal_id(goals, thread_id, expected_goal_id)
+        now_iso = _utcnow().isoformat()
         goal = Goal(
             thread_id, goal_id, obj, GOAL_ACTIVE, 0, n,
             token_budget=tb, tokens_used=0,
-            time_budget=db, active_since=_utcnow().isoformat(),
+            time_budget=db, active_since=now_iso,
+            created_at=now_iso,  # #407: 历史「起始时间」来源
         )
         goals[thread_id] = goal.to_dict()
         out.append(goal)
@@ -935,12 +1015,20 @@ def goal_update(
 
 
 def goal_clear(path: Path | None = None, thread_id: str = "", expected_goal_id: int | None = None) -> Goal:
-    """任意状态删除该线程 goal 记录（留 int 墓碑保持 goal_id +1 序列），返回被删 Goal；无记录 → NoGoalError。"""
+    """任意状态删除该线程 goal 记录（留 int 墓碑保持 goal_id +1 序列），返回被删 Goal；无记录 → NoGoalError。
+
+    #407: 清除时记历史（ended_by="clear"，goal_id 去重——终态迁移已记录过不双记；
+    历史存 sibling 键，墓碑清除后存活）。耗时口径 = 结算打开中 active 段后的快照
+    （副本结算，rec 本体不动——返回 Goal 形状零变化）。
+    """
     out: list[Goal] = []
 
     def _mutate(goals: dict, rec: dict) -> bool:
         _check_version(rec, expected_goal_id)
         out.append(Goal.from_dict(rec, thread_id))
+        snap = dict(rec)
+        _close_active_segment(snap)
+        _append_history(goals, thread_id, snap, "clear")
         goals[thread_id] = _as_int(rec.get("goal_id", 0), 0)
         return True
 
@@ -990,6 +1078,7 @@ def goal_complete(
         if audit_details and str(audit_details).strip():
             rec["audit_details"] = str(audit_details).strip()
         _close_active_segment(rec)  # #401: 终态结算当前 active 段
+        _append_history(goals, thread_id, rec, "complete")  # #407: 终态迁移记历史（goal_id 去重）
         goals[thread_id] = rec
         out.append(rec)
         return True
@@ -1119,6 +1208,7 @@ def goal_mark_budget_exhausted(
         if exhausted_kind in ("tokens", "time"):
             rec["budget_exhausted_kind"] = exhausted_kind
         rec["status"] = GOAL_BUDGET_LIMITED
+        _append_history(goals, thread_id, rec, "budget_limited")  # #407: 终态迁移记历史（复活后 goal_id+1 再迁移 = 新条目）
         goals[thread_id] = rec
         out.append(rec)
         return True

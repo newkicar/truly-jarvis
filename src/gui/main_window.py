@@ -198,6 +198,10 @@ class MainWindow(QMainWindow):
         doctor_action = cmd.addAction("自检（Doctor）…")
         doctor_action.triggered.connect(self._on_doctor)
         cmd.addSeparator()
+        # #407: 目标编辑对话框（多行编辑框预填当前 objective；保存 = /goal edit 同层 + 目标变更注入）
+        goal_edit_action = cmd.addAction("编辑目标…")
+        goal_edit_action.triggered.connect(self._on_goal_edit)
+        cmd.addSeparator()
         self._show_archived = False
         self._archived_action = cmd.addAction("显示已归档会话")
         self._archived_action.setCheckable(True)
@@ -833,6 +837,29 @@ class MainWindow(QMainWindow):
             self._queued_slash_cmds.setdefault(tid, []).append(raw)
             self._refresh_queue_hint()
         self.presenter.run_command(_run, tid)
+
+    def _on_goal_edit(self) -> None:
+        """#407: 目标编辑对话框——多行编辑框预填当前 objective；保存走
+        _execute_slash("/goal edit …") 同链（goal_edit 同层变更 + 目标变更注入
+        kick + 状态行/徽标刷新，与 CLI/TUI 同构）。无项目/无会话/无目标 → 状态行指路。"""
+        if self.presenter is None:
+            self._slot_set_persistent("main", "还没有关联项目，请先「打开项目 / 新建项目」")
+            return
+        tid = self.active_tid
+        if not tid:
+            self._slot_set_persistent("main", "没有活动会话，请先在侧栏选择会话")
+            return
+        from src import goals as g
+        from src.gui.goal_dialog import GoalEditDialog
+
+        goal = g.goal_status(thread_id=tid)
+        if goal is None:
+            self._slot_set_persistent("main", "本会话无目标；新建 /goal <objective>")
+            return
+        dlg = GoalEditDialog(goal.objective, self)
+        if dlg.exec() != GoalEditDialog.Accepted:
+            return
+        self._execute_slash(f"/goal edit {dlg.objective()}", tid)
 
     def _on_scheduler_panel(self) -> None:
         if self.presenter is None:
