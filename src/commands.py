@@ -10,6 +10,7 @@ import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from src import time_travel
@@ -102,7 +103,7 @@ _HELP_COMMANDS = """\
   /mode [assistant|coding]  运行中切模式（无参显示当前；编码模式=短提示词+工具裁剪+explore/general 子代理；重建生效、重启回配置）
   /proxy on | off  替我审批开关：只读/安全命令 ⚡ 静默放行、危险命令 ⛔ 自动拦截、中性命令 [代批] 弹窗审批；文件工具受信区写/改/删随 /proxy 交 AI 判定（区外/递归删除/超大内容地板回落审批）（仅当前会话、重启即关）
   /proxy-log [n]  代批查账：最近 n 条 S/D/N 代批决策（线程隔离、不进模型上下文；默认 20，上限 200）
-  /goal <objective>|status|pause|resume|clear|edit|budget <额度|off>|timeout <时长|off>|confirm  持久目标：创建（可带 --budget/--timeout flag）/查询/暂停/恢复/清除/变更/预算调整/人工确认完成（预算内自动续跑、跨重启持久、终态自动关旧建新）
+  /goal <objective>|status|pause|resume|clear|edit|budget <额度|off>|timeout <时长|off>|confirm|history [序号]  持久目标：创建（可带 --budget/--timeout flag；objective 或 @文件 读入）/查询/暂停/恢复/清除/变更/预算调整/人工确认完成/历史查询（预算内自动续跑、跨重启持久、终态自动关旧建新；@文件 = UTF-8 文本 ≤4000 字符）
   /worktree [list]｜/worktree create <issue#> [fix|feature] [基线分支]｜/worktree remove <issue#> [--force]  worktree 隔离层（issue 级隔离工作区；--force = 确认丢弃未提交变更）
   /side | /side close  开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）
   /compact [提示]  压缩当前会话历史为一条延续性摘要写回（可选文字提示压缩倾向）
@@ -2878,9 +2879,10 @@ def proxy_log_text(
 
 
 _GOAL_USAGE = (
-    "用法: /goal [--budget <额度|off>] [--timeout <时长|off>] <objective>"
-    " | status | pause | resume | clear | edit <objective>"
-    " | budget <500k|off> | timeout <2h|off> | confirm"
+    "用法: /goal [--budget <额度|off>] [--timeout <时长|off>] <objective|@文件>"
+    " | status | pause | resume | clear | edit <objective|@文件>"
+    " | budget <500k|off> | timeout <2h|off> | confirm | history [序号]"
+    "（@文件 = 从 UTF-8 文本文件读 objective，≤4000 字符；history = 目标历史查询）"
 )
 # #401: 创建路径前导 flag 解析（--budget/--timeout 必须带值；值非法 → invalid）
 _GOAL_FLAG_RE = re.compile(r"\s*(--budget|--timeout)\s+(\S+)\s*")
@@ -3041,6 +3043,108 @@ def goal_text(thread_id: str, goals_path: Path | None = None) -> str:
     return line
 
 
+# ---------------------------------------------------------------- #407 目标历史查询展示
+_GOAL_HISTORY_SUMMARY_CHARS = 60
+_GOAL_ENDED_CN = {"complete": "已完成", "budget_limited": "预算耗尽", "clear": "手动清除"}
+
+
+def _goal_hist_int(entry: dict, key: str) -> int:
+    """历史条目容错 int 读取（损坏/缺失 → 0）。"""
+    try:
+        return int(entry.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _goal_history_time(value) -> str:
+    """ISO 时间戳 → 紧凑展示（MM-DD HH:MM，存储为 UTC）；缺失/损坏 → '未知'/原样。"""
+    if not isinstance(value, str) or not value:
+        return "未知"
+    try:
+        return datetime.fromisoformat(value).strftime("%m-%d %H:%M")
+    except ValueError:
+        return value
+
+
+def _goal_history_label(entry: dict) -> str:
+    """条目终止标签：ended_by 中文 + clear 非终态附原状态（如「手动清除（原进行中）」）。"""
+    from src import goals as g
+
+    ended_by = str(entry.get("ended_by", ""))
+    status = str(entry.get("status", ""))
+    label = _GOAL_ENDED_CN.get(ended_by, ended_by or status or "未知")
+    if ended_by == "clear" and status not in g.TERMINAL_STATUSES:
+        label += "（原" + g.GOAL_STATUS_CN.get(status, status) + "）"
+    return label
+
+
+def _goal_history_summary_line(index: int, entry: dict) -> str:
+    """历史摘要行（/goal history 列表）：#序号 [终止标签] objective 截断（用量 + 结束时间）。"""
+    from src import goals as g
+
+    obj = " ".join(str(entry.get("objective", "")).split())
+    if len(obj) > _GOAL_HISTORY_SUMMARY_CHARS:
+        obj = obj[:_GOAL_HISTORY_SUMMARY_CHARS] + "…"
+    turns = f"{_goal_hist_int(entry, 'turns_used')}/{g.goal_max_turns_label(_goal_hist_int(entry, 'max_turns'))}"
+    return (
+        f"#{index} [{_goal_history_label(entry)}] {obj}"
+        f"（回合 {turns} · tokens {_goal_hist_int(entry, 'tokens_used')}"
+        f" · 耗时 {g.format_duration(_goal_hist_int(entry, 'active_seconds'))}"
+        f" · 结束 {_goal_history_time(entry.get('ended_at'))}）"
+    )
+
+
+def _goal_history_detail(index: int, total: int, entry: dict) -> str:
+    """历史详情块（/goal history <n>）：objective 全文 + 用量 + 起止时间 + 审计（有则显示）。"""
+    from src import goals as g
+
+    lines = [
+        f"目标历史 #{index}/{total} [{_goal_history_label(entry)}]（goal_id {_goal_hist_int(entry, 'goal_id')}）",
+        "objective：",
+        str(entry.get("objective", "")) or "（空）",
+        "回合 {0}/{1} | tokens {2} | 活动耗时 {3}".format(
+            _goal_hist_int(entry, "turns_used"),
+            g.goal_max_turns_label(_goal_hist_int(entry, "max_turns")),
+            _goal_hist_int(entry, "tokens_used"),
+            g.format_duration(_goal_hist_int(entry, "active_seconds")),
+        ),
+        "开始 {0} | 结束 {1}".format(
+            _goal_history_time(entry.get("started_at")), _goal_history_time(entry.get("ended_at"))
+        ),
+    ]
+    evidence = entry.get("audit_evidence")
+    if isinstance(evidence, str) and evidence.strip():
+        lines.append("审计证据：" + evidence.strip())
+    conclusion = entry.get("audit_conclusion")
+    if isinstance(conclusion, str) and conclusion.strip():
+        lines.append("审计结论：" + conclusion.strip())
+    return "\n".join(lines)
+
+
+def goal_history_text(thread_id: str, goals_path: Path | None = None, arg: str = "") -> str:
+    """#407: /goal history [序号]——目标历史查询（只读；序号 1 起、旧→新）。
+
+    无参 = 摘要列表（每条一行）；序号 = 详情块；非法序号/越界 → 指路文案。
+    历史为空（含旧 goals.json 无历史键）→ 引导文案。
+    """
+    from src import goals as g
+
+    entries = g.goal_history(path=goals_path, thread_id=thread_id)
+    if not entries:
+        return "本会话暂无目标历史（目标 完成/预算耗尽/清除 时自动记录，最多保留最近 20 条；/goal history）"
+    if not arg:
+        lines = [f"目标历史（{len(entries)} 条，旧→新；/goal history <序号> 查看详情）："]
+        lines.extend(_goal_history_summary_line(i, e) for i, e in enumerate(entries, 1))
+        return "\n".join(lines)
+    try:
+        n = int(arg)
+    except ValueError:
+        return f"非法序号 '{arg}'；/goal history 看列表，/goal history <序号> 看详情（1–{len(entries)}）"
+    if n < 1 or n > len(entries):
+        return f"序号越界（1–{len(entries)}）；/goal history 看列表"
+    return _goal_history_detail(n, len(entries), entries[n - 1])
+
+
 def _goal_terminal_hint(thread_id: str, goals_path: Path | None = None, action: str = "") -> str:
     """#33 起 pause/resume/edit 被拒的统一文案：指路 clear 重建（create 终态已自动关旧建新，不走此处）。"""
     from src import goals as g
@@ -3049,6 +3153,59 @@ def _goal_terminal_hint(thread_id: str, goals_path: Path | None = None, action: 
     label = g.GOAL_STATUS_CN.get(goal.status, goal.status) if goal else "终态"
     verb = {"pause": "暂停", "resume": "恢复", "edit": "变更"}.get(action, "操作")
     return f"目标已终态（{label}），不可{verb}；/goal clear 清除后可新建"
+
+
+# #407: @文件 objective 读入（/goal @文件 与 /goal edit @文件 共用）
+_GOAL_FILE_MAX_CHARS = 4000
+_DRIVE_PATH_RE = re.compile(r"^[a-zA-Z]:")
+
+
+def _goal_read_file_text(candidate: Path) -> tuple[str, str | None]:
+    """UTF-8 读文本文件；缺失/目录/非 UTF-8/读失败 → ("", 提示文案)（调用方保证目标未变更）。"""
+    try:
+        return candidate.read_text(encoding="utf-8"), None
+    except FileNotFoundError:
+        return "", f"文件不存在：{candidate}；目标未变更"
+    except IsADirectoryError:
+        return "", f"{candidate} 是目录不是文件；目标未变更"
+    except UnicodeDecodeError:
+        return "", f"文件不是 UTF-8 编码：{candidate}；目标未变更"
+    except OSError as exc:
+        return "", f"读取文件失败（{exc}）：{candidate}；目标未变更"
+
+
+def _goal_objective_from_file(text: str) -> tuple[str, str | None]:
+    """#407: "@<路径>" → (文件内容 strip 后, None)；失败 → ("", 提示文案)（目标保持不变）。
+
+    - 路径门 = path_policy.validate_path（拒绝 .. 与 ~；Windows 盘符路径原样放行，
+      #10 trusted-local 同款语义）；非盘符路径相对项目根解析（/dir/file 约定同源）。
+    - 内容 UTF-8 读取；strip 后为空 / 超 _GOAL_FILE_MAX_CHARS → 提示（不静默截断）。
+    """
+    from src import path_policy
+
+    path_text = text[1:].strip()
+    if not path_text:
+        return "", "请在 @ 后给出文件路径（例：/goal @notes/goal.txt）"
+    try:
+        validated = path_policy.validate_path(path_text)
+    except ValueError:
+        return "", f"路径 '{path_text}' 不合法（不允许 .. 与 ~）；目标未变更"
+    if _DRIVE_PATH_RE.match(path_text):
+        candidate = Path(path_text)
+    else:
+        candidate = project_root() / validated.lstrip("/")
+    content, err = _goal_read_file_text(candidate)
+    if err:
+        return "", err
+    obj = content.strip()
+    if not obj:
+        return "", f"文件内容为空：{candidate}；目标未变更"
+    if len(obj) > _GOAL_FILE_MAX_CHARS:
+        return "", (
+            f"objective {len(obj)} 字符，超过 {_GOAL_FILE_MAX_CHARS} 字符上限；"
+            f"请删减 {candidate} 内容后重试（不静默截断）；目标未变更"
+        )
+    return obj, None
 
 
 def _goal_edit_objective(raw_command: str) -> str:
@@ -3178,12 +3335,22 @@ def goal_command_text(  # noqa: C901
     if sub == "status" or len(parts) < 2:
         return goal_text(thread_id, goals_path)
     second = parts[1].lower() if len(parts) >= 2 else ""
+    if second == "history":
+        # #407: /goal history [序号]——只读历史查询（序号 1 起、旧→新）；>3 段 → 用法提示
+        if len(parts) > 3:
+            return _GOAL_USAGE
+        return goal_history_text(thread_id, goals_path, parts[2] if len(parts) == 3 else "")
     if second == "edit":
         # #29: /goal edit <新 objective>——在途目标原地变更。second = 裸第二 token
         # （区别于 sub：sub 限 len==2 且命中子命令表，edit 不在其中故须裸取第二 token）。
+        # #407: objective 以 @ 开头 → 从 UTF-8 文件读入（≤4000 字符；失败提示、目标不变）。
         new_objective = _goal_edit_objective(raw_command)
         if not new_objective:
             return _GOAL_USAGE
+        if new_objective.startswith("@"):
+            new_objective, file_err = _goal_objective_from_file(new_objective)
+            if file_err:
+                return file_err
         return _goal_edit_run(goals_path, thread_id, new_objective)
     if second in ("budget", "timeout"):
         # #401: /goal budget|timeout <值|off>——非恰 3 段（裸缺值/多参歧义）一律用法提示不写盘
@@ -3241,6 +3408,11 @@ def goal_command_text(  # noqa: C901
     if flag_invalid:
         return _GOAL_USAGE
     objective = rest.strip()
+    # #407: objective 以 @ 开头 → 从 UTF-8 文件读入（≤4000 字符；失败提示、不写盘）
+    if objective.startswith("@"):
+        objective, file_err = _goal_objective_from_file(objective)
+        if file_err:
+            return file_err
     if not objective:
         return _GOAL_USAGE
     from src.config import load_config
@@ -3352,10 +3524,17 @@ def goal_kick_prompt(  # noqa: C901
     if sub in ("status", "pause", "clear") or len(parts) < 2:
         return None
     second = parts[1].lower() if len(parts) >= 2 else ""
+    if second == "history":
+        return None  # #407: 历史查询只读，永不 kick（含 objective 恰为 "history" 的误判面）
     if second == "edit":
         new_objective = _goal_edit_objective(raw_command)
         if not new_objective:
             return None
+        if new_objective.startswith("@"):
+            # #407: 文件读入失败 → dispatch 已给提示、目标未变更，不注入变更轮
+            new_objective, file_err = _goal_objective_from_file(new_objective)
+            if file_err:
+                return None
         goal = g.goal_status(path=goals_path, thread_id=thread_id)
         # #29 语义（test_goal_kick_prompt_edit_paused 定案）：变更即续跑，门槛 = 非终态
         # （goal.status in TERMINAL_STATUSES）——active/paused 均放行；状态本身不动
@@ -3373,6 +3552,11 @@ def goal_kick_prompt(  # noqa: C901
     if goal is None:
         return None
     new_objective = raw_command[len("/goal"):].strip()
+    if new_objective.startswith("@"):
+        # #407: create 面 @文件 → 与 dispatch 同法读入后再比对（读失败 → fail-closed 不 kick）
+        new_objective, _file_err = _goal_objective_from_file(new_objective)
+        if _file_err:
+            return None
     is_resume = len(parts) == 2 and parts[1].lower() == "resume"
     if goal_confirm is not None:
         # 有确认面：门槛 = 非终态（动态 TERMINAL_STATUSES，#27 blocked 零返工）+ 预算未耗尽

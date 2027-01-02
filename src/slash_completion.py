@@ -45,7 +45,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/mode", "/mode [assistant|coding]", "运行中切模式：无参显示当前；coding=编码模式（短提示词+工具裁剪+explore/general 子代理），重启回配置"),
     SlashCommand("/proxy", "/proxy on | off", "替我审批开关（只读/安全 ⚡ 静默放行、危险 ⛔ 自动拦截、中性 [代批] 审批；仅当前会话）"),
     SlashCommand("/proxy-log", "/proxy-log [n]", "代批查账（最近 n 条 S/D/N 代批决策；线程隔离、默认 20 上限 200）"),
-    SlashCommand("/goal", "/goal <objective> | status | pause | resume | clear | edit | budget <额度|off> | timeout <时长|off> | confirm", "持久目标：创建/查询/暂停/恢复/清除/变更/预算调整/人工确认完成（预算内自动续跑、跨重启持久；预算 0=不限）"),
+    SlashCommand("/goal", "/goal <objective>|@文件 | status | pause | resume | clear | edit <objective>|@文件 | budget <额度|off> | timeout <时长|off> | confirm | history [序号]", "持久目标：创建/查询/暂停/恢复/清除/变更/预算调整/人工确认完成/历史查询（预算内自动续跑、跨重启持久；预算 0=不限；@文件 = UTF-8 文本 ≤4000 字符）"),
     SlashCommand("/worktree", "/worktree [list] | create <issue#> [fix|feature] [基线] | remove <issue#> [--force]", "worktree 隔离层（issue 级隔离工作区：创建/列表/移除；--force 确认丢弃未提交变更）"),
     SlashCommand("/side", "/side | /side close", "开/关侧边会话（继承历史，只读，禁 sub-agents 与 execute；关=删除会话）"),
     SlashCommand("/compact", "/compact [提示]", "压缩当前会话上下文为延续性摘要（可选文字提示引导方向）"),
