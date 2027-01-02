@@ -6,7 +6,7 @@
 
 | Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
 |---|---|---|---|---|
-| `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | 🟡 **待合并（人工确认卡点）**——dev 交付 [PR #421](https://github.com/newkicar/truly-jarvis/pull/421)（head `01db06f`，3 文件全 tests/ +94/−25，src/ 零改动）：根因实证 = Textual 8.2.8 `wait_for_idle` 墙钟预算 1s > 注入 0.2s 审批超时 → 超时自动拒绝先 pop modal → 瞬时 screen 断言竞态；修复 = push 事件同步记录（早于超时计时启动，负载免疫）+ 有界等待 + `screen_diag` 诊断；共享 helper `tests/_tui_wait.py` 收口同族 2 用例。**独立验证 PASS+NOTES @ `01db06f`**（报告 issuecomment-8299460119：AC 7 条全过 + 竞态探针实证旧红新绿 + 30/30 独立循环 + 同族 10/10×2 + 免疫性质复核无可翻转窗口；NOTES：本机预存 flaky `test_idle_double_esc_does_not_kill_active` 污染定向 check → 已立项 [#422](https://github.com/newkicar/truly-jarvis/issues/422)，基线 a5a1e53 同发作证预存范围外）。CI 三绿（run 53246465100：test 3.12 / lint / test-windows 全 success @ head）。main 已前进至队列台账 docs-only 提交，PR 零文件交叠仍 MERGEABLE（沿第六批先例无需 rebase）。**合并待用户确认** |
+| `wt-420-flaky`（分支 `fix/issue-420`） | A：测试卫生 | #420 flaky：test_wait_modal_dismiss_timeout_auto_rejects CI 间歇红 | 无（唯一开放 Issue；#399 已关闭，无依赖链） | 🟢 **#420 已交付，泳道 A 收工**——[PR #421](https://github.com/newkicar/truly-jarvis/pull/421) squash 合并 **`5fa4697`**（2027-01-02T06:19Z，用户确认合并），Issue #420 经 Fixes 自动关闭（COMPLETED）；worktree/本地分支已清理、远端分支随合并自动删除；**main 复验全绿**（`5fa4697` 上 check.py --fast PASSED + 定向 85 passed，#422 flaky 未发作）；交付记录见下表 |
 
 ## 并行度与冲突分析
 
@@ -39,7 +39,7 @@
 
 | Issue | PR | 合并 SHA | 验证结论 | 测试结果 | 遗留 |
 |---|---|---|---|---|---|
-| — | — | — | — | — | — |
+| #420 | [#421](https://github.com/newkicar/truly-jarvis/pull/421)（head `01db06f`） | **`5fa4697`**（squash，2027-01-02T06:19:15Z，用户确认） | **PASS+NOTES @ `01db06f`**（独立验证 Agent  detached worktree 全亲自实跑：AC 7 条全过 + **竞态探针实证旧红新绿**（注入 0.5s 延迟 > 0.2s 超时场景）+ 独立 30/30 循环 + 同族 10/10×2 + 免疫性质复核「无可被负载翻转的窗口」；报告 issuecomment-8299460119） | 稳定性 30/30；定向 85 passed；check.py PASSED；CI 三绿（run 53246465100 @ head）；**合并后 main 复验全绿**（`5fa4697` check PASSED + 85 passed） | 预存 flaky `test_idle_double_esc_does_not_kill_active`（基线同发作证范围外）立项 **#422** 已派泳道 B；`wait_until` 不吞谓词异常（观察项，标准行为无风险）；同文件其余 pilot 时序用例无此竞态形态（600s 缺省超时）未动，后续发作可复用 `tests/_tui_wait.py` helper |
 
 ---
 
