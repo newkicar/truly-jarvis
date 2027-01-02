@@ -7,7 +7,7 @@
 
 | Worktree | 泳道 | Issue（泳道内顺序） | 依赖 | 状态 |
 |---|---|---|---|---|
-| `wt-cmd-config`（分支 `fix/issue-427` → `fix/issue-428`） | A：命令层配置读取面 | ① #427 commands.py 裸 `load_config()` 读错项目配置 → ② #428 `checkpoint_keep()`/`snapshot_auto_enabled()` 模块级缓存 | #428 硬依赖 #427 的纯读 seam（正文明示「见子票 1」）；两者同改 `src/commands.py` → 同 worktree 串行；#427 基于 main `2599e8e`，#428 基于 #427 合并后 main | 🔵 **#427 开发中**（dev Agent 已派发，2027-01-02，模式 A 定案） |
+| `wt-cmd-config`（分支 `fix/issue-427` → `fix/issue-428`） | A：命令层配置读取面 | ① #427 commands.py 裸 `load_config()` 读错项目配置 → ② #428 `checkpoint_keep()`/`snapshot_auto_enabled()` 模块级缓存 | #428 硬依赖 #427 的纯读 seam（正文明示「见子票 1」）；两者同改 `src/commands.py` → 同 worktree 串行；#427 基于 main `2599e8e`，#428 基于 #427 合并后 main | 🔵→🟡 **#427 待验证**——dev 已交付：[PR #430](https://github.com/newkicar/truly-jarvis/pull/430)（head `c1e10d8`，MERGEABLE，CI 三绿跑批中）：方案 A `sync_runtime: bool = True` seam（仅门控 `set_runtime_project_root`）+ `_session_config(permission_state)` 绑定 16 处裸读（Issue 写 15，L51/L66 属 #428 未动，差异已录 PR）+ 双项目端到端回归（红 13 failed→绿 14 passed）+ 门禁 check.py 432 passed / check_surface RC=0；偏差 4 项已录 PR（check_pr.py 需 UI 证据目录不适用等）。**独立验证 Agent 已派发**（detached worktree `wt-427-verify` @ `c1e10d8`，全亲自实跑 + base-src×head-tests 红绿交叉证 + editable install 假绿排除 + 16 点对账 + #428 范围红线核实）。（2027-01-02，模式 A 定案） |
 | `wt-sched-config`（分支 `fix/issue-429`） | B：调度层配置读取面 | #429 scheduler.py / sched_meta.py / gui_main.py 裸 `load_config()` | 无前置（文件面与泳道 A 零交叠；`gui/runtime.py` 已注入 `runtime.config`，实证无需改动）；基于开工时最新 main | ⬜ 未开工 |
 | （不建 worktree，无代码工作） | 母票收口 | #426 母 issue：根读取面已修复合入（`3fe5b9c` + `2599e8e`）；收尾 = 三子票全关后按母票验收口径审计并关闭 | 依赖 #427/#428/#429 全部合并 | ⬜ 未开工（跟踪） |
 
